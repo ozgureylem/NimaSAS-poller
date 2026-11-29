@@ -10113,6 +10113,29 @@ def main() -> int:
                 print(f"  (hit the {STARTUP_DRAIN_MAX}-poll drain cap -- the machine "
                       f"still had more queued. Anything left will arrive in cycle 1.)")
 
+    # THE BASELINE IS TAKEN HERE, NOT BEFORE THE LOCKOUT, and the
+    # difference is twenty-one seconds of a cabinet standing idle.
+    #
+    # The read before arm_c7_play_lockout() proves the SAS link, which is
+    # the operator's rule and the only job it can do: it happens before
+    # LP 0x01, so the cabinet is still playing, and §7.4.1 lets it finish
+    # the game in progress. Measured on asset 246 at 19:36 -- seed at
+    # 19:36:02, first poll cycle at 19:36:50, and the counters had moved
+    # in between, so machine_moved_this_cycle() said "moved" (correctly)
+    # and the verdict fell to the SECOND cycle at 19:37:49.
+    #
+    # By this point the interrogation has run for ~47s and the lockout
+    # has long since taken effect, so one more LP 0x0F costs one exchange
+    # and leaves a baseline from a cabinet that has actually stopped. The
+    # first poll cycle can then decide at the end of its own sweep
+    # instead of the end of the next one.
+    #
+    # Conditional on holding a lockout: on every other run the first
+    # cycle's own "unknown counts as moved" is the right answer and this
+    # would be a poll spent buying nothing.
+    if state.gaming_disabled_at is not None:
+        seed_meter_baseline(client, state, utc_now())
+
     print("Ctrl-C to stop." if args.cycles == 0 else f"Will stop after {args.cycles} cycle(s).")
 
     # The run announces itself to the DATABASE, not just to stdout. See the
