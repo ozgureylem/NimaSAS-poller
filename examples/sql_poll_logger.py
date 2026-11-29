@@ -10099,6 +10099,35 @@ def main() -> int:
         # BEFORE the RTE teardown, which is itself a long poll: a run that
         # died mid-burst must not hand the cabinet back still being polled
         # at 40 ms, and must not send its last messages at that rate either.
+        # GIVE PLAY BACK ON THE WAY OUT. FIRST, before anything else here
+        # can fail.
+        #
+        # --disable-gaming-until-c7-verdict is bounded by a 90s timer that
+        # only exists inside a RUNNING poller. A SIGTERM, a crash or a
+        # systemd restart while the lockout is held leaves LP 0x01 standing
+        # with nothing left to clear it -- and the restarted process has a
+        # fresh PollState, so it will not undo a lockout it has no record
+        # of placing, while it WILL arm another. In the crash loop of
+        # 2026-11-29 01:5x that is LP 0x01 on every restart and LP 0x02
+        # never: a cabinet disabled for good by a feature whose whole
+        # safety argument is that it cannot be.
+        #
+        # Only ever our own lockout, the same rule as everywhere else, and
+        # a failure here is reported rather than raised: the database still
+        # has to be closed below.
+        if state.gaming_disabled_at is not None:
+            try:
+                client.send_startup()
+                state.gaming_disabled_at = None
+                print("play given back (LP 0x02) on the way out: this "
+                      "gateway was holding a Table C-7 lockout.")
+            except SASError as e:
+                print(f"WARNING: COULD NOT GIVE PLAY BACK on the way out "
+                      f"({type(e).__name__}: {e}). THIS CABINET MAY BE LEFT "
+                      "LOCKED OUT. Clear it with 'python3 "
+                      "examples/play_lockout.py <gateway.ini> --enable' once "
+                      "this process has released the serial port.",
+                      file=sys.stderr)
         if state.fast_poll_active and state.normal_poll_interval > 0:
             if _set_poll_interval(client, state.normal_poll_interval):
                 state.fast_poll_active = False
