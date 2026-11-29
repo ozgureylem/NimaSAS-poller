@@ -94,8 +94,33 @@ cd /opt/nimasas
 ```
 
 `/opt/nimasas` is the path `MANUAL.md` §4.6 assumes for a floor install.
-Anywhere else works; if you choose elsewhere, the paths in
-`deploy/nimasas-poller.service` are the three lines to change.
+Anywhere else works — but **there are twenty path and user lines across
+the three units, not three.** This section said "the three lines to
+change" until 2026-11-29, and so did the poller unit's own header.
+
+Do not count them from a document. Find them:
+
+```bash
+grep -n "/home/nimasas\|User=nimasas" deploy/*.service
+```
+
+| unit | lines to change |
+|---|---|
+| `nimasas-poller.service` | 9 — `Documentation`, `User`, `WorkingDirectory`, three `ExecStart` lines, `ExecStartPre`, `ReadWritePaths`, plus `ProtectHome` |
+| `nimasas-gateway-client.service` | 5 |
+| `nimasas-db-maintain.service` | 6 |
+
+**`ExecStartPre` is why an undercount is not a tidiness problem.** It
+begins with `-`, which tells systemd to **ignore its failure**. A wrong
+path there means the real time event pre-clear silently never runs, and
+the first symptom is a cabinet stuck in Table 12.5 framing with nothing
+in the log explaining it.
+
+**And the user name is a trap of its own.** These units ship with
+`User=nimasas`. If the account on your gateway is spelled differently —
+`nima-sas`, say — every path above is wrong as well as the user, and
+`ReadWritePaths` failing means the poller starts and cannot write its
+database.
 
 ### 1.4 Permission to open the serial port
 
@@ -226,8 +251,45 @@ journalctl -fu nimasas-poller
 ```
 
 **Read the unit before enabling it.** It ships with the lab gateway's
-own paths, user and serial port, and its comments say which lines a
-floor install changes. Editing it is a step, not an optional tidy-up.
+own paths, user and serial port. Editing it is a step, not an optional
+tidy-up — see §1.3 for the full list and for why `ExecStartPre` makes a
+missed line silent rather than loud.
+
+Then prove no stale path survived, before `enable --now`:
+
+```bash
+grep -n "/home/nimasas\|User=nimasas" /etc/systemd/system/nimasas-*.service
+```
+
+Anything that command prints is a line you have not edited yet. It
+should print nothing.
+
+### What goes in `gateway.ini`
+
+`commission_gateway.py` writes it, which is the way to produce one. This
+is what it contains, so a hand-written or inherited file can be checked
+against it:
+
+```ini
+[connection]
+port = /dev/ttyS0
+address = 1
+baudrate = 19200
+reconnect = true
+
+[machine]
+asset_number = 246
+
+[server]
+host = 10.0.0.5
+port = 7000
+```
+
+`[connection] port` and `address` are the only required values; the
+poller refuses to start without them, by name. `reconnect` belongs in
+`[connection]` and nowhere else — put it under `[machine]` and the
+poller honours it once and tells you to move it. `[server]` is only read
+when the gateway talks to a server; see `SERVER-LINK.md`.
 
 `COMMANDS.md` is the per-task command list from here on.
 

@@ -8,8 +8,21 @@
 # PATHS HERE MATCH THE LAB GATEWAY AS IT IS: the repository in the nimasas
 # home directory, the config beside it, the system python3 (there is no venv
 # on that box -- pytest is not even installed). A floor install belongs in
-# /opt/nimasas with its database in /var/lib/nimasas; the three paths below
-# and ProtectHome are what change.
+# /opt/nimasas with its database in /var/lib/nimasas.
+#
+# THERE ARE NINE LINES TO CHANGE IN THIS FILE, NOT THREE. This comment
+# said "the three paths below and ProtectHome" until 2026-11-29, and so
+# did INSTALL.md. The real set is Documentation, User, WorkingDirectory,
+# the three ExecStart lines, ExecStartPre, ReadWritePaths and
+# ProtectHome. Find every one of them rather than counting on a comment:
+#
+#   grep -n "/home/nimasas\|User=nimasas" deploy/*.service
+#
+# ExecStartPre IS THE DANGEROUS ONE, and it is why an undercount is not a
+# tidiness problem. It begins with `-`, so systemd IGNORES ITS FAILURE:
+# a wrong path there means the real time event pre-clear silently never
+# runs, and the first thing anyone notices is a cabinet stuck in Table
+# 12.5 framing with nothing in the log about why.
 #
 # `nohup ... &` is a bench technique. It does not survive a reboot, a crash,
 # or a dropped SSH session that arrives before nohup's SIGHUP protection, and
