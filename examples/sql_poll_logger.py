@@ -802,6 +802,55 @@ C7_VALIDATION_PAIRS: tuple[tuple[str, str], ...] = _c7_validation_pairs(
 # nominal; 86.3s on 2026-11-29 at 10:23 came within 3.7s of the old 90
 # when the bound still covered the whole lockout, which is what prompted
 # both the change of clock and this headroom.
+# WHAT HAS TO MOVE BEFORE A PROVISIONAL VERDICT CAN BE SETTLED.
+#
+# Operator, 2026-11-29: "it should stay provisional status until game is
+# played and the first cashout after coin in and coin out meters moved.
+# we may schedule a c7 verification right after the first cashout after
+# games played, games won, games lost, coin in and coin out meters
+# moved."
+#
+# THE PROBLEM IT SOLVES. A new gateway on a freshly RAM-cleared cabinet
+# reads ZERO on all eight pairs and all sixty money meters.
+# C7_VERIFY_MIN_NONZERO needs two non-zero agreeing meters, so no verdict
+# is reachable -- the lockout times out with no answer, the LP 0x2F
+# fallback runs, and the cabinet stays unverified until a human walks
+# over and does bill in, ticket out, ticket in. On a hundred new
+# cabinets that is a hundred visits before any of them trusts C-7.
+#
+# WHAT A WALL OF ZEROS IS AND IS NOT. It is not evidence that C-7 is
+# correct. It IS evidence of no decode fault: a cabinet shifting bytes
+# answers with garbage, not with clean zeros across seventy-six meters
+# that each agree with their own second source. So the cabinet is used,
+# marked PROVISIONAL, nothing is stored, and every pair stays
+# outstanding.
+#
+# AND A PROVISIONAL PAIR CLEARS ONLY ON A NON-ZERO AGREEMENT, which is
+# the whole mechanism. Without that rule the confirmation pass would
+# clear all eight on the first sweep -- zero equals zero -- and a
+# cabinet would promote itself to a full verdict having proved nothing.
+#
+# THE CASHOUT IS THE TRIGGER, and the operator's choice of it is better
+# than waiting for the 593s sweep to coincide with a quiet cycle: a
+# cashout is simultaneously money that has completed a full path AND a
+# cabinet that has just gone quiet. Once these five have moved, the full
+# sweep runs every cycle so the first quiet one settles the question.
+C7_PROVISIONAL_WATCH: tuple[str, ...] = (
+    "games_played", "total_coin_in", "total_coin_out",
+    "sm_games_won", "sm_games_lost",
+)
+
+
+def provisional_meters_moved(state: "PollState", values: dict) -> bool:
+    """Has anything the operator named moved since the provisional verdict?"""
+    base = state.c7_provisional_baseline or {}
+    for column in C7_PROVISIONAL_WATCH:
+        was, now_ = base.get(column), values.get(column)
+        if was is not None and now_ is not None and int(now_) > int(was):
+            return True
+    return False
+
+
 C7_VERDICT_DISABLE_TIMEOUT_S = 120.0
 
 
@@ -838,7 +887,28 @@ def _verdict_key(state) -> tuple[str, str, str] | None:
 def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
     """Record a POSITIVE verdict so the next connection can skip it."""
     key = _verdict_key(state)
-    if conn is None or key is None:
+    if conn is None:
+        return
+    if key is None:
+        # LOUD, because the alternative is re-verifying for ever with no
+        # reason given. _verdict_key() needs serial, asset AND
+        # sas_version; any one missing means the identity poll did not
+        # answer in full, and a verdict that cannot be filed under a
+        # cabinet is a verdict earned again on every connection.
+        #
+        # LAB-PENDING 22's lesson applied before it bites: the previous
+        # silent failure in this file cost a round of "why didn't it
+        # give already verified?" and the answer was invisible.
+        identity = getattr(state, "identity", None) or {}
+        missing = [f for f in ("serial_number", "asset_number",
+                               "sas_version") if not identity.get(f)]
+        msg = ("Table C-7 verified, but the verdict CANNOT BE REMEMBERED: "
+               f"the cabinet's identity is incomplete ({', '.join(missing)} "
+               "missing). It will be re-verified on every connection "
+               "until the identity poll answers in full.")
+        print(f"[{now}] {msg}", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_verdict", "IdentityIncomplete",
+                           msg)
         return
     try:
         conn.execute(
@@ -850,8 +920,14 @@ def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
             "epoch_id = excluded.epoch_id, detail = excluded.detail",
             (key[0], key[1], key[2], now, state.epoch_id, detail))
         _safe_commit(conn, now)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        # NOT SILENT. A swallowed error here is exactly how the
+        # sas_version schema change vanished for an hour on 2026-11-29:
+        # the INSERT named a column the live table did not have and
+        # nobody heard it. See LAB-PENDING 22.
+        print(f"[{now}] Table C-7 verified, but the verdict COULD NOT BE "
+              f"STORED ({type(exc).__name__}: {exc}). This cabinet will "
+              "be re-verified on every connection.", file=sys.stderr)
 
 
 def forget_c7_verdict(conn, identity: dict, now: str) -> None:
@@ -2323,6 +2399,11 @@ class PollState:
     # agree. Empty means every one of them has been. See
     # verify_c7_against_full_meters().
     c7_pairs_outstanding: tuple | None = None
+    # A VERDICT REACHED ON ALL-ZERO METERS. See C7_PROVISIONAL_WATCH.
+    # True means C-7 is in use on a cabinet where nothing has yet proved
+    # it right -- only that nothing proves it wrong.
+    c7_provisional: bool = False
+    c7_provisional_baseline: dict | None = None
     # THE PLAY LOCKOUT WHILE THE C-7 QUESTION IS OPEN. See
     # c7_question_open() and C7_VERDICT_DISABLE_TIMEOUT_S.
     #
@@ -6945,6 +7026,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
 
     compared: set = set()
     disagreed: set = set()
+    nonzero: set = set()
 
     def compare(label: str, a, b) -> None:
         nonlocal agree, disagree
@@ -6957,6 +7039,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             mismatches.append(f"{label}: {a} vs {b}")
         elif int(a) != 0:
             agree += 1
+            nonzero.add(label)
 
     for c7_column, sm_column in C7_VERIFY_PAIRS:
         compare(f"{c7_column}/{sm_column}",
@@ -6972,7 +7055,13 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         # the validation meters and the sixty agreed to reach the verdict
         # and re-litigating them here would only add ways to lose a sound
         # cabinet.
+        # A PROVISIONAL PAIR CLEARS ONLY ON A NON-ZERO AGREEMENT. Without
+        # this the confirmation pass clears all eight on the first sweep
+        # -- zero equals zero -- and a cabinet promotes itself to a full
+        # verdict having proved nothing at all.
         settled = {p for p in compared if p not in disagreed}
+        if state.c7_provisional:
+            settled &= nonzero
         still_owed = tuple(sorted(set(state.c7_pairs_outstanding) - settled))
 
         if disagree:
@@ -7023,6 +7112,13 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         state.c7_disagreements = 0
         state.c7_pairs_outstanding = still_owed
         if not still_owed:
+            was_provisional = state.c7_provisional
+            state.c7_provisional = False
+            state.c7_provisional_baseline = None
+            if was_provisional:
+                print(f"[{now}] Table C-7 is NO LONGER PROVISIONAL on this "
+                      "cabinet: every single-meter pair has now agreed on "
+                      "real numbers rather than on zeros.")
             remember_c7_verdict(
                 conn, state, now,
                 f"all {len(C7_VERIFY_PAIRS)} single-meter pairs confirmed "
@@ -7190,8 +7286,31 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         # compared is the §18b hole: drop, jackpot, tickets and handpays
         # all unexamined while sixty other meters agreed.
         return
+    if agree < C7_VERIFY_MIN_NONZERO and compared and not state.c7_provisional:
+        # A WALL OF ZEROS: every comparable meter agrees, none of them on
+        # a non-zero value. Not proof C-7 is right; proof that nothing
+        # says it is wrong. See C7_PROVISIONAL_WATCH for why a freshly
+        # cleared cabinet would otherwise never reach a verdict at all.
+        state.c7_verified = True
+        state.c7_provisional = True
+        state.c7_provisional_baseline = {
+            c: values.get(c) for c in C7_PROVISIONAL_WATCH}
+        state.c7_pairs_outstanding = tuple(sorted(
+            f"{c7_column}/{sm_column}"
+            for c7_column, sm_column in C7_VERIFY_PAIRS))
+        print(f"[{now}] Table C-7 PROVISIONALLY accepted on this cabinet: "
+              f"{len(compared)} meter(s) compared and none disagreed, but "
+              "every one reads ZERO -- which shows no decode fault and "
+              "proves nothing else. Using C-7 so the floor can open; NOT "
+              f"remembered, and all {len(C7_VERIFY_PAIRS)} single-meter "
+              "pairs stay outstanding. They settle on the first quiet "
+              "cycle after games played, coin in, coin out, games won and "
+              "games lost have moved -- the first cashout after real play.")
+        return
+
     if agree >= C7_VERIFY_MIN_NONZERO:
         state.c7_verified = True
+        state.c7_provisional = False
         # REMEMBERED ONLY WHEN NOTHING IS OUTSTANDING. A verdict with
         # pairs still owed is not the finished article, and storing it
         # would let the next connection skip the pairs for ever -- drop
@@ -7204,7 +7323,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             f"{c7_column}/{sm_column}"
             for c7_column, sm_column in C7_VERIFY_PAIRS
             if f"{c7_column}/{sm_column}" not in compared))
-        if not state.c7_pairs_outstanding:
+        if not state.c7_pairs_outstanding and not state.c7_provisional:
             remember_c7_verdict(
                 conn, state, now,
                 f"{agree} non-zero meter(s) agreed; all "
@@ -7317,10 +7436,40 @@ def decide_c7_support(state: "PollState", values: dict, now: str,
         state.c7_sweeps_with_data += 1
         state.c7_empty_streak = 0
         state.c7_supported = True
-        print(f"[{now}] Table C-7 CONFIRMED on this cabinet: {answered} of "
-              f"{len(TABLE_C7_EXTENDED_COLUMNS)} extended meters answered on "
-              f"the first sweep that carried any. --full-meter-interval and "
-              "--validation-meters-interval stay as given.")
+        # "WHY DOES ALREADY VERIFIED STILL NEED CONFIRMED?" -- the
+        # operator, 2026-11-29, reading this line 0.26s after a restored
+        # verdict said "Not re-verifying".
+        #
+        # Because they answer different questions and neither covers the
+        # other:
+        #
+        #   this line  does LP 0x6F REPLY on this link, this run?
+        #   the verdict are the numbers it replies with RIGHT?
+        #
+        # The verdict is a property of the CABINET and is restored from
+        # c7_verdicts across restarts. This is a property of THIS RUN --
+        # the cable, the board, the comms option, a cabinet that answered
+        # yesterday and does not today -- and cannot be restored, because
+        # a stored row cannot tell this process that the sweep is working
+        # now. If it is not, both intervals must revert to every cycle and
+        # the 0x2F fallback must come back on, verdict or no verdict: a
+        # held verdict for a source producing nothing is the worst of the
+        # three states, and it is the one a suppressed probation check
+        # would produce.
+        #
+        # It costs nothing: the sweep it measures was going to run anyway.
+        # Only the WORD was wrong -- "CONFIRMED" beside "ALREADY VERIFIED"
+        # reads as two verdicts on one question. Same family as the
+        # "ALREADY VERIFIED 2.6s after VERIFIED" fault: the check was
+        # right, the line made the gateway look like it was contradicting
+        # itself.
+        print(f"[{now}] Table C-7 is ANSWERING on this cabinet: {answered} "
+              f"of {len(TABLE_C7_EXTENDED_COLUMNS)} extended meters answered "
+              "on the first sweep that carried any, so the sweep stays on "
+              "and --full-meter-interval and --validation-meters-interval "
+              "stay as given. This is the LINK check -- does 0x6F reply this "
+              "run -- and not the verdict on whether its numbers are right, "
+              "which is earned or restored separately.")
         return
 
     state.c7_empty_streak += 1
@@ -8492,6 +8641,28 @@ def poll_and_log(
         # cabinet keeps the 593s cadence and reaches its verdict through
         # the outstanding-pairs path instead.
         or state.gaming_disabled_at is not None
+        # AND WHILE A PROVISIONAL VERDICT IS WAITING FOR REAL NUMBERS.
+        #
+        # Operator, 2026-11-29: "we may schedule a c7 verification right
+        # after the first cashout after games played, games won, games
+        # lost, coin in and coin out meters moved."
+        #
+        # Gated on the meters having MOVED, not merely on being
+        # provisional: before they move there is nothing new to compare
+        # and 39 extra polls a cycle would buy a freshly cleared cabinet
+        # precisely nothing. After they move, the pairs are settleable
+        # and the next quiet cycle should get them -- and a cashout is
+        # both the money completing a full path and the cabinet going
+        # quiet, which is why it is the right trigger rather than
+        # waiting for the 593s cadence to coincide with silence.
+        or (state.c7_provisional
+            # state.last_meters, not this cycle's values: the sweep
+            # decision is taken BEFORE the meters are read. The previous
+            # cycle's reading is enough -- if play has happened, it
+            # already saw it, and one cycle of latency on a question
+            # that has been open since the cabinet was cleared is
+            # nothing.
+            and provisional_meters_moved(state, state.last_meters or {}))
     )
     validation_due = validation_meters_sweep and (
         validation_interval <= 0
