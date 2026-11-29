@@ -746,9 +746,30 @@ C7_FALLBACK_CHUNK_COUNT = -(-len(C7_FALLBACK_METER_CODES)
 # whole point of deriving it. Watching a BALANCE (current credits,
 # current restricted) rather than a counter is correct here: it only has
 # to answer "did anything compared move", not "did it go up".
+# AND THE DENSE WITNESSES, which the first derived version still missed.
+#
+# Every column above is SPARSE: the sm_* side is read every 593s, the c7_*
+# side only on a cycle that swept C-7, and the sixty only on a cycle that
+# ran the fallback. On 2026-11-29 00:09:46 the gateway was draining -- 8
+# long polls, no C-7 sweep -- so every watched column was absent, "absent
+# is not movement" (correctly) found nothing, and the next cycle compared
+# a cabinet that was plainly being played. It reported
+# c7_total_restricted_amount_played_credits 60 LOWER and
+# c7_current_restricted_credits 60 HIGHER in 0x6F than in 0x2F: one
+# 60-credit restricted bet, landing between the two reads, reported as
+# the cabinet disagreeing with itself.
+#
+# METER_FIELDS is LP 0x0F, one of the eight grouped polls every cycle
+# makes regardless of cadence or drain, and it carries the same six
+# quantities as five of the eight pairs. It is the witness that is always
+# there. LP 0x19 and 0x1C re-read five of the six independently, so they
+# cover a cycle where 0x0F timed out -- and it does time out: 61 times in
+# one hour on 2026-11-28.
 C7_MOVEMENT_WATCH: frozenset[str] = frozenset(
     [column for pair in C7_VERIFY_PAIRS for column in pair]
-    + list(C7_FALLBACK_COLUMNS))
+    + list(C7_FALLBACK_COLUMNS)
+    + list(METER_FIELDS) + list(LP19_METER_COLUMNS)
+    + list(LP1C_METER_COLUMNS))
 
 
 # The 8 long-poll exchanges _poll_all_meters() always makes, regardless of
@@ -6153,9 +6174,33 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
     state.c7_disagreements = 0
     if agree >= C7_VERIFY_MIN_NONZERO:
         state.c7_verified = True
-        print(f"[{now}] Table C-7 VERIFIED against the full meter sweep: "
-              f"{agree} non-zero meter(s) agree to the unit. Using C-7 for "
-              "this machine.")
+        # NAME THE SOURCE, because the two are not interchangeable and the
+        # old wording claimed the one it had not used. On 2026-11-29 the
+        # verdict came entirely from the sixty money meters -- 0x6F against
+        # 0x2F -- on a cycle where every sm_* was None, because the full
+        # sweep runs every 593s and had last run while the cabinet was
+        # being played. The line said "against the full meter sweep"
+        # anyway. A log line that misnames its own evidence is the same
+        # fault as one that miscounts its own polls, and it hides exactly
+        # the gap worth knowing: drop, jackpot, cancelled credits and
+        # games won/lost are reachable ONLY through the single-meter
+        # sweep, so a cabinet can be verified with those five never
+        # checked at all.
+        swept = sum(1 for c7_column, sm_column in C7_VERIFY_PAIRS
+                    if f"{c7_column}/{sm_column}" in compared)
+        against = []
+        if swept:
+            against.append(f"{swept} single-meter pair(s)")
+        if len(compared) - swept:
+            against.append(f"{len(compared) - swept} money meter(s) "
+                           "via LP 0x2F")
+        print(f"[{now}] Table C-7 VERIFIED against "
+              f"{' and '.join(against) or 'nothing'}: {agree} non-zero "
+              "meter(s) agree to the unit. Using C-7 for this machine."
+              + ("" if swept else " NOTE: no single-meter pair was "
+                 "comparable on this cycle, so drop, jackpot, cancelled "
+                 "credits and games won/lost are not covered by this "
+                 "verdict."))
 
 
 def decide_c7_support(state: "PollState", values: dict, now: str,
