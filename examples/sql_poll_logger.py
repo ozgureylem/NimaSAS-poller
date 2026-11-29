@@ -717,6 +717,26 @@ C7_VALIDATION_PAIRS: tuple[tuple[str, str], ...] = _c7_validation_pairs(
      "validated_cancelled_credit_handpay_no_receipt"),
     ("JACKPOT_HANDPAY_NO_RECEIPT",
      "validated_jackpot_handpay_no_receipt"),
+    # PROMOTED FROM THE UNPROVEN TIER 2026-11-29, on asset 246's own
+    # numbers rather than on a reading of Table 15.13c:
+    #
+    #   LP 0x2F ticket_out_cashable_cents        14,075,135
+    #   Table C-7 regular_cashable_ticket_out    14,075,135
+    #   LP 0x50 type 0x00 cumulative amount      14,075,135
+    #
+    # Three independent long polls, exact, on fourteen million cents.
+    #
+    # The doubt was the type's own name: "cashable ticket OR HANDPAY WIN
+    # (no lockup)" could make it a superset. Working it through, a
+    # no-lockup handpay win that goes through VALIDATION is validated
+    # because something was printed, and what is printed is a cashable
+    # ticket -- so the two coincide by construction, not just on this
+    # cabinet. The one case that would separate them is a no-lockup
+    # handpay win validated WITHOUT a cashable ticket, and if this pair
+    # ever disagrees persistently that is the first thing to look for:
+    # a finding about the cabinet, not a fault in the pairing.
+    ("CASHABLE_TICKET_OR_HANDPAY_WIN_NO_LOCKUP",
+     "regular_cashable_ticket_out"),
 )
 
 # AND FOUR PAIRINGS I WILL NOT GUESS AT, because a wrong pairing
@@ -1056,7 +1076,10 @@ def c7_verdict_source(state: "PollState") -> str:
 
 
 C7_VALIDATION_PAIRS_OBSERVED: tuple[tuple[str, str], ...] = _c7_validation_pairs(
-    ("CASHABLE_TICKET_OR_HANDPAY_WIN_NO_LOCKUP", "regular_cashable_ticket_out"),
+    # Three left, and all three are AFT-to-ticket. They read zero on both
+    # sides on asset 246 -- consistent, and proving nothing, because the
+    # cabinet has never printed a ticket from an AFT transfer. One push
+    # cashed out as a ticket settles all three at once.
     ("CASHABLE_TICKET_FROM_AFT_TRANSFER", "in_house_cashable_transfers_to_ticket"),
     ("RESTRICTED_TICKET_FROM_AFT_TRANSFER",
      "in_house_restricted_transfers_to_ticket",
