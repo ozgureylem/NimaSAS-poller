@@ -640,6 +640,111 @@ C7_VERIFY_MIN_NONZERO = 2
 C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST = 3
 
 
+# THE VALIDATION METERS ARE THE ONES THAT MUST MATCH.
+#
+# Operator, 2026-11-29: "most important are validation meters.. they all
+# have to match the c7 table."
+#
+# Read the twelve LP 0x50 validation types (Table 15.13c) and the reason
+# is plain: EVERY ONE OF THEM IS A TICKET OR A HANDPAY. Cashable and
+# restricted tickets in and out, tickets printed from an AFT transfer,
+# and the four handpay categories -- cancelled credit and jackpot, each
+# with and without a printed receipt. Unwanted handpays and wrong player
+# data are why this project exists. This is that entire surface, and
+# Table C-7 carries the same meters at codes 0x80-0x93 and 0xA8-0xAB, in
+# cents AND in quantity.
+#
+# Pairing on the COUNT as well as the amount is most of the value. A
+# decode fault that shifts a byte can leave an amount that still looks
+# like money; it cannot leave a plausible count beside it.
+#
+# THESE PAIRS BLOCK A VERDICT. Each is a validation type and the C-7 code
+# of the same name, which leaves nothing to interpret.
+def _c7_validation_pairs(*specs) -> tuple[tuple[str, str], ...]:
+    """(validation type name, C-7 stem[, quantity column]) -> cents and
+    count pairs.
+
+    The LP 0x50 side is derived from the ValidationType member's own name
+    and the C-7 side from the MeterCode's, so neither can drift from
+    constants.py -- the same reason VALIDATION_METER_COLUMNS is derived
+    rather than written out.
+
+    SAS'S OWN NAMING IS NOT SYMMETRIC, so a stem does not always carry.
+    0xAA is IN_HOUSE_RESTRICTED_TRANSFERS_TO_TICKET_CENTS but its count
+    is 0xAB, IN_HOUSE_TRANSFERS_TO_TICKET_THAT_INCLUDED_RESTRICTED_
+    AMOUNTS_QUANTITY -- a different sentence, not a suffix. The third
+    element names that column outright.
+
+    AND EVERY COLUMN IS ASSERTED TO EXIST. A pair naming a column the
+    sweep does not write is not an inert mistake: both sides read None
+    forever, the pair is never comparable, and under "all of them have to
+    match" it would block every verdict on this cabinet silently. The
+    first version of this function produced exactly one such pair. It
+    failed at import instead of at 3am.
+    """
+    pairs = []
+    for spec in specs:
+        vt_name, c7_stem = spec[0], spec[1]
+        qty_col = spec[2] if len(spec) > 2 else f"c7_{c7_stem}_quantity"
+        vt = ValidationType[vt_name]
+        total_col, amount_col = VALIDATION_METER_COLUMNS[vt]
+        for lp50_col, c7_col in ((amount_col, f"c7_{c7_stem}_cents"),
+                                 (total_col, qty_col)):
+            if c7_col not in TABLE_C7_EXTENDED_COLUMNS:
+                raise AssertionError(
+                    f"{vt_name}: {c7_col} is not swept by Table C-7; a pair "
+                    "naming it could never be compared")
+            if lp50_col not in VALIDATION_METER_COLUMNS_FLAT:
+                raise AssertionError(f"{vt_name}: {lp50_col} is not an LP "
+                                     "0x50 column")
+            pairs.append((lp50_col, c7_col))
+    return tuple(pairs)
+
+
+C7_VALIDATION_PAIRS: tuple[tuple[str, str], ...] = _c7_validation_pairs(
+    # a ticket REDEEMED is a ticket IN -- the three redemption types
+    ("CASHABLE_TICKET_REDEEMED", "regular_cashable_ticket_in"),
+    ("RESTRICTED_PROMOTIONAL_TICKET_REDEEMED", "validation_restricted_ticket_in"),
+    ("NONRESTRICTED_PROMOTIONAL_TICKET_REDEEMED", "nonrestricted_ticket_in"),
+    # a ticket FROM CASHOUT is a ticket OUT
+    ("RESTRICTED_PROMOTIONAL_TICKET_FROM_CASHOUT", "validation_restricted_ticket_out"),
+    # and the four handpay categories, named identically on both sides
+    ("CANCELLED_CREDIT_HANDPAY_RECEIPT_PRINTED",
+     "validated_cancelled_credit_handpay_receipt_printed"),
+    ("JACKPOT_HANDPAY_RECEIPT_PRINTED",
+     "validated_jackpot_handpay_receipt_printed"),
+    ("CANCELLED_CREDIT_HANDPAY_NO_RECEIPT",
+     "validated_cancelled_credit_handpay_no_receipt"),
+    ("JACKPOT_HANDPAY_NO_RECEIPT",
+     "validated_jackpot_handpay_no_receipt"),
+)
+
+# AND FOUR PAIRINGS I WILL NOT GUESS AT, because a wrong pairing
+# manufactures exactly the false disagreement the quiet-cycle gate exists
+# to prevent -- and would condemn a healthy cabinet on my reading of a
+# table rather than on its own data. They are compared and REPORTED,
+# never blocking, until asset 246's own numbers settle them:
+#
+#   CASHABLE_TICKET_OR_HANDPAY_WIN_NO_LOCKUP -- the name says it may also
+#     count handpay wins paid without a lockup, which would make it a
+#     SUPERSET of regular cashable ticket out rather than a twin.
+#   the three *_FROM_AFT_TRANSFER types -- a ticket printed from an AFT
+#     transfer plausibly advances BOTH the ticket-out meter and the
+#     transfers-to-ticket meter, so 0x50 type 0x02 may equal 0xA8, or
+#     0x86, or the sum, or neither.
+#
+# deploy/validation_crosscheck.sql prints all three sources side by side
+# from meters_history. When the numbers say which, these move up.
+C7_VALIDATION_PAIRS_OBSERVED: tuple[tuple[str, str], ...] = _c7_validation_pairs(
+    ("CASHABLE_TICKET_OR_HANDPAY_WIN_NO_LOCKUP", "regular_cashable_ticket_out"),
+    ("CASHABLE_TICKET_FROM_AFT_TRANSFER", "in_house_cashable_transfers_to_ticket"),
+    ("RESTRICTED_TICKET_FROM_AFT_TRANSFER",
+     "in_house_restricted_transfers_to_ticket",
+     "c7_in_house_transfers_to_ticket_that_included_restricted_amounts_quantity"),
+    ("DEBIT_TICKET_FROM_AFT_TRANSFER", "debit_ticket_out"),
+)
+
+
 # Money meters that Table C-7 is the ONLY source for. Audited
 # 2026-11-28 against SINGLE_METER_COLUMNS, TICKET_METER_CODES and
 # VALIDATION_METER_COLUMNS: these 60 appear in none of them.
@@ -769,7 +874,11 @@ C7_MOVEMENT_WATCH: frozenset[str] = frozenset(
     [column for pair in C7_VERIFY_PAIRS for column in pair]
     + list(C7_FALLBACK_COLUMNS)
     + list(METER_FIELDS) + list(LP19_METER_COLUMNS)
-    + list(LP1C_METER_COLUMNS))
+    + list(LP1C_METER_COLUMNS)
+    # and both sides of every validation pair: a ticket redeemed or a
+    # handpay taken between the two reads moves these and nothing else.
+    + [c for pair in C7_VALIDATION_PAIRS for c in pair]
+    + [c for pair in C7_VALIDATION_PAIRS_OBSERVED for c in pair])
 
 
 # The 8 long-poll exchanges _poll_all_meters() always makes, regardless of
@@ -1633,6 +1742,10 @@ class PollState:
     # cleared by being compared again and matching -- a cycle that did
     # not read it proves nothing about it.
     c7_disagreeing: tuple = ()
+    # The unproven validation pairings are reported ONCE per run, not every
+    # cycle: they are a question for the operator's data, not an event, and
+    # a question repeated every 12 seconds is noise that buries the answer.
+    c7_observed_reported: bool = False
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
@@ -6109,6 +6222,69 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         compare(f"{c7_column}/{sm_column}",
                 values.get(c7_column), values.get(sm_column))
 
+    # THE VALIDATION METERS, which the operator calls the most important
+    # and which §18b found were not being checked at all: the 00:10:40
+    # verdict on asset 246 was reached from the sixty money meters while
+    # every ticket and handpay meter went unexamined.
+    #
+    # Operator, 2026-11-29: "they all have to match the c7 table." So any
+    # one of the sixteen disagreeing is a disagreement, and a verdict
+    # waits until at least one of them has been compared -- see
+    # `validation_seen` below. The LP 0x50 sweep runs every 293s, so that
+    # is about one cycle in twenty-four, and it must also be a quiet one.
+    validation_seen = 0
+    silent_with_money = []
+    for lp50_column, c7_column in C7_VALIDATION_PAIRS:
+        lp50_value, c7_value = values.get(lp50_column), values.get(c7_column)
+        # C-7 ANSWERING NULL ON MONEY THAT EXISTS IS THE LOUDEST CASE.
+        # §7.21b lets a cabinet report a meter unsupported, size 0, which
+        # becomes NULL here. That is tolerable on a meter reading zero and
+        # is NOT tolerable on one where LP 0x50 is reporting tickets or
+        # handpays: it means C-7 is silently short of validated money, and
+        # taking it as the primary source would lose that money from every
+        # report built on it.
+        if c7_value is None and lp50_value:
+            silent_with_money.append(f"{c7_column} is NULL while "
+                                     f"{lp50_column} reports {lp50_value}")
+            continue
+        if lp50_value is not None and c7_value is not None:
+            validation_seen += 1
+        compare(f"{c7_column}/{lp50_column}", c7_value, lp50_value)
+
+    # REPORTED, NEVER BLOCKING: four pairings taken from the spec's names
+    # rather than from this cabinet's numbers. See
+    # C7_VALIDATION_PAIRS_OBSERVED.
+    observed_mismatch = []
+    for lp50_column, c7_column in C7_VALIDATION_PAIRS_OBSERVED:
+        a, b = values.get(c7_column), values.get(lp50_column)
+        if a is not None and b is not None and int(a) != int(b):
+            observed_mismatch.append(f"{c7_column} {a} vs {lp50_column} {b}")
+    if observed_mismatch and not state.c7_observed_reported:
+        state.c7_observed_reported = True
+        print(f"[{now}] Table C-7 vs validation meters, UNPROVEN PAIRINGS "
+              f"(not blocking, see C7_VALIDATION_PAIRS_OBSERVED): "
+              f"{'; '.join(observed_mismatch)}")
+
+    if silent_with_money:
+        state.c7_verified = False
+        detail = ("Table C-7 IS SILENT ON VALIDATED MONEY THIS CABINET "
+                  f"REPORTS: {'; '.join(silent_with_money)}. Not using C-7 "
+                  "for money on this machine. A meter C-7 calls unsupported "
+                  "(SS7.21b, size 0) is tolerable at zero and is not "
+                  "tolerable where LP 0x50 is reporting tickets or "
+                  "handpays.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        if conn is not None:
+            try:
+                conn.execute(
+                    "INSERT INTO poll_errors (occurred_at, poll_name, "
+                    "error_type, message) VALUES (?, ?, ?, ?)",
+                    (now, "table_c7", "C7SilentOnValidatedMoney", detail))
+                _safe_commit(conn, now)
+            except sqlite3.Error:
+                pass
+        return
+
     # THE 60, AGAINST EACH OTHER. Only possible while the provisional
     # period has both polls running, and it is the only check these ever
     # get: no single-meter long poll can reach them. The operator's
@@ -6172,6 +6348,12 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         # than falsely accepting."
         return
     state.c7_disagreements = 0
+    if not validation_seen:
+        # Operator: "most important are validation meters.. they all have
+        # to match the c7 table." A verdict reached without one of them
+        # compared is the §18b hole: drop, jackpot, tickets and handpays
+        # all unexamined while sixty other meters agreed.
+        return
     if agree >= C7_VERIFY_MIN_NONZERO:
         state.c7_verified = True
         # NAME THE SOURCE, because the two are not interchangeable and the
@@ -6191,9 +6373,12 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         against = []
         if swept:
             against.append(f"{swept} single-meter pair(s)")
-        if len(compared) - swept:
-            against.append(f"{len(compared) - swept} money meter(s) "
-                           "via LP 0x2F")
+        if validation_seen:
+            against.append(f"{validation_seen} validation meter(s) "
+                           "via LP 0x50")
+        other = len(compared) - swept - validation_seen
+        if other > 0:
+            against.append(f"{other} money meter(s) via LP 0x2F")
         print(f"[{now}] Table C-7 VERIFIED against "
               f"{' and '.join(against) or 'nothing'}: {agree} non-zero "
               "meter(s) agree to the unit. Using C-7 for this machine."
