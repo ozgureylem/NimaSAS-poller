@@ -213,7 +213,14 @@ ExecStart=/usr/bin/python3 /home/nimasas/NimaSAS/examples/sql_poll_logger.py \
 # which the teardown catches (confirmed twice on 2026-11-01), so this only
 # matters after a hard kill. The leading '-' makes it advisory: if the port is
 # busy or the disable is itself pre-empted, the service still starts.
-ExecStartPre=-/usr/bin/python3 /home/nimasas/NimaSAS/examples/exception_monitor.py /dev/ttyS0 --address 1 --disable-rte
+# THE INI, NOT A HARDCODED PORT. Until 2026-11-29 this line read
+# `/dev/ttyS0 --address 1` while the ExecStart above passed the poller
+# its ini -- so a technician who moved the cable to another port and
+# updated the ini left the poller following and THIS silently failing.
+# The leading '-' makes it advisory, so the service still starts and
+# nobody notices; what is lost is the RTE disable, and the paragraph
+# above says what that costs.
+ExecStartPre=-/usr/bin/python3 /home/nimasas/NimaSAS/examples/exception_monitor.py --config /home/nimasas/gateway.ini --disable-rte
 
 # SIGTERM is what the teardown listens for: it disables RTE, flushes the last
 # interleaved event, and closes the database. SIGKILL cannot be caught by

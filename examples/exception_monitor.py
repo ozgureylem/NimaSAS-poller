@@ -63,6 +63,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from saspy.client import SASClient
+from saspy.config import load_config
 from saspy.constants import MeterCode
 from saspy.constants import (
     GENERAL_POLL_EXCEPTIONS_RTE_ONLY,
@@ -81,10 +82,34 @@ CREDIT_METERS = [int(MeterCode.CURRENT_CREDITS), int(MeterCode.TOTAL_COIN_OUT_CR
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("port")
-    ap.add_argument("--address", type=int, default=1)
-    ap.add_argument("--baud", type=int, default=19200)
-    ap.add_argument("--timeout", type=float, default=0.3)
+    # EITHER A PORT OR THE INI, and the ini is why this changed.
+    #
+    # Operator, 2026-11-29: "this information should be pulled from ini
+    # file. whatif technician plugs to ttyS1 instead? that's why we have
+    # ini file."
+    #
+    # nimasas-poller.service's ExecStartPre ran this with a HARDCODED
+    # /dev/ttyS0 --address 1, on the line below one that passes the
+    # poller its ini. Move the cable to ttyS1, update the ini, and the
+    # poller follows while this silently fails -- the leading '-' makes
+    # it advisory, so the service still starts and nobody notices. What
+    # is lost is the RTE disable, and the comment above that ExecStartPre
+    # says what that costs: a phantom "exception 0x01" every poll plus
+    # misframed long polls on the next start after a hard kill.
+    #
+    # `port` stays positional and optional so every existing invocation
+    # and every documented example keeps working.
+    ap.add_argument("port", nargs="?",
+                    help="serial port. Give this OR --config, not both.")
+    ap.add_argument("--config", metavar="INI",
+                    help="read the port, address, baud and timeout from a "
+                    "gateway ini instead, e.g. /home/nima-sas/gateway.ini. "
+                    "This is what a service unit should use: the ini is "
+                    "where the port lives, so it cannot drift from the "
+                    "poller's.")
+    ap.add_argument("--address", type=int, default=None)
+    ap.add_argument("--baud", type=int, default=None)
+    ap.add_argument("--timeout", type=float, default=None)
     ap.add_argument("--interval", type=float, default=0.2,
                     help="seconds between polls (spec floor is 0.2; Section 12.2 allows "
                          "0.04 under RTE, which this tool does not use)")
@@ -104,6 +129,30 @@ def main() -> int:
                          "the data carried by game start/end. A real state change: read "
                          "the RTE notes in this file's docstring first.")
     args = ap.parse_args()
+
+    if bool(args.port) == bool(args.config):
+        print("give exactly one of: a serial port, or --config with a "
+              "gateway ini", file=sys.stderr)
+        return 2
+    if args.config:
+        try:
+            cfg = load_config(args.config)
+        except (SASError, OSError) as e:
+            print(f"could not read {args.config}: {e}", file=sys.stderr)
+            return 2
+        args.port = args.port or cfg.port
+        if args.address is None:
+            args.address = cfg.address
+        if args.baud is None:
+            args.baud = cfg.baudrate
+        if args.timeout is None:
+            args.timeout = cfg.timeout
+    if args.address is None:
+        args.address = 1
+    if args.baud is None:
+        args.baud = 19200
+    if args.timeout is None:
+        args.timeout = 0.3
 
     try:
         port = open_serial_port(args.port, baudrate=args.baud)
