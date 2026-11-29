@@ -808,6 +808,89 @@ C7_VERDICT_DISABLE_TIMEOUT_S = 120.0
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
 
 
+def _verdict_key(state) -> tuple[str, str] | None:
+    """(serial, asset) for the cabinet, or None if identity is unread.
+
+    BOTH, not just the serial. The operator's rule since 2026-11-18 is
+    that no asset number is used twice on a floor, and a serial that
+    turns up under a different asset is a cabinet that has been moved --
+    which is a swap by any useful definition, whatever the serial says.
+    """
+    identity = getattr(state, "identity", None) or {}
+    serial = identity.get("serial_number")
+    asset = identity.get("asset_number")
+    if not serial or not asset:
+        return None
+    return (str(serial), str(asset))
+
+
+def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
+    """Record a POSITIVE verdict so the next connection can skip it."""
+    key = _verdict_key(state)
+    if conn is None or key is None:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO c7_verdicts (serial_number, asset_number, "
+            "verified_at, epoch_id, detail) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(serial_number, asset_number) DO UPDATE SET "
+            "verified_at = excluded.verified_at, "
+            "epoch_id = excluded.epoch_id, detail = excluded.detail",
+            (key[0], key[1], now, state.epoch_id, detail))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        pass
+
+
+def forget_c7_verdict(conn, identity: dict, now: str) -> None:
+    """A RAM clear makes the cabinet earn its trust again.
+
+    Called from the ram_clear epoch paths only. A machine swap needs no
+    call: the new cabinet has a different key and simply finds no row.
+    """
+    serial = (identity or {}).get("serial_number")
+    asset = (identity or {}).get("asset_number")
+    if conn is None or not serial or not asset:
+        return
+    try:
+        conn.execute("DELETE FROM c7_verdicts WHERE serial_number = ? "
+                     "AND asset_number = ?", (str(serial), str(asset)))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        pass
+
+
+def restore_c7_verdict(conn, state, now: str) -> bool:
+    """Put back a verdict this cabinet already earned. True if restored.
+
+    Restores the FULL verdict, pairs included: a stored row is only ever
+    written once every blocking pair agreed, so there is nothing left
+    outstanding. The outstanding machinery stays live for a verdict
+    reached in THIS run.
+    """
+    key = _verdict_key(state)
+    if conn is None or key is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT verified_at, detail FROM c7_verdicts WHERE "
+            "serial_number = ? AND asset_number = ?", key).fetchone()
+    except sqlite3.Error:
+        return False
+    if not row:
+        return False
+    state.c7_verified = True
+    state.c7_disagreements = 0
+    state.c7_disagreeing = ()
+    state.c7_pairs_outstanding = ()
+    state.c7_verified_epoch = state.epoch_id
+    print(f"[{now}] Table C-7 was ALREADY VERIFIED on this cabinet "
+          f"(serial {key[0]}, asset {key[1]}) at {row[0]}, and the "
+          "interrogation says it is the same machine with no RAM clear. "
+          "Not re-verifying. Using C-7.")
+    return True
+
+
 def seed_meter_baseline(client, state, now: str) -> bool:
     """One LP 0x0F before the lockout: prove the link, and leave a
     baseline behind. Returns whether the cabinet answered.
@@ -1490,6 +1573,36 @@ CREATE TABLE IF NOT EXISTS poll_errors (
 --
 -- Not poller_lifecycle, which db_maintain prunes. A cabinet locked out of
 -- play must not become playable again because its evidence aged out.
+-- A POSITIVE Table C-7 VERDICT, KEYED ON THE CABINET -- NOT ON THE EPOCH.
+--
+-- Operator, 2026-11-29: "if the machine had already given VERIFIED
+-- before, and if interrogation verifies that the machine is the same
+-- machine; then we don't have to verify C7 again."
+--
+-- NOT THE EPOCH, and his own server log is why. An epoch is an unbroken
+-- run of OBSERVATION, not a cabinet: a cable out for forty seconds ends
+-- one, and `epoch 5 (comms_restored) on the same cabinet` is exactly
+-- that. The in-memory check at c7_verified_epoch carries the comment "A
+-- DIFFERENT CABINET, OR THE SAME ONE CLEARED, EARNS ITS OWN TRUST" --
+-- which is right, and is not what keying on epoch_id implements.
+--
+--   poller restart   same serial   KEEP   nothing about the cabinet changed
+--   comms gap        same serial   KEEP   events lost, firmware identical
+--   RAM clear        same serial   DROP   meters reset; it earns trust again
+--   machine swap     new serial    DROP   a different key entirely
+--
+-- ONLY POSITIVE VERDICTS ARE STORED, which gives the operator's second
+-- case for free: a cabinet that never verified, or was distrusted, has
+-- no row and is re-tested on the next connection.
+CREATE TABLE IF NOT EXISTS c7_verdicts (
+    serial_number TEXT NOT NULL,
+    asset_number  TEXT NOT NULL,
+    verified_at   TEXT NOT NULL,
+    epoch_id      INTEGER,
+    detail        TEXT,
+    PRIMARY KEY (serial_number, asset_number)
+);
+
 CREATE TABLE IF NOT EXISTS play_lockout (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     locked_at TEXT,               -- NULL: no lockout is held by this gateway
@@ -3247,6 +3360,10 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
             if changed:
                 detail += f"; {changed[1]} (a RAM clear wipes the asset number)"
             state.epoch_id = open_epoch(conn, now, "ram_clear", identity, detail)
+            # A CLEARED CABINET EARNS ITS TRUST AGAIN. Its meters are back at
+            # zero, so the numbers a previous verdict agreed on no longer
+            # exist. The row goes and the next sweep re-measures.
+            forget_c7_verdict(conn, identity, now)
             # The machine queues its meter-reset announcement in a NON-VOLATILE
             # buffer (§2.2.1), so a clear performed while the gateway was
             # stopped is still waiting to be drained when it starts. Both
@@ -3441,6 +3558,10 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
               f"confirmed over {CLEAR_CONFIRM_CYCLES} cycles; first seen "
               f"{state.clear_first_seen_at}")
     state.epoch_id = open_epoch(conn, now, "ram_clear", state.identity or {}, detail)
+    # A CLEARED CABINET EARNS ITS TRUST AGAIN. Its meters are back at
+    # zero, so the numbers a previous verdict agreed on no longer
+    # exist. The row goes and the next sweep re-measures.
+    forget_c7_verdict(conn, state.identity or {}, now)
     state.clear_candidate_cycles = 0
     state.clear_first_seen_at = None
     state.clear_baseline = None
@@ -6752,6 +6873,9 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             # every cycle.
             state.c7_verified = False
             state.c7_pairs_outstanding = ()
+            # AND FORGET THE STORED ONE. A cabinet whose verdict was
+            # revoked must not have the next connection restore it.
+            forget_c7_verdict(conn, getattr(state, "identity", None), now)
             detail = ("Table C-7 VERDICT REVOKED. It was verified against "
                       "the validation meters, then disagreed with this "
                       f"cabinet's own single-meter polls on "
@@ -6778,6 +6902,10 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         state.c7_disagreements = 0
         state.c7_pairs_outstanding = still_owed
         if not still_owed:
+            remember_c7_verdict(
+                conn, state, now,
+                f"all {len(C7_VERIFY_PAIRS)} single-meter pairs confirmed "
+                "after the verdict")
             print(f"[{now}] Table C-7 single-meter pairs CONFIRMED too: all "
                   f"{len(C7_VERIFY_PAIRS)} agree, so drop, jackpot, "
                   "cancelled credits and games won/lost are now covered as "
@@ -6833,6 +6961,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
 
     if silent_with_money:
         state.c7_verified = False
+        forget_c7_verdict(conn, getattr(state, "identity", None), now)
         detail = ("Table C-7 IS SILENT ON VALIDATED MONEY THIS CABINET "
                   f"REPORTS: {'; '.join(silent_with_money)}. Not using C-7 "
                   "for money on this machine. A meter C-7 calls unsupported "
@@ -6889,6 +7018,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
                   f"distrusted on this machine): {'; '.join(mismatches)}")
             return
         state.c7_verified = False
+        forget_c7_verdict(conn, getattr(state, "identity", None), now)
         detail = ("Table C-7 DISAGREES with this cabinet's own single-meter "
                   f"polls on {state.c7_disagreements} consecutive sweeps, "
                   f"latest {disagree} of {len(C7_VERIFY_PAIRS)} comparable "
@@ -6941,6 +7071,11 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         return
     if agree >= C7_VERIFY_MIN_NONZERO:
         state.c7_verified = True
+        # REMEMBERED ONLY WHEN NOTHING IS OUTSTANDING. A verdict with
+        # pairs still owed is not the finished article, and storing it
+        # would let the next connection skip the pairs for ever -- drop
+        # and jackpot never checked on a cabinet that reconnects often.
+        # The confirmation pass stores it when the last pair clears.
         # WHAT THE VERDICT DID NOT COVER, WRITTEN DOWN RATHER THAN NOTED.
         # A pair already compared and agreed on this cycle is settled; the
         # rest are owed, and the confirmation pass above collects them.
@@ -6948,6 +7083,11 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             f"{c7_column}/{sm_column}"
             for c7_column, sm_column in C7_VERIFY_PAIRS
             if f"{c7_column}/{sm_column}" not in compared))
+        if not state.c7_pairs_outstanding:
+            remember_c7_verdict(
+                conn, state, now,
+                f"{agree} non-zero meter(s) agreed; all "
+                f"{len(C7_VERIFY_PAIRS)} single-meter pairs compared")
         # NAME THE SOURCE, because the two are not interchangeable and the
         # old wording claimed the one it had not used. On 2026-11-29 the
         # verdict came entirely from the sixty money meters -- 0x6F against
@@ -8310,7 +8450,16 @@ def poll_and_log(
     # Checked here rather than at each open_epoch() so no call site can
     # be forgotten, and before the fallback gate below reads the verdict.
     if state.c7_verified_epoch != state.epoch_id:
-        state.c7_verified, state.c7_disagreements = None, 0
+        # A NEW EPOCH IS NOT NECESSARILY A NEW CABINET, and until
+        # 2026-11-29 this line treated it as one. An epoch ends when
+        # OBSERVATION breaks -- a cable out for forty seconds opens
+        # `comms_restored` on a machine that never changed -- so a
+        # verdict measured on that cabinet was being thrown away for a
+        # gap in our own records. The stored verdict is keyed on the
+        # cabinet, so a restore here keeps it across the gap and a RAM
+        # clear, which deletes the row, still forfeits it.
+        if not restore_c7_verdict(conn, state, now):
+            state.c7_verified, state.c7_disagreements = None, 0
         state.c7_verified_epoch = state.epoch_id
 
     c7_said: dict = {}
@@ -10233,7 +10382,23 @@ def main() -> int:
     # Conditional on holding a lockout: on every other run the first
     # cycle's own "unknown counts as moved" is the right answer and this
     # would be a poll spent buying nothing.
-    if state.gaming_disabled_at is not None:
+    # DOES THIS CABINET ALREADY HAVE A VERDICT? Operator, 2026-11-29:
+    # "if the verdict is to keep, we can unlock the machine. otherwise
+    # lockup will continue until c7 verdict is reached."
+    #
+    # Here, and not before the lockout: the identity has to be READ
+    # before it can be trusted, and reading it is what the interrogation
+    # just did. A known-good cabinet is therefore locked out for the
+    # interrogation itself -- ~47s rather than ~86s -- and released on
+    # this line. Cutting that to zero would mean believing the cabinet's
+    # identity before checking it, which is the one thing the lockout
+    # exists to prevent, and the operator's answer was unambiguous: "The
+    # thing I prioritize is the integrity."
+    if restore_c7_verdict(conn, state, utc_now()):
+        release_c7_play_lockout(client, conn, state, utc_now(),
+                                time.monotonic(),
+                                args.c7_verdict_timeout_seconds)
+    elif state.gaming_disabled_at is not None:
         seed_meter_baseline(client, state, utc_now())
 
     print("Ctrl-C to stop." if args.cycles == 0 else f"Will stop after {args.cycles} cycle(s).")
