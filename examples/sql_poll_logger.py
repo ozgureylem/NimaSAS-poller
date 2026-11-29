@@ -6483,7 +6483,8 @@ def _dispatch_exception(
 
 def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
                 *, reason: str, gap_seconds: float | None = None,
-                heartbeat=None, monotonic_fn=time.monotonic) -> int:
+                heartbeat=None, monotonic_fn=time.monotonic,
+                on_identity_known=None) -> int:
     """Everything the machine will tell us about itself, in one pass.
 
     Run on first connect and whenever the link has been down long enough for
@@ -6548,6 +6549,39 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     if heartbeat:
         heartbeat()
 
+    # THE IDENTITY IS SETTLED HERE, AND NOTHING AFTER THIS NEEDS THE
+    # CABINET DARK. Operator, 2026-11-29: "The verdict needs three fields
+    # (serial, asset, sas_version) from one short exchange... Read
+    # identity first, restore, release play, then finish interrogating -
+    # is correct."
+    #
+    # This reverses his earlier ruling, which was that the lockout covers
+    # the whole interrogation because "the identity has to be READ before
+    # it can be trusted". It still does -- read_identity() above is that
+    # read, and the epoch comparison that follows it is what decides
+    # whether this is the same machine. What changes is that the ~46s of
+    # game descriptions after this line no longer wait behind a decision
+    # that has already been taken. Measured on asset 246: 47.2s of
+    # lockout, 1.4ms of it the verdict.
+    #
+    # The callback restores the stored verdict and gives play back. It
+    # does NOTHING when there is no stored verdict -- then the lockout
+    # runs on to its own bound, which is the operator's rule unchanged:
+    # "otherwise lockup will continue until c7 verdict is reached."
+    #
+    # Wrapped, because an interrogation that died trying to UNLOCK a
+    # cabinet would leave it locked -- the one outcome worse than locking
+    # it for 47s.
+    if on_identity_known is not None:
+        try:
+            on_identity_known(identity)
+        except Exception as e:                      # noqa: BLE001
+            print(f"[{now}] early release after the identity read failed "
+                  f"({type(e).__name__}: {e}); the lockout now runs to its "
+                  "own bound instead.", file=sys.stderr)
+            _record_poll_error(conn, now, "c7_play_lockout",
+                               "EarlyReleaseFailed", f"{type(e).__name__}: {e}")
+
     features = None
     try:
         f = client.send_enabled_features()
@@ -6576,9 +6610,31 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     interrogation_id = cur.lastrowid
     _safe_commit(conn, now)
 
-    games = _interrogate_games(client, conn, interrogation_id, heartbeat)
-    redeemed = _interrogate_last_redeemed(client, heartbeat)
+    # TICKET HISTORY FIRST, GAME DESCRIPTIONS LAST. Operator, 2026-11-29:
+    # "just one thing; priority is ticket out and ticket in history."
+    #
+    # It had been the other way round, which put the only two reads that
+    # RECOVER something behind the ~96 long polls that recover nothing.
+    #
+    #   ticket-out records are a DESTRUCTIVE read -- LP 0x4D function 0x00
+    #     is "next unread, mark as read" -- and they are the machine's only
+    #     account of tickets printed while this gateway was not listening.
+    #     Nothing else can produce them later.
+    #   last redeemed (LP 0x71/FF) is ONE CYCLE DEEP (SS15.12). The
+    #     interrogation is the last chance to see whatever is still in it,
+    #     and every poll that goes first is a chance for it to be gone.
+    #   game descriptions are static configuration. LP 0x53 and LP 0xB5
+    #     will answer identically in an hour, tomorrow, or on the next
+    #     interrogation. Losing them to a dropped link costs a re-read.
+    #
+    # So if an interrogation is cut short -- a cable, a crash, a power
+    # cut -- the money survives and the catalogue is what is missing. That
+    # is the right way round, and with the early release above it is also
+    # the order that gets the recoverable data while the cabinet is still
+    # dark and quiet.
     tickets = backfill_ticket_out_history(client, conn)
+    redeemed = _interrogate_last_redeemed(client, heartbeat)
+    games = _interrogate_games(client, conn, interrogation_id, heartbeat)
 
     conn.execute(
         "UPDATE interrogations SET games_found = ?, ticket_out_records = ?, "
@@ -10550,9 +10606,27 @@ def main() -> int:
         startup_heartbeat = _make_heartbeat(client, conn, utc_now(),
                                             startup_codes, rte=False,
                                             state=state)
+        # GIVE PLAY BACK THE MOMENT THE IDENTITY IS KNOWN, not when the
+        # whole interrogation finishes. See interrogate()'s hook for the
+        # operator's wording and for why this reverses his earlier ruling.
+        #
+        # The restore is the ONLY thing that can release here: a cabinet
+        # with no stored verdict stays locked out and reaches its verdict
+        # the way it always did. So this cuts the lockout on a known-good
+        # cabinet from ~47s to the identity read, and changes nothing at
+        # all on a new one.
+        def _release_if_already_verified(_identity) -> None:
+            if state.gaming_disabled_at is None:
+                return
+            if restore_c7_verdict(conn, state, utc_now()):
+                release_c7_play_lockout(client, conn, state, utc_now(),
+                                        time.monotonic(),
+                                        args.c7_verdict_timeout_seconds)
+
         try:
             interrogate(client, conn, state, utc_now(), reason="first_connect",
-                        heartbeat=startup_heartbeat)
+                        heartbeat=startup_heartbeat,
+                        on_identity_known=_release_if_already_verified)
         except SASError as e:
             print(f"  interrogation failed: {type(e).__name__}: {e}", file=sys.stderr)
             print("  Continuing; the cycle's own identity check still runs.",
@@ -10728,6 +10802,13 @@ def main() -> int:
     # identity before checking it, which is the one thing the lockout
     # exists to prevent, and the operator's answer was unambiguous: "The
     # thing I prioritize is the integrity."
+    #
+    # STILL HERE AFTER THE EARLY RELEASE, and not redundant. The hook
+    # above fires only on the first_connect interrogation; this covers
+    # the paths that do not run one, and the cabinet whose early release
+    # raised. Both calls are idempotent -- release_c7_play_lockout()
+    # returns on gaming_disabled_at being None, and a re-stamped verdict
+    # is silent -- so the second visit costs nothing and says nothing.
     if restore_c7_verdict(conn, state, utc_now()):
         release_c7_play_lockout(client, conn, state, utc_now(),
                                 time.monotonic(),
