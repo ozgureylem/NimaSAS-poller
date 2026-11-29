@@ -317,6 +317,25 @@ def queue_depth(conn: sqlite3.Connection, tables: list[str]) -> int:
         for t in tables)
 
 
+def money_depth(conn: sqlite3.Connection, tables: list[str]) -> int:
+    """Undrained rows in the MONEY tables alone -- DRAIN_PRIORITY, which
+    this file already orders first and already calls "money first".
+
+    `queue_depth` is one total, and after a server loss it is dominated by
+    machine_events: 573,666 of 597,558 rows on 2026-11-28, with the ticket
+    tables making up 341. A floor waiting for `queue_depth` to reach zero
+    waits for the events; a floor waiting to know whether a ticket was
+    redeemed waits only for this, and on that night it was satisfied
+    within two seconds of the replay opening.
+
+    Counted over the partial index `ensure_drain_indexes` builds, so it is
+    as cheap as the backlog is small and free when there is none.
+    """
+    return sum(conn.execute(
+        f'SELECT COUNT(*) FROM "{t}" WHERE synced_at IS NULL').fetchone()[0]
+        for t in tables if t in DRAIN_PRIORITY)
+
+
 def collect_events(conn: sqlite3.Connection, tables: list[str],
                    max_events: int, byte_bound: int = DRAIN_BYTE_BOUND,
                    epochs: list[dict] | None = None):
@@ -677,6 +696,7 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
     return {
         "timestamp": utc_now(),
         "queue_depth": queue_depth(conn, tables),
+        "money_depth": money_depth(conn, tables),
         "pool_status": pool,
         "egm_status": {
             "online": age is not None and age < EGM_ONLINE_WINDOW_S,

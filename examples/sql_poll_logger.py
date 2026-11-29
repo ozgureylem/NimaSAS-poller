@@ -601,6 +601,156 @@ DECREASE_CHECK_FIELDS = tuple(
     f for f in ALL_METER_FIELDS
     if f not in GAUGE_METER_FIELDS and f not in RESET_ON_EVENT_METER_FIELDS)
 
+# The ONLY meters that both Table C-7 and the single-meter long polls can
+# read. Nine overlap; c7_current_credits is a gauge and moves between the
+# two polls of one sweep, so eight are comparable.
+#
+# Operator, 2026-11-28: "What I actually want is a full meter sweep when a
+# gateway is connected to a new machine, only after verifying that C7
+# table is matching the full meters, then we can use C7. And if c7 never
+# works, then we use the fallback on that particular egm."
+#
+# WHAT AGREEMENT PROVES, AND WHAT IT DOES NOT. These eight span codes 0x00
+# to 0x24 and four-byte BCD, so a framing or offset fault in the C-7
+# reader shows up here. They CANNOT prove the other 146 decode correctly:
+# nothing else on the wire can read those, which is the whole reason the
+# fallback list exists.
+C7_VERIFY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("c7_total_coin_in_credits", "sm_total_coin_in"),
+    ("c7_total_coin_out_credits", "sm_total_coin_out"),
+    ("c7_total_jackpot_credits", "sm_total_jackpot"),
+    ("c7_total_cancelled_credits", "sm_total_cancelled_credits"),
+    ("c7_games_played", "sm_games_played"),
+    ("c7_games_won", "sm_games_won"),
+    ("c7_games_lost", "sm_games_lost"),
+    ("c7_total_drop_credits", "sm_total_drop"),
+)
+# A RAM-CLEARED CABINET READS ZERO ON ALL EIGHT, and zero equals zero.
+# Accepting that would "verify" C-7 on exactly the event that triggers the
+# check -- a new epoch is usually a RAM clear -- and prove nothing at all.
+# So a verdict needs this many pairs that AGREE and are NON-ZERO; until
+# then the answer is "not yet", not "yes".
+C7_VERIFY_MIN_NONZERO = 2
+# AND A DISAGREEMENT HAS TO PERSIST. The C-7 chunk and the single-meter
+# poll for the same meter happen at different moments of one sweep, so a
+# game completing between them moves games_won by one and coin_in by a
+# bet -- legitimately, on any machine being played. A decode fault does
+# not come and go: it disagrees every cycle. Same shape as
+# C7_EMPTY_SWEEPS_BEFORE_GIVING_UP, and for the same reason.
+C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST = 3
+
+
+# Money meters that Table C-7 is the ONLY source for. Audited
+# 2026-11-28 against SINGLE_METER_COLUMNS, TICKET_METER_CODES and
+# VALIDATION_METER_COLUMNS: these 60 appear in none of them.
+#
+# THE INTERLOCK ABOVE SAYS a cabinet without LP 0x6F 'still has most
+# of those meters behind the 39 single polls'. MOST, not all --
+# and the ones it does not have are the money. Operator,
+# 2026-11-28: "We won't ignore any money moving meter especially
+# if they exist on c7 table."
+#
+# Read through LP 0x2F, ten at a time, ONLY when decide_c7_support()
+# has ruled the cabinet out -- never as a second source alongside a
+# working C-7 sweep (operator: "fallback only. Only if EGM doesn't
+# provide c7 table"). They land in the SAME c7_* columns, so every
+# report and query is indifferent to which transport fetched them.
+C7_FALLBACK_METER_CODES: tuple[MeterCode, ...] = (
+    MeterCode.TOTAL_HAND_PAID_CANCELLED_CREDITS,
+    MeterCode.TOTAL_CREDITS_FROM_COIN_ACCEPTOR,
+    MeterCode.TOTAL_CREDITS_PAID_FROM_HOPPER,
+    MeterCode.TOTAL_CREDITS_FROM_COINS_TO_DROP,
+    MeterCode.TOTAL_CREDITS_FROM_BILLS_ACCEPTED,
+    MeterCode.TOTAL_TICKET_IN_CREDITS,
+    MeterCode.TOTAL_TICKET_OUT_CREDITS,
+    MeterCode.TOTAL_ELECTRONIC_TRANSFERS_TO_GAMING_MACHINE_CREDITS,
+    MeterCode.TOTAL_ELECTRONIC_TRANSFERS_TO_HOST_CREDITS,
+    MeterCode.TOTAL_RESTRICTED_AMOUNT_PLAYED_CREDITS,
+    MeterCode.TOTAL_NONRESTRICTED_AMOUNT_PLAYED_CREDITS,
+    MeterCode.CURRENT_RESTRICTED_CREDITS,
+    MeterCode.TOTAL_MACHINE_PAID_PAYTABLE_WIN_CREDITS,
+    MeterCode.TOTAL_MACHINE_PAID_PROGRESSIVE_WIN_CREDITS,
+    MeterCode.TOTAL_MACHINE_PAID_EXTERNAL_BONUS_WIN_CREDITS,
+    MeterCode.TOTAL_ATTENDANT_PAID_PAYTABLE_WIN_CREDITS,
+    MeterCode.TOTAL_ATTENDANT_PAID_PROGRESSIVE_WIN_CREDITS,
+    MeterCode.TOTAL_ATTENDANT_PAID_EXTERNAL_BONUS_WIN_CREDITS,
+    MeterCode.TOTAL_WON_CREDITS,
+    MeterCode.TOTAL_HAND_PAID_CREDITS,
+    MeterCode.TOTAL_CREDITS_FROM_EXTERNAL_COIN_ACCEPTOR,
+    MeterCode.TOTAL_CASHABLE_TICKET_IN_CREDITS,
+    MeterCode.TOTAL_REGULAR_CASHABLE_TICKET_IN_CREDITS,
+    MeterCode.TOTAL_RESTRICTED_PROMOTIONAL_TICKET_IN_CREDITS,
+    MeterCode.TOTAL_NONRESTRICTED_PROMOTIONAL_TICKET_IN_CREDITS,
+    MeterCode.TOTAL_CASHABLE_TICKET_OUT_CREDITS,
+    MeterCode.TOTAL_RESTRICTED_PROMOTIONAL_TICKET_OUT_CREDITS,
+    MeterCode.ELECTRONIC_REGULAR_CASHABLE_TRANSFERS_TO_GAMING_MACHINE_CREDITS,
+    MeterCode.ELECTRONIC_RESTRICTED_PROMOTIONAL_TRANSFERS_TO_GAMING_MACHINE_CREDITS,
+    MeterCode.ELECTRONIC_NONRESTRICTED_PROMOTIONAL_TRANSFERS_TO_GAMING_MACHINE_CREDITS,
+    MeterCode.ELECTRONIC_DEBIT_TRANSFERS_TO_GAMING_MACHINE_CREDITS,
+    MeterCode.ELECTRONIC_REGULAR_CASHABLE_TRANSFERS_TO_HOST_CREDITS,
+    MeterCode.ELECTRONIC_RESTRICTED_PROMOTIONAL_TRANSFERS_TO_HOST_CREDITS,
+    MeterCode.ELECTRONIC_NONRESTRICTED_PROMOTIONAL_TRANSFERS_TO_HOST_CREDITS,
+    MeterCode.TOTAL_VALUE_OF_BILLS_CURRENTLY_IN_STACKER_CREDITS,
+    MeterCode.TOTAL_CREDITS_FROM_BILLS_TO_DROP,
+    MeterCode.TOTAL_CREDITS_FROM_BILLS_DIVERTED_TO_HOPPER,
+    MeterCode.TOTAL_CREDITS_FROM_BILLS_DISPENSED_FROM_HOPPER,
+    MeterCode.REGULAR_CASHABLE_TICKET_IN_CENTS,
+    MeterCode.VALIDATION_RESTRICTED_TICKET_IN_CENTS,
+    MeterCode.NONRESTRICTED_TICKET_IN_CENTS,
+    MeterCode.REGULAR_CASHABLE_TICKET_OUT_CENTS,
+    MeterCode.VALIDATION_RESTRICTED_TICKET_OUT_CENTS,
+    MeterCode.DEBIT_TICKET_OUT_CENTS,
+    MeterCode.VALIDATED_CANCELLED_CREDIT_HANDPAY_RECEIPT_PRINTED_CENTS,
+    MeterCode.VALIDATED_JACKPOT_HANDPAY_RECEIPT_PRINTED_CENTS,
+    MeterCode.VALIDATED_CANCELLED_CREDIT_HANDPAY_NO_RECEIPT_CENTS,
+    MeterCode.VALIDATED_JACKPOT_HANDPAY_NO_RECEIPT_CENTS,
+    MeterCode.IN_HOUSE_CASHABLE_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.IN_HOUSE_RESTRICTED_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.IN_HOUSE_NONRESTRICTED_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.DEBIT_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.IN_HOUSE_CASHABLE_TRANSFERS_TO_TICKET_CENTS,
+    MeterCode.IN_HOUSE_RESTRICTED_TRANSFERS_TO_TICKET_CENTS,
+    MeterCode.DEBIT_TRANSFERS_TO_TICKET_CENTS,
+    MeterCode.BONUS_CASHABLE_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.BONUS_NONRESTRICTED_TRANSFERS_TO_GAMING_MACHINE_CENTS,
+    MeterCode.IN_HOUSE_CASHABLE_TRANSFERS_TO_HOST_CENTS,
+    MeterCode.IN_HOUSE_RESTRICTED_TRANSFERS_TO_HOST_CENTS,
+    MeterCode.IN_HOUSE_NONRESTRICTED_TRANSFERS_TO_HOST_CENTS,
+)
+C7_FALLBACK_COLUMNS: tuple[str, ...] = tuple(
+    f"c7_{m.name.lower()}" for m in C7_FALLBACK_METER_CODES)
+# LP 0x2F carries no per-meter size byte (§7.3), so ten is the cap.
+C7_FALLBACK_CHUNK_SIZE = 10
+C7_FALLBACK_CHUNK_COUNT = -(-len(C7_FALLBACK_METER_CODES)
+                            // C7_FALLBACK_CHUNK_SIZE)
+
+# EVERY COLUMN THE VERIFICATION COMPARES, DERIVED -- NEVER HAND-PICKED.
+#
+# machine_moved_this_cycle() shipped watching six counters: games played,
+# coin in and coin out, on both sides. The comparison it guards reads
+# SEVENTY-SIX -- the sixteen in C7_VERIFY_PAIRS and the sixty the fallback
+# checks against itself -- so sixty-eight of them could move between the
+# two reads with the gate calling the cycle quiet. Each one that does is a
+# false disagreement, and three of those distrust a healthy C-7:
+#
+#   * a free game pays from the JACKPOT meter and takes nothing from coin
+#     in -- the operator hit exactly this on 2026-11-29;
+#   * a bill pushed in between the C-7 chunk and the 0x2F poll for the
+#     same meter moves DROP and BILLS ACCEPTED while no game is running;
+#   * an AFT landing mid-sweep moves
+#     c7_total_electronic_transfers_to_gaming_machine_credits, one of the
+#     sixty, so the gateway's own transfer could condemn the cabinet.
+#
+# The watch list is therefore the comparison list itself. Adding a pair to
+# C7_VERIFY_PAIRS can never again leave a hole in the gate, which is the
+# whole point of deriving it. Watching a BALANCE (current credits,
+# current restricted) rather than a counter is correct here: it only has
+# to answer "did anything compared move", not "did it go up".
+C7_MOVEMENT_WATCH: frozenset[str] = frozenset(
+    [column for pair in C7_VERIFY_PAIRS for column in pair]
+    + list(C7_FALLBACK_COLUMNS))
+
+
 # The 8 long-poll exchanges _poll_all_meters() always makes, regardless of
 # --skip-full-meter-sweep/--skip-table-c7-sweep: send_meters_10_through_15,
 # send_selected_meters (ticket meters), send_meters_11_through_15,
@@ -1447,6 +1597,21 @@ class PollState:
     # None = still deciding, True = answers, False = does not and the
     # sweep is off for the rest of this run.
     c7_supported: bool | None = None
+    # None = not yet judged, True = C-7 agreed with the full meter
+    # sweep on real numbers, False = it disagreed. Reset at every
+    # epoch, because the question is about THIS cabinet.
+    c7_verified: bool | None = None
+    c7_disagreements: int = 0
+    # The epoch the verdict was reached in. open_epoch() has ten call
+    # sites and a RAM clear does not use the same one as a machine swap,
+    # so resetting at each of them would miss one -- it already did.
+    # Comparing instead means any new epoch invalidates the verdict from
+    # wherever it was opened.
+    c7_verified_epoch: int | None = None
+    # Pairs seen disagreeing and NOT yet seen agreeing. A pair is only
+    # cleared by being compared again and matching -- a cycle that did
+    # not read it proves nothing about it.
+    c7_disagreeing: tuple = ()
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
@@ -4594,6 +4759,9 @@ def _poll_all_meters(
     now: str = "",
     full_sweep: bool = True,
     table_c7_sweep: bool = True,
+    c7_money_fallback: bool = False,
+    c7_said: dict | None = None,
+    c7_from_fallback: set | None = None,
     validation_meters_sweep: bool = True,
     last_accepted_bill_poll: bool = True,
     heartbeat=None,
@@ -4979,6 +5147,50 @@ def _poll_all_meters(
     else:
         for column in TABLE_C7_EXTENDED_COLUMNS:
             values[column] = None
+    if c7_said is None:
+        c7_said = {}
+    if c7_from_fallback is None:
+        c7_from_fallback = set()
+    if c7_money_fallback:
+        # THE MONEY, WHEN LP 0x6F IS NOT THERE TO CARRY IT.
+        #
+        # Set when decide_c7_support() has ruled the cabinet out, OR
+        # while C-7 has not yet been verified against the full meter
+        # sweep on THIS machine. Never by --skip-table-c7-sweep: that
+        # flag is an operator choosing to spend less wire time, and
+        # spending it here instead would defeat the choice. Operator,
+        # 2026-11-28: "fallback only. Only if EGM doesn't provide c7
+        # table", and "only after verifying that C7 table is matching
+        # the full meters, then we can use C7."
+        #
+        # Six LP 0x2F exchanges for 60 meters. They write the SAME
+        # c7_* columns the sweep above would have written, so nothing
+        # downstream has to know which transport answered -- and a
+        # meter this cabinet does not implement stays NULL either way.
+        for i in range(0, len(C7_FALLBACK_METER_CODES),
+                       C7_FALLBACK_CHUNK_SIZE):
+            if give_up_optional():
+                break
+            codes = C7_FALLBACK_METER_CODES[i:i + C7_FALLBACK_CHUNK_SIZE]
+            columns = C7_FALLBACK_COLUMNS[i:i + C7_FALLBACK_CHUNK_SIZE]
+            n = i // C7_FALLBACK_CHUNK_SIZE + 1
+            result = poll(f"send_selected_meters(c7 fallback {n})",
+                          client.send_selected_meters, list(codes))
+            if result is None:
+                continue      # unsupported here too; the NULLs stand
+            for column, code in zip(columns, codes):
+                # WHEN BOTH RAN, KEEP BOTH. In the provisional period C-7
+                # and this fallback read the SAME 60 meters by two
+                # different long polls, which is the only chance this
+                # system gets to check those 60 against anything at all:
+                # the eight single-meter overlaps cannot reach them.
+                # Operator, 2026-11-28: "until meters move, c7 and it's
+                # fallback both will work together, once cross check is
+                # successful, c7 only."
+                if table_c7_sweep and values.get(column) is not None:
+                    c7_said[column] = values[column]
+                values[column] = result.meters.get(code)
+                c7_from_fallback.add(column)
 
     if validation_meters_sweep:
         for vt in VALIDATION_METER_TYPES:
@@ -5777,24 +5989,182 @@ def crosscheck_single_against_c7(values: dict, previous: dict | None
     return found
 
 
-def c7_codes_answered(values: dict) -> int:
-    """How many Table C-7 columns this sweep actually filled.
+def c7_codes_answered(values: dict, from_fallback: set | None = None,
+                      c7_said: dict | None = None) -> int:
+    """How many Table C-7 columns LP 0x6F itself filled.
 
     Not how many were asked for. §7.21b lets a machine answer the poll and
     report an individual meter as unsupported (size 0), which arrives here
     as None -- a known absence, correctly NULL. The lab cabinet answers 125
     of 162 that way and is perfectly healthy. ZERO answered is the different
     thing: the cabinet is not doing Table C-7 at all.
+
+    AND NOT WHAT THE FALLBACK FILLED. The LP 0x2F money fallback writes 60
+    of these same columns, so counting them here would let a cabinet that
+    ignores 0x6F look like it answered sixty meters -- and support
+    detection would never rule it out, which is the one job it has. A
+    column the fallback wrote counts only if C-7 answered it too, which is
+    exactly what `c7_said` records.
     """
+    from_fallback = from_fallback or set()
+    c7_said = c7_said or {}
     return sum(1 for column in TABLE_C7_EXTENDED_COLUMNS
-               if values.get(column) is not None)
+               if values.get(column) is not None
+               and (column not in from_fallback or column in c7_said))
+
+
+def machine_moved_this_cycle(state: "PollState", values: dict) -> bool:
+    """Did anything the verification compares move since the previous cycle?
+
+    NOT "did play happen" -- that question is too narrow, and asking it
+    is what the first version got wrong. Every column in
+    C7_MOVEMENT_WATCH is one the verification reads twice, seconds apart
+    inside one 10-13s sweep: once in a C-7 chunk and once in the poll it
+    is checked against. Anything that moves in that gap is measuring the
+    gap, not the cabinet's honesty, and three such cycles distrust a
+    healthy C-7. Money moves without a game being played -- a bill, a
+    ticket, an AFT, a hand pay -- so the list is derived from the
+    comparison rather than guessed at. See C7_MOVEMENT_WATCH.
+
+    Unknown counts as moved: on the first cycle after a restart there is
+    nothing to compare against, and a verdict reached on a cabinet that
+    might have been in play is worth less than waiting one cycle.
+    """
+    if not state.last_meters:
+        return True
+    for column in C7_MOVEMENT_WATCH:
+        was, now_ = state.last_meters.get(column), values.get(column)
+        if was is not None and now_ is not None and was != now_:
+            return True
+    return False
+
+
+def verify_c7_against_full_meters(state: "PollState", values: dict,
+                                  now: str,
+                                  conn: sqlite3.Connection | None = None,
+                                  *, c7_said: dict | None = None,
+                                  quiet: bool = True) -> None:
+    """Does this cabinet's Table C-7 agree with its own single-meter polls?
+
+    decide_c7_support() asks whether C-7 ANSWERS. This asks whether it
+    answers CORRECTLY, which is a different question and the one that
+    matters for money: a cabinet whose C-7 decodes shifted answers every
+    poll and passes support detection.
+
+    Runs only on a cycle that read both sweeps, and only until it reaches
+    a verdict. Until it does, C-7's money columns are not trusted and the
+    LP 0x2F fallback supplies them -- the operator's "only after verifying
+    that C7 table is matching the full meters, then we can use C7."
+    """
+    if state.c7_verified is not None:
+        return
+    if not quiet:
+        # A MOVING COUNTER IS NOT A DISAGREEMENT. Comparing two reads
+        # taken seconds apart while the machine is being played measures
+        # the gap between them, not the cabinet's honesty -- and three
+        # such cycles would condemn a healthy C-7. A floor machine is
+        # idle between players and overnight; the verdict waits for one
+        # of those.
+        return
+    agree = disagree = 0
+    mismatches = []
+
+    compared: set = set()
+    disagreed: set = set()
+
+    def compare(label: str, a, b) -> None:
+        nonlocal agree, disagree
+        if a is None or b is None:
+            return
+        compared.add(label)
+        if int(a) != int(b):
+            disagree += 1
+            disagreed.add(label)
+            mismatches.append(f"{label}: {a} vs {b}")
+        elif int(a) != 0:
+            agree += 1
+
+    for c7_column, sm_column in C7_VERIFY_PAIRS:
+        compare(f"{c7_column}/{sm_column}",
+                values.get(c7_column), values.get(sm_column))
+
+    # THE 60, AGAINST EACH OTHER. Only possible while the provisional
+    # period has both polls running, and it is the only check these ever
+    # get: no single-meter long poll can reach them. The operator's
+    # post-RAM-clear routine -- bill in, ticket out, ticket in -- moves
+    # three of them, which is what turns the all-zero stalemate into a
+    # verdict.
+    for column, c7_value in (c7_said or {}).items():
+        compare(f"{column} (0x6F vs 0x2F)", c7_value, values.get(column))
+
+    # A PAIR IS CLEARED ONLY BY AGREEING, NEVER BY BEING SKIPPED.
+    #
+    # The single-meter sweep runs every 593s on the floor unit, so the
+    # eight sm_* pairs are comparable on about one cycle in fifty. The
+    # first version reset the streak whenever a cycle happened to see no
+    # disagreement -- including the forty-nine cycles that could not see
+    # one. A pair that disagrees only when the full sweep runs would
+    # therefore reset every time and never reach three.
+    #
+    # Worse, it let the VERDICT through: on 2026-11-28 the floor gateway
+    # reported c7_total_drop_credits 35,791,667 against sm_total_drop
+    # 35,698,841, and VERIFIED C-7 on the next cycle, which had not read
+    # either of them.
+    outstanding = set(state.c7_disagreeing)
+    still_open = (outstanding - {p for p in compared if p not in disagreed}
+                  ) | disagreed
+    state.c7_disagreeing = tuple(sorted(still_open))
+
+    if disagree:
+        state.c7_disagreements += 1
+        if state.c7_disagreements < C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST:
+            # One sweep is not a measurement: see the constant.
+            print(f"[{now}] Table C-7 disagreed with the single-meter sweep "
+                  f"on {disagree} meter(s) "
+                  f"({state.c7_disagreements} of "
+                  f"{C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST} before C-7 is "
+                  f"distrusted on this machine): {'; '.join(mismatches)}")
+            return
+        state.c7_verified = False
+        detail = ("Table C-7 DISAGREES with this cabinet's own single-meter "
+                  f"polls on {state.c7_disagreements} consecutive sweeps, "
+                  f"latest {disagree} of {len(C7_VERIFY_PAIRS)} comparable "
+                  f"meters: {'; '.join(mismatches)}. Not using C-7 for money "
+                  "on this machine; the LP 0x2F fallback reads those meters "
+                  "instead. This is a DECODE fault, not an absent table -- "
+                  "C-7 answered.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        if conn is not None:
+            try:
+                conn.execute(
+                    "INSERT INTO poll_errors (occurred_at, poll_name, "
+                    "error_type, message) VALUES (?, ?, ?, ?)",
+                    (now, "table_c7", "C7Disagrees", detail))
+                _safe_commit(conn, now)
+            except sqlite3.Error:
+                pass
+        return
+
+    if still_open:
+        # Nothing disagreed THIS cycle, but something still has not been
+        # shown to agree. Operator, 2026-11-28: "i prefer false refusal
+        # than falsely accepting."
+        return
+    state.c7_disagreements = 0
+    if agree >= C7_VERIFY_MIN_NONZERO:
+        state.c7_verified = True
+        print(f"[{now}] Table C-7 VERIFIED against the full meter sweep: "
+              f"{agree} non-zero meter(s) agree to the unit. Using C-7 for "
+              "this machine.")
 
 
 def decide_c7_support(state: "PollState", values: dict, now: str,
                       conn: sqlite3.Connection | None = None, *,
                       probation_minutes: float = DEFAULT_C7_PROBATION_MINUTES,
                       mono_now: float = 0.0,
-                      sweep_completed: bool = True) -> None:
+                      sweep_completed: bool = True,
+                      from_fallback: set | None = None,
+                      c7_said: dict | None = None) -> None:
     """Decide, by measurement, whether this cabinet does Table C-7.
 
     Operator, 2026-11-12: "this only applies to machines that are giving
@@ -5846,7 +6216,7 @@ def decide_c7_support(state: "PollState", values: dict, now: str,
     if state.c7_first_sweep_at is None:
         state.c7_first_sweep_at = mono_now
     state.c7_sweeps_done += 1
-    answered = c7_codes_answered(values)
+    answered = c7_codes_answered(values, from_fallback, c7_said)
     if answered:
         state.c7_sweeps_with_data += 1
         state.c7_empty_streak = 0
@@ -7026,6 +7396,26 @@ def poll_and_log(
     if draining:
         state.drain_cycles += 1
 
+    # What C-7 said about the 60 money meters, when the fallback read them
+    # too. Empty unless the provisional period is running both.
+    # A DIFFERENT CABINET, OR THE SAME ONE CLEARED, EARNS ITS OWN TRUST.
+    # Checked here rather than at each open_epoch() so no call site can
+    # be forgotten, and before the fallback gate below reads the verdict.
+    if state.c7_verified_epoch != state.epoch_id:
+        state.c7_verified, state.c7_disagreements = None, 0
+        state.c7_verified_epoch = state.epoch_id
+
+    c7_said: dict = {}
+    c7_from_fallback: set = set()
+    # DECIDED ONCE, HERE, because the verdict can flip DURING this cycle.
+    # Evaluating the same expression again at the bottom to report the
+    # poll count read state.c7_verified AFTER verification had set it, so
+    # the one cycle that actually ran the fallback was the one cycle that
+    # did not count it: 28 polls reported as 22, on the floor gateway at
+    # 2026-11-28T23:39:16.
+    c7_fallback_due = ((state.c7_supported is False
+                        or (state.c7_verified is not True and c7_due))
+                       and not draining)
     try:
         values = _poll_all_meters(
             client,
@@ -7054,6 +7444,30 @@ def poll_and_log(
             heartbeat_every=heartbeat_every,
             full_sweep=full_due and not draining,
             table_c7_sweep=c7_due and not draining,
+            # THE PROVISIONAL PERIOD RUNS BOTH. Operator, 2026-11-28:
+            # "after meter reset it will be impossible to cross check
+            # because all meters will be 0. That should be the
+            # provisional period, until bill in test is done... until
+            # meters move, c7 and it's fallback both will work together,
+            # once cross check is successful, c7 only."
+            #
+            # What bounds it is their procedure, not a timer: a RAM clear
+            # is always followed by bill in, ticket out, ticket in -- and
+            # those three move total_credits_from_bills_accepted,
+            # total_ticket_out_credits and total_ticket_in_credits, all
+            # of which are in the 60. The test that proves the cabinet
+            # works is the test that ends the provisional period.
+            #
+            # PAIRED WITH THE C-7 SWEEP, not run on its own cadence. A
+            # provisional cycle that read no C-7 has nothing to compare
+            # against, and firing six polls on a cycle the cadence meant
+            # to be cheap would throw away exactly what the cadence
+            # bought. A cabinet with NO C-7 at all is the other case:
+            # there is nothing to pair with, so it runs whenever the
+            # sweep would have.
+            c7_money_fallback=c7_fallback_due,
+            c7_said=c7_said,
+            c7_from_fallback=c7_from_fallback,
             validation_meters_sweep=validation_due and not draining,
             last_accepted_bill_poll=last_accepted_bill_poll and not draining,
         )
@@ -7281,7 +7695,15 @@ def poll_and_log(
                           # state.draining is True only if the mid-sweep
                           # probe fired, since `draining` was False at the
                           # top. That means the C-7 chunks were abandoned.
-                          sweep_completed=not state.draining)
+                          sweep_completed=not state.draining,
+                          from_fallback=c7_from_fallback,
+                          c7_said=c7_said)
+        # Does it AGREE, not merely answer. Needs the full sweep in the
+        # same row, so it only reaches a verdict on a cycle that ran both.
+        if state.c7_supported is not False and not state.draining:
+            verify_c7_against_full_meters(
+                state, values, now, conn, c7_said=c7_said,
+                quiet=not machine_moved_this_cycle(state, values))
 
     # A gap long enough for the cable to have moved. Run here, after the
     # sweep, so the heartbeat is available to keep the exception queue
@@ -7445,6 +7867,7 @@ def poll_and_log(
         + (1 if last_accepted_bill_poll and not draining else 0)
         + (len(SINGLE_METER_COLUMNS) if full_due and not draining else 0)
         + (TABLE_C7_CHUNK_COUNT if c7_due and not draining else 0)
+        + (C7_FALLBACK_CHUNK_COUNT if c7_fallback_due else 0)
         + (len(VALIDATION_METER_TYPES)
            if validation_due and not draining else 0)
     )

@@ -344,6 +344,47 @@ def log(message: str) -> None:
     print(f"[{utc_now()}] {message}", flush=True)
 
 
+def _backfill_redeemed_at(conn) -> None:
+    """Fill redeemed_at for tickets already settled before the column
+    existed, from the completion rows in `ingest`.
+
+    Runs ONCE, from the migration that adds the column. Without it every
+    ticket recovered by the 2026-11-28 replay would carry no redemption
+    time at all -- and those are exactly the ones the operator needs a
+    time for, because they are the ones a disaster recovery produced.
+    """
+    rows = conn.execute(
+        "SELECT row_json FROM ingest WHERE table_name = "
+        "'ticket_in_completions'").fetchall()
+    settled: dict[str, str] = {}
+    for (row_json,) in rows:
+        try:
+            row = json.loads(row_json)
+            status = int(row["machine_status"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if status >> 5 != 0b000:
+            continue                      # not a positive completion
+        number = Service._bcd_digits(row.get("validation_data_hex") or "")
+        at = row.get("captured_at")
+        if number and at:
+            # Earliest wins: a ticket re-read by a second gateway
+            # database should keep the time the machine first took it.
+            if number not in settled or at < settled[number]:
+                settled[number] = at
+    if not settled:
+        return
+    filled = 0
+    for number, at in settled.items():
+        filled += conn.execute(
+            "UPDATE tickets SET redeemed_at = ? WHERE validation_number = ? "
+            "AND state = 'Redeemed' AND redeemed_at IS NULL",
+            (at, number)).rowcount
+    if filled:
+        log(f"migrated: redeemed_at filled on {filled} already-settled "
+            "ticket(s) from their drained completion rows")
+
+
 def open_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=30)
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -369,11 +410,18 @@ def open_db(path: str) -> sqlite3.Connection:
                          "redeemed_db_instance_id TEXT",
                          "redeemed_epoch_id INTEGER")),
             ("validation_log", ("db_instance_id TEXT", "epoch_id INTEGER")),
-            ("gateways", ("machine_json TEXT",))):
+            ("tickets", ("redeemed_at TEXT",)),
+            ("gateways", ("aft_daily_cents INTEGER",)),
+            ("gateways", ("machine_json TEXT",
+                          "last_queue_depth INTEGER",
+                          "last_money_depth INTEGER",
+                          "last_depth_at TEXT"))):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for column in columns:
             if column.split()[0] not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                if column.startswith("redeemed_at"):
+                    _backfill_redeemed_at(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_epoch "
                  "ON ingest (db_instance_id, epoch_id, table_name)")
     # A stand-in database created before 2026-11-12 has no pool_size.
@@ -666,7 +714,7 @@ class Service:
         return {"placed": placed, "no_epochs_reported": no_epochs,
                 "before_first_epoch": before_first}
 
-    def note_drain(self, client_id: str, queue_depth) -> None:
+    def note_drain(self, client_id: str, queue_depth, money_depth=None) -> None:
         """Raise `drain_stalled` when a gateway has rows waiting and none
         are arriving. Called on every heartbeat.
 
@@ -701,6 +749,17 @@ class Service:
         """
         if isinstance(queue_depth, bool) or not isinstance(queue_depth, int):
             return
+        # Recorded before the stall logic, and recorded even when the
+        # gateway is caught up: `recovery-status` needs the zero as much
+        # as the backlog, and a gateway that never reports one is a
+        # gateway nobody should reopen a floor on.
+        if isinstance(money_depth, bool) or not isinstance(money_depth, int):
+            money_depth = None
+        self.conn.execute(
+            "UPDATE gateways SET last_queue_depth = ?, last_money_depth = ?, "
+            "last_depth_at = ? WHERE client_id = ?",
+            (queue_depth, money_depth, utc_now(), client_id))
+        self.conn.commit()
         now, received = self.clock(), self.rows_received.get(client_id, 0)
         last_count, waiting_since, alerted, last_beat = self.drain_progress.get(
             client_id, (received, None, False, now))
@@ -1163,10 +1222,13 @@ class Service:
                     (instance, table, row_id, client_id, now,
                      json.dumps(row, sort_keys=True),
                      epoch["id"] if epoch else None))
+                where = (instance, epoch["id"]) if epoch else None
                 if table == "ticket_out_history":
-                    note = self._ticket_printed(
-                        client_id, row, now,
-                        (instance, epoch["id"]) if epoch else None)
+                    note = self._ticket_printed(client_id, row, now, where)
+                    if note:
+                        notes.append(note)
+                elif table == "ticket_in_completions":
+                    note = self._ticket_redeemed(client_id, row, now, where)
                     if note:
                         notes.append(note)
                 acks.append({"db_instance_id": instance, "table": table,
@@ -1183,6 +1245,84 @@ class Service:
         self.rows_received[client_id] = (
             self.rows_received.get(client_id, 0) + len(acks))
         return acks
+
+    def _ticket_redeemed(self, client_id: str, row: dict, now: str,
+                         redeemed_in: tuple | None = None):
+        """A drained ticket_in_completions row settles a ticket -- which
+        machine took it, and when. Runs inside ingest's transaction.
+
+        WHY INGEST AND NOT ONLY THE LIVE WIRE. Until 2026-11-28 this
+        server learned a redemption in exactly one place,
+        redemption_result(), reached only by a gateway talking to it in
+        real time. ticket_in_completions drained into `ingest` and nothing
+        ever read it. So after a restore the server could replay every row
+        a gateway held and still not know that a ticket had been paid --
+        which is how ...592187 (490) and ...294350 (1603), both redeemed
+        an hour earlier, came back from the 2026-11-28 replay looking like
+        live paper.
+
+        Operator, same night: "Disaster recovery; server pulls all the
+        data from gateways and learns which tickets were redeemed on which
+        machines." That is this method. The attribution columns are the
+        ones the live path already fills, so a redemption recovered from a
+        replay is indistinguishable from one seen as it happened.
+
+        A PENDING TICKET IS NOT TOUCHED. Pending means a gateway holds a
+        live lease right now; a replayed completion arriving underneath
+        that is a second claim on a ticket already settled once, so it is
+        reported and the live path is left to resolve the lease.
+        """
+        try:
+            number = self._bcd_digits(row.get("validation_data_hex") or "")
+            status = int(row["machine_status"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if number is None:
+            return None
+        # redemption_result()'s own rule, §12.2 step 3: "Redeemed is
+        # written only on positive completion, never on authorisation."
+        if status >> 5 != 0b000:
+            return None
+        existing = self.conn.execute(
+            "SELECT state FROM tickets WHERE validation_number = ?",
+            (number,)).fetchone()
+        if existing is None:
+            # Nothing to settle yet. reissue-printed reads these same rows
+            # and will create it Redeemed rather than Open, so the gap
+            # between the two is never a payable window.
+            return None
+        state = existing[0]
+        if state == "Redeemed":
+            return None                      # §11.1: a re-sent row changes nothing
+        if state == "Pending":
+            return ("redeemed_ticket_claimed_again",
+                    f"...{number[-6:]} is Pending at {client_id}, but a "
+                    "drained completion says a machine already redeemed it. "
+                    "The lease is left alone; look at both machines.")
+        if state == "Paid":
+            return ("paid_ticket_also_redeemed",
+                    f"...{number[-6:]} was paid at the cashdesk AND a "
+                    "machine redeemed it. Balance NOT changed. This is a "
+                    "double payment that has already happened.")
+        instance, epoch = redeemed_in if redeemed_in else (None, None)
+        # WHEN THE MACHINE TOOK IT, NOT WHEN WE HEARD ABOUT IT. The
+        # completion row carries the gateway's own captured_at, within a
+        # second or two of the redemption; `now` is whenever the replay
+        # reached this server, which after a disaster recovery is TODAY
+        # for every ticket however old.
+        #
+        # Operator, 2026-11-28: "after disaster recovery, i can't go
+        # check the issue properly and i can't tell surveillance which
+        # time frame they have to check on which machine." That is what
+        # this column is for.
+        self.conn.execute(
+            "UPDATE tickets SET state = 'Redeemed', redeemed_by = ?, "
+            "updated_at = ?, redeemed_at = ?, lease_client_id = NULL, "
+            "redeemed_db_instance_id = ?, redeemed_epoch_id = ? "
+            "WHERE validation_number = ? AND state != 'Redeemed'",
+            (client_id, now, row.get("captured_at") or now,
+             instance, epoch, number))
+        return None
 
     def _ticket_printed(self, client_id: str, row: dict, now: str,
                         printed_in: tuple | None = None):
@@ -1214,7 +1354,10 @@ class Service:
             return ("ticket_number_not_issued",
                     f"a ticket for {amount} cents was printed with "
                     f"...{number[-6:]}, which this server never issued. Not "
-                    "redeemable unless added with add-ticket.")
+                    "redeemable yet. After a restore, `reissue-printed` adds "
+                    "these back with the amount THIS row carries; add-ticket "
+                    "asks a human for the amount, which is how ...443468 came "
+                    "to hold 919216 against a wire record of 216.")
         kind = REDEEMABLE_TYPES.get(vtype, "cashable")
         cage_only = 1 if vtype in CAGE_ONLY_TYPES else 0
         if existing is None:
@@ -1316,6 +1459,508 @@ class Service:
             self.conn.execute("ROLLBACK")
             raise
 
+
+    @staticmethod
+    def _bcd_digits(hex_text: str) -> str | None:
+        """The 18-digit number inside a ticket-in row's validation data.
+
+        Table 15.11b: nine BCD bytes, decoded big-endian, exactly as the
+        poller does it (decode_bcd, then f"{n:018d}"). Inlined rather than
+        imported from saspy so this module stays standalone.
+        """
+        try:
+            data = bytes.fromhex(hex_text)
+        except (TypeError, ValueError):
+            return None
+        if len(data) != 9:
+            return None
+        out = []
+        for byte in data:
+            high, low = byte >> 4, byte & 0x0F
+            if high > 9 or low > 9:
+                return None
+            out.append(f"{high}{low}")
+        return f"{int(''.join(out)):018d}"
+
+    def _ticket_in_outcomes(self, client_id: str | None) -> tuple[set, set]:
+        """(redeemed, presented), from REPLAYED ticket-in rows in `ingest`.
+
+        ticket_out_history records that a ticket was PRINTED. It knows
+        nothing about whether the customer later put it back in a machine.
+        The server learns that from the live wire, in redemption_result(),
+        and a replayed ticket_in_completions row lands in `ingest` without
+        ever reaching that code -- so after a restore, a ticket that was
+        printed, redeemed and PAID looks exactly like one still in
+        somebody's pocket.
+
+        Found 2026-11-28 during the DR wipe: ...592187 (490) and ...294350
+        (1603), both redeemed an hour earlier, came back as never-issued.
+        Re-adding those as Open would have made paid paper payable twice.
+        """
+        redeemed: dict[str, tuple] = {}
+        presented: dict[str, list] = {}
+        extra, params = "", ()
+        if client_id is not None:
+            extra, params = " AND client_id = ?", (client_id,)
+        rows = self.conn.execute(
+            "SELECT table_name, row_json, client_id, db_instance_id, epoch_id "
+            "FROM ingest WHERE table_name IN "
+            "('ticket_in_events', 'ticket_in_completions')" + extra,
+            params).fetchall()
+        for table, row_json, row_client, instance, epoch in rows:
+            try:
+                row = json.loads(row_json)
+            except (TypeError, ValueError):
+                continue
+            number = self._bcd_digits(row.get("validation_data_hex") or "")
+            if number is None:
+                continue
+            when = row.get("captured_at") or "?"
+            if table == "ticket_in_events":
+                # A REFUSAL IS PROOF THE TICKET WAS NOT PAID, and treating
+                # it as "presented, outcome unknown" was circular: a
+                # ticket missing from the authority is refused at the
+                # machine, the refusal writes this row, and the row then
+                # stopped reissue-printed from putting the ticket back --
+                # so it could never become redeemable again. Hit on
+                # 2026-11-28 with ...581858, a 619.90 restricted ticket
+                # the operator had just tried to insert.
+                #
+                # Only SERVER ALLOW leaves the outcome genuinely open.
+                decision = str(row.get("authority_decision") or "")
+                if decision.startswith(("SERVER REJECT", "REFUSED LOCALLY")):
+                    continue
+                presented.setdefault(number, []).append(
+                    (when, decision or "no decision recorded -- the poller "
+                                       "had no server authority then"))
+
+            if table != "ticket_in_completions":
+                continue
+            try:
+                status = int(row["machine_status"])
+            except (KeyError, TypeError, ValueError):
+                presented.setdefault(number, []).append(
+                    (when, "a completion with no readable status"))
+                continue
+            # redemption_result()'s own three-way rule, §12.2 step 3.
+            # REJECTED IS NOT UNKNOWN: category >= 0b100 is the machine
+            # saying it did not keep the ticket, which is proof of
+            # non-payment exactly as a SERVER REJECT is. Only the middle
+            # categories are genuinely unresolved.
+            #
+            # Missed on the first pass, and it mattered: six tickets the
+            # operator was holding sat in "presented, outcome unknown"
+            # when the machines had plainly handed them back.
+            if status >> 5 >= 0b100:
+                continue
+            if status >> 5 == 0b000:
+                # WHICH machine, not just that it happened. Operator,
+                # 2026-11-28: "the server pulls all the data from gateways
+                # and learns which tickets were redeemed on which
+                # machines." A ticket recovered this way must be as well
+                # attributed as one settled live.
+                redeemed[number] = (row_client, instance, epoch, when)
+                continue
+            presented.setdefault(number, []).append(
+                (when, f"a completion with status 0x{status:02X} -- neither "
+                       "a positive redemption nor a rejection"))
+        return redeemed, presented
+
+    # How long a gateway keeps a redemption record. MUST equal
+    # db_maintain.DEFAULT_RETENTION_HOURS, which is what actually prunes
+    # them; a test asserts it, because the two live in different files
+    # and nothing else would notice them drifting apart.
+    #
+    # WHY IT BOUNDS THIS COMMAND. "No redemption record" means a ticket
+    # was never redeemed ONLY while a redemption would still be on the
+    # gateway to find. Past that, silence means nothing -- the record may
+    # simply have been pruned -- and restoring such a ticket to Open
+    # would make paper the machine already ate payable again. Operator,
+    # 2026-11-28: "if a ticket was already redeemed on the machine or at
+    # the cashdesk, it must be refused."
+    COMPLETION_RETENTION_HOURS = 30 * 24.0
+
+    def reissue_printed(self, *, client_id: str | None = None,
+                        actor: str = "unknown", reason: str = "",
+                        apply: bool = False,
+                        restore: str | None = None) -> dict:
+        """Re-add tickets the EGM printed whose ISSUE record this server lost.
+
+        After a restore, `tickets` and `issued_numbers` can be empty while
+        the gateway still holds -- and replays -- every ticket_out_history
+        row it ever drained. Those rows raise ticket_number_not_issued and
+        the paper stays unredeemable until someone adds it by hand.
+
+        Doing that by hand is how ...443468 came to carry 919216 cents
+        against a wire record of 216 (seen 2026-11-28, printed 2026-11-12,
+        re-typed 2026-11-13 "after the 2026-11-13 database loss"): a human
+        entered an amount from memory and was wrong by a factor of 4,255.
+        §11.1 refused to overwrite the drained row and raised
+        late_event_contradicts_ticket instead, which is the only reason
+        anybody found out.
+
+        So this asks nobody to type an amount. Every field comes from the
+        drained row the EGM itself produced, decoded exactly as
+        _ticket_printed() would have decoded it had the issue record
+        survived: kind and cage_only from the validation type, pool and
+        expiration from the row, source 'egm' because an EGM printed it.
+
+        DRY RUN unless `apply`. A number whose ingest rows DISAGREE on the
+        amount is never added in either mode. The buffer can be re-read and
+        a replay can re-send, so one ticket legitimately appears many
+        times; two different amounts for one number is something an
+        operator must look at, not something to resolve by picking one.
+        """
+        params: tuple = ()
+        where = "WHERE table_name = 'ticket_out_history'"
+        if client_id is not None:
+            where += " AND client_id = ?"
+            params = (client_id,)
+        rows = self.conn.execute(
+            f"SELECT client_id, row_json FROM ingest {where} ORDER BY row_id",
+            params).fetchall()
+
+        candidates: dict[str, dict] = {}
+        conflicts: dict[str, set[int]] = {}
+        not_a_ticket = 0
+        for row_client, row_json in rows:
+            try:
+                row = json.loads(row_json)
+                number = join_number(int(row["validation_system_id"]),
+                                     int(row["validation_number"]))
+                amount = int(row["amount_cents"])
+                vtype = int(row["validation_type"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if vtype not in REDEEMABLE_TYPES and vtype not in CAGE_ONLY_TYPES:
+                not_a_ticket += 1      # a redemption record, or a no-receipt handpay
+                continue
+            if amount <= 0:
+                continue
+            seen = candidates.get(number)
+            if seen is None:
+                candidates[number] = {
+                    "number": number,
+                    "amount_cents": amount,
+                    "validation_type": vtype,
+                    "kind": REDEEMABLE_TYPES.get(vtype, "cashable"),
+                    "cage_only": 1 if vtype in CAGE_ONLY_TYPES else 0,
+                    "pool_id": int(row.get("pool_id") or 0),
+                    "restricted_expiration": int(row.get("expiration") or 0),
+                    "client_id": row_client,
+                    "captured_at": row.get("captured_at"),
+                    "ticket_date": row.get("ticket_date"),
+                    "ticket_time": row.get("ticket_time"),
+                }
+            elif seen["amount_cents"] != amount:
+                conflicts.setdefault(number, {seen["amount_cents"]}).add(amount)
+
+        redeemed_numbers, presented_numbers = self._ticket_in_outcomes(client_id)
+        restore = normalise_number(restore) if restore else None
+
+        cutoff = (datetime.datetime.now(datetime.timezone.utc)
+                  - datetime.timedelta(hours=self.COMPLETION_RETENTION_HOURS))
+        report: dict = {"applied": bool(apply), "to_add": [],
+                        "to_add_redeemed": [], "presented_unresolved": [],
+                        "older_than_retention": [],
+                        "already_known": [], "conflicting": [],
+                        "not_a_ticket": not_a_ticket}
+        for number, cand in sorted(candidates.items()):
+            if number in conflicts:
+                report["conflicting"].append(
+                    {"number": number, "amounts": sorted(conflicts[number])})
+                continue
+            in_tickets = self.conn.execute(
+                "SELECT 1 FROM tickets WHERE validation_number = ?",
+                (number,)).fetchone()
+            in_issued = self.conn.execute(
+                "SELECT 1 FROM issued_numbers WHERE validation_number = ?",
+                (number,)).fetchone()
+            if in_tickets is not None or in_issued is not None:
+                report["already_known"].append(cand)
+                continue
+            if number in redeemed_numbers:
+                # Printed AND paid. It belongs in the ledger so the money
+                # is accounted for, but never as Open.
+                cand["redeemed_at"] = redeemed_numbers[number]
+                report["to_add_redeemed"].append(cand)
+                continue
+            if number in presented_numbers and number == restore:
+                # The operator has the paper in hand, which is evidence
+                # this server cannot see and the only thing that settles
+                # it. Named one at a time, with a reason, and the amount
+                # still comes off the wire -- never typed.
+                cand["restored_by_hand"] = True
+                report["to_add"].append(cand)
+                continue
+            if _printed_before(cand, cutoff):
+                # Older than any redemption record the gateway still
+                # keeps, so "no completion" proves nothing about it.
+                report["older_than_retention"].append(cand)
+                continue
+            if number in presented_numbers:
+                # Put into a machine, with no positive completion replayed.
+                # Refused and handed back, or paid and the completion did
+                # not survive -- the data cannot tell those apart, and the
+                # difference is a double payment, so a person decides.
+                cand["why_held"] = presented_numbers[number]
+                report["presented_unresolved"].append(cand)
+                continue
+            report["to_add"].append(cand)
+
+        if not apply:
+            return report
+
+        # One transaction per ticket, so a single failure cannot take the
+        # rest of the batch with it, and never a ticket without its audit
+        # row (the reason add_ticket is explicit about this too).
+        added: dict[str, list] = {"to_add": [], "to_add_redeemed": []}
+        for bucket, state in (("to_add", "Open"),
+                              ("to_add_redeemed", "Redeemed")):
+            for cand in report[bucket]:
+                self._insert_reissued(cand, state, actor=actor, reason=reason)
+                added[bucket].append(cand)
+        report["to_add"] = added["to_add"]
+        report["to_add_redeemed"] = added["to_add_redeemed"]
+        return report
+
+    def _insert_reissued(self, cand: dict, state: str, *, actor: str,
+                         reason: str) -> None:
+        """One ticket, one transaction, audit row inside it -- so a single
+        failure cannot take the rest of a restore's batch with it, and a
+        ticket can never land without the row that says where it came
+        from (the reason add_ticket is explicit about this too)."""
+        now = utc_now()
+        note = ("restored from the gateway's drained ticket_out_history row "
+                f"captured {cand['captured_at']}")
+        if cand.get("restored_by_hand"):
+            note += ("; it had been PRESENTED at a machine with no positive "
+                     "completion, and was restored by name on the operator's "
+                     "word that the ticket is in hand")
+        if state == "Redeemed":
+            note += ("; a positive ticket-in completion replayed for this "
+                     "number, so it is PAID and must never be Open")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                "INSERT INTO tickets (validation_number, state, amount_cents, "
+                "kind, pool_id, restricted_expiration, cage_only, source, "
+                "issuing_client_id, created_at, updated_at, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'egm', ?, ?, ?, ?)",
+                (cand["number"], state, cand["amount_cents"], cand["kind"],
+                 cand["pool_id"], cand["restricted_expiration"],
+                 cand["cage_only"], cand["client_id"], now, now, note))
+            if state == "Redeemed":
+                by, instance, epoch, took_at = (
+                    cand.get("redeemed_at") or (None, None, None, None))
+                self.conn.execute(
+                    "UPDATE tickets SET redeemed_by = ?, redeemed_at = ?, "
+                    "redeemed_db_instance_id = ?, redeemed_epoch_id = ? "
+                    "WHERE validation_number = ?",
+                    (by, took_at, instance, epoch, cand["number"]))
+            self._audit(
+                cand["number"], "add", actor=actor, reason=reason, at=now,
+                changes=[("amount_cents", None, cand["amount_cents"]),
+                         ("kind", None, cand["kind"]),
+                         ("pool_id", None, cand["pool_id"]),
+                         ("cage_only", None, cand["cage_only"]),
+                         ("state", None, state),
+                         ("source", None,
+                          "egm: drained wire record, not typed")]
+                + ([("presented_override", None,
+                     "restored despite an unresolved presentation")]
+                   if cand.get("restored_by_hand") else []))
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
+    def printed_amount(self, number: str) -> int | str | None:
+        """What the EGM itself said this ticket was worth when it printed
+        it, from the gateway's drained ticket_out_history rows.
+
+        THIS IS NOT A COMPETING AUTHORITY. The ledger decides what gets
+        paid -- operator, 2026-11-28: "value written isn't important,
+        server ledger is definitive", which is the same rule validate()
+        already follows when it answers with int(amount) and never the
+        figure the ticket reports about itself.
+
+        It is the one record of a ticket's worth that no human has
+        touched: it came off LP 0x4D at the moment of printing. That makes
+        it the only thing that can catch a LEDGER that is wrong, which is
+        not hypothetical -- ...443468 held 919216 cents against this
+        figure's 216, typed in after a database loss, and nobody knew for
+        sixteen days.
+
+        Returns the amount, None when the gateway has drained no printed
+        record for this number, or the string 'conflict' when its rows
+        disagree with each other -- which is its own alarm and never a
+        reason to pick one.
+        """
+        seen: set[int] = set()
+        for (row_json,) in self.conn.execute(
+                "SELECT row_json FROM ingest WHERE table_name = "
+                "'ticket_out_history'"):
+            try:
+                row = json.loads(row_json)
+                if join_number(int(row["validation_system_id"]),
+                               int(row["validation_number"])) != number:
+                    continue
+                seen.add(int(row["amount_cents"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not seen:
+            return None
+        if len(seen) > 1:
+            return "conflict"
+        return seen.pop()
+
+    # A cage can honour paper a machine will not: an Open ticket, and an
+    # Expired one, which is the ordinary reason a customer comes to the
+    # window at all.
+    PAYABLE_STATES = ("Open", "Expired")
+    # Unclear rather than settled. A supervisor can override with --force,
+    # having looked; nothing overrides a state that already means "paid".
+    FORCEABLE_STATES = ("Pending", "UNKNOWN_REDEMPTION")
+
+    def pay_ticket(self, number: str, *, amount_cents: int | None = None,
+                   actor: str = "unknown", reason: str = "",
+                   force: bool = False) -> dict:
+        """The cashdesk paid this ticket in cash. Record it, so no machine
+        ever accepts it again.
+
+        WHY THIS EXISTS. Until 2026-11-28 there was no transition to Paid
+        at all -- the state was named in validate()'s refusal list and
+        nothing ever wrote it. A ticket cashed at the window therefore
+        stayed Open in this server for ever, and the machine would take it
+        a second time. No disaster was required; that was simply the
+        behaviour. Operator, 2026-11-28: "we have to make sure that
+        already redeemed (or paid in cashdesk) tickets never get accepted
+        by the machine. Only the open tickets will be accepted."
+
+        validate() needed no change for this. It has exactly one path to
+        `allow` and it requires state == 'Open', so every state this
+        writes is already refused. The lock was built; this is the key the
+        cashdesk turns.
+
+        WHAT GETS PAID IS THE LEDGER'S FIGURE. Operator, 2026-11-28:
+        "value written isn't important, server ledger is definitive." That
+        is validate()'s rule too -- it answers with int(amount) and never
+        with what the ticket claims about itself -- and pay-ticket has no
+        business being the one place that works differently. `amount_cents`
+        is therefore OPTIONAL: pass it and it is checked, leave it out and
+        the ledger decides.
+
+        THE CHECK THAT MATTERS IS NOT THE CASHIER'S EYES. It is the
+        gateway's drained record of what the machine printed, which no
+        human has touched. That is what caught ...443468 -- a ledger
+        holding 919216 against a wire record of 216 -- and it runs on
+        every payout, with nobody typing anything. A ledger the machine's
+        own record contradicts pays NOTHING until a person has looked.
+
+        A PENDING TICKET IS NOT PAID without --force: Pending means a
+        gateway holds a live lease and is about to say how the redemption
+        went. Paying underneath that is the double payment this command
+        exists to prevent.
+        """
+        number = normalise_number(number)
+        if amount_cents is not None and amount_cents <= 0:
+            raise ValueError("a ticket is worth more than nothing")
+        row = self.conn.execute(
+            "SELECT state, amount_cents, cage_only, note FROM tickets "
+            "WHERE validation_number = ?", (number,)).fetchone()
+        if row is None:
+            raise ValueError(
+                f"{number} is not in the tickets table. The cage must not "
+                "pay a number this server has never heard of; if the "
+                "gateway printed it, `reissue-printed` adds it back with "
+                "the amount off the wire.")
+        state, ledger_amount, cage_only, note = row
+        if state not in self.PAYABLE_STATES:
+            if state == "WfA":
+                raise ValueError(
+                    f"{number} is WfA: this server is still waiting to learn "
+                    "what it is worth. Pay nothing until the gateway has "
+                    "drained the printed record.")
+            if state not in self.FORCEABLE_STATES:
+                raise ValueError(
+                    f"{number} is {state}, not payable. This ticket has "
+                    "already been settled -- paying it again is exactly "
+                    "what this command exists to prevent.")
+            if not force:
+                why = ("a gateway holds a live lease on it right now and is "
+                       "about to report the redemption"
+                       if state == "Pending" else
+                       "its machine redemption was never resolved")
+                raise ValueError(
+                    f"{number} is {state}: {why}. Pass --force to pay it "
+                    "anyway, having checked the machine.")
+        ledger_amount = int(ledger_amount or 0)
+        if ledger_amount <= 0:
+            raise ValueError(
+                f"{number} has no amount in the ledger. Pay nothing until "
+                "this server knows what it is worth.")
+        if amount_cents is not None and ledger_amount != int(amount_cents):
+            raise ValueError(
+                f"you passed {amount_cents} cents and this server holds "
+                f"{ledger_amount}. NOTHING has been paid. The ledger is what "
+                "would be paid, so if that figure is wrong it has to be "
+                "fixed, not worked around at the window.")
+
+        # The one cross-check no human is part of. See printed_amount().
+        printed = self.printed_amount(number)
+        if printed == "conflict":
+            self.alert("ticket_amount_mismatch",
+                       f"...{number[-6:]}: the gateway's drained records "
+                       "disagree with each other on what was printed; "
+                       "cashdesk payout refused")
+            raise ValueError(
+                f"{number}: the gateway's own drained records disagree on "
+                "what this ticket was printed for. NOTHING has been paid.")
+        if printed is not None and printed != ledger_amount:
+            self.alert("ticket_amount_mismatch",
+                       f"...{number[-6:]}: ledger holds {ledger_amount}, the "
+                       f"machine printed {printed}; cashdesk payout "
+                       "refused")
+            raise ValueError(
+                f"{number}: this server holds {ledger_amount} cents but the "
+                f"machine printed {printed}. NOTHING has been paid. The "
+                "machine's record came off the wire and the ledger did not, "
+                "so the ledger is the one to doubt -- see ...443468.")
+        amount_cents = ledger_amount
+
+        now = utc_now()
+        entry = (f"[{now}] pay-ticket by {actor}: paid {amount_cents} cents "
+                 f"at the cashdesk from {state} ({reason})")
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            # The state guard is in the UPDATE as well as the read, so a
+            # redemption landing between them cannot be overwritten.
+            changed = self.conn.execute(
+                "UPDATE tickets SET state = 'Paid', updated_at = ?, "
+                "redeemed_by = ?, lease_client_id = NULL, "
+                "note = COALESCE(note || char(10), '') || ? "
+                "WHERE validation_number = ? AND state = ?",
+                (now, f"cashdesk:{actor}", entry, number, state)).rowcount
+            if not changed:
+                self.conn.execute("ROLLBACK")
+                raise ValueError(
+                    f"{number} changed state while this was being paid. "
+                    "NOTHING has been paid. Look at it again.")
+            self._audit(number, "edit", actor=actor, reason=reason, at=now,
+                        changes=[("state", state, "Paid"),
+                                 ("paid_amount_cents", None, amount_cents)])
+            self.conn.execute("COMMIT")
+        except ValueError:
+            raise
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        return {"number": number, "was": state, "state": "Paid",
+                "amount_cents": int(amount_cents),
+                "cage_only": bool(cage_only)}
 
     def edit_ticket(self, number: str, *, amount_cents: int | None = None,
                     kind: str | None = None, pool_id: int | None = None,
@@ -1577,10 +2222,10 @@ class Service:
             if positive:
                 self.conn.execute(
                     "UPDATE tickets SET state = 'Redeemed', redeemed_by = ?, "
-                    "updated_at = ?, lease_client_id = NULL, "
+                    "updated_at = ?, redeemed_at = ?, lease_client_id = NULL, "
                     "redeemed_db_instance_id = ?, redeemed_epoch_id = ? "
                     "WHERE validation_number = ?",
-                    (client_id, utc_now(),
+                    (client_id, utc_now(), utc_now(),
                      (self.machine_of(client_id) or {}).get("db_instance_id"),
                      (self.machine_of(client_id) or {}).get("id"),
                      number))
@@ -1700,7 +2345,8 @@ class Connection:
         svc.note_machine(cid, payload.get("machine"),
                          payload.get("db_instance_id"))
         svc.note_sas_link(cid, payload.get("sas_link"))
-        svc.note_drain(cid, payload.get("queue_depth"))
+        svc.note_drain(cid, payload.get("queue_depth"),
+                       payload.get("money_depth"))
         decision = svc.pool_decision(cid, pool)
         if decision is not None:
             await self.send_pool(*decision)
@@ -2342,6 +2988,481 @@ def cmd_add_ticket(args) -> int:
     return 0
 
 
+def egm_printed_at(ticket_date, ticket_time):
+    """When the EGM says it PRINTED a ticket: MMDDYYYY + HHMMSS, as the
+    machine reports them (Table 15.x), treated as UTC like
+    meter_snapshot.py does. None when the machine gave nothing usable.
+
+    NOT captured_at, which is when a gateway READ the record. The two
+    differ by design: backfill_ticket_out_history() re-reads the
+    machine's whole buffer at startup, so a ticket already recorded by
+    one gateway database gets a fresh captured_at in the next one. The
+    operator's own data showed it on 2026-11-28 -- one 619.90 ticket
+    listed as "printed" at 2026-11-27T22:12 by 246-SOAK and again at
+    2026-11-28T01:25 by 246. A ticket is not printed twice.
+
+    ticket_out_history's own UNIQUE key is (validation_number,
+    ticket_date, ticket_time), which is the schema saying the same thing.
+    """
+    date, time = str(ticket_date or ""), str(ticket_time or "")
+    if len(date) != 8 or len(time) != 6 or not date.isdigit() or not time.isdigit():
+        return None
+    try:
+        return datetime.datetime(int(date[4:8]), int(date[0:2]), int(date[2:4]),
+                                 int(time[0:2]), int(time[2:4]), int(time[4:6]),
+                                 tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def gateways_still_owing(conn, max_age_s: float | None = None):
+    """[(client_id, why)] for every gateway that has not confirmed its
+    money rows are all in. Empty means the floor's question is answered.
+
+    The same reading `recovery-status` prints, shared so that
+    reissue-printed cannot disagree with it.
+    """
+    if max_age_s is None:
+        max_age_s = RECOVERY_SILENT_S
+    now = datetime.datetime.now(datetime.timezone.utc)
+    owing = []
+    for client_id, _beat, money, _queue, at in conn.execute(
+            "SELECT client_id, last_heartbeat, last_money_depth, "
+            "last_queue_depth, last_depth_at FROM gateways ORDER BY client_id"):
+        age = None
+        if at:
+            try:
+                age = (now - datetime.datetime.fromisoformat(at)).total_seconds()
+            except ValueError:
+                age = None
+        if money is None or age is None:
+            owing.append((client_id, "has never reported a depth"))
+        elif age > max_age_s:
+            owing.append((client_id,
+                          f"silent for {age / 60:.1f} min; its {money:,} "
+                          "money row(s) cannot be confirmed"))
+        elif money > 0:
+            owing.append((client_id, f"{money:,} money row(s) still to come"))
+    return owing
+
+
+def _printed_before(cand: dict, cutoff) -> bool:
+    """Was this ticket PRINTED before `cutoff`? UNKNOWN COUNTS AS OLD.
+
+    Reads the EGM's own print time first. captured_at is only a fallback
+    because it is when a GATEWAY read the record, and a backfill gives an
+    old ticket a fresh one -- which would put a ticket well outside the
+    retention window on the inside of it, the unsafe direction.
+
+    A row with neither cannot be shown to be inside the window a
+    redemption record survives, and the safe reading of "cannot be
+    shown" is the one that does not make paper payable.
+    """
+    at = egm_printed_at(cand.get("ticket_date"), cand.get("ticket_time"))
+    if at is None:
+        captured_at = cand.get("captured_at")
+        if not captured_at:
+            return True
+        try:
+            at = datetime.datetime.fromisoformat(str(captured_at))
+        except (TypeError, ValueError):
+            return True
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=datetime.timezone.utc)
+    return at < cutoff
+
+
+def cmd_reissue_printed(args) -> int:
+    conn = open_db(args.db)
+    service = Service(conn, load_seed(args.db))
+
+    # THE FLOOR'S WAIT, ENFORCED HERE RATHER THAN REMEMBERED.
+    #
+    # A ticket printed at one gateway can be redeemed at another, so a
+    # print record only means "never redeemed" once EVERY gateway has
+    # delivered its redemption rows. Run this while one is still
+    # draining and that gateway's redemptions are invisible: its tickets
+    # are restored as Open and the machine pays them twice.
+    #
+    # This is exactly what the operator's floor rule buys -- 7.5 minutes
+    # per hundred machines, "re-pull up to 30 days data from the
+    # gateway" -- so the tool refuses rather than relying on the clock
+    # having been honoured.
+    owing = gateways_still_owing(conn)
+    if owing and args.apply and not args.force:
+        print("NOT APPLIED. These gateways have not confirmed their money "
+              "rows are all in, and a redemption they still hold would be "
+              "invisible here:", file=sys.stderr)
+        for client_id, why in owing:
+            print(f"  {client_id}: {why}", file=sys.stderr)
+        print("\n  Wait for `recovery-status` to come back clear. "
+              "--force overrides, and means accepting that a ticket "
+              "redeemed at a gateway still draining may be restored as "
+              "payable.", file=sys.stderr)
+        return 2
+    if owing:
+        print(f"NOTE: {len(owing)} gateway(s) have not confirmed their money "
+              "rows are in, so this list may be wrong. `recovery-status` "
+              "says which.\n")
+    report = service.reissue_printed(
+        client_id=args.client_id,
+        actor=args.actor or default_actor(),
+        reason=args.reason,
+        apply=args.apply,
+        restore=args.restore)
+
+    def money(cents: int) -> str:
+        return f"{cents / 100:,.2f}"
+
+    for c in report["conflicting"]:
+        print(f"CONFLICT {c['number']}: the drained rows disagree on the "
+              f"amount ({', '.join(money(a) for a in c['amounts'])}). NOT "
+              "added, in either mode -- this one needs a human.",
+              file=sys.stderr)
+
+    rows = report["to_add"]
+    if not rows and not report["to_add_redeemed"]:
+        print("nothing to restore: every printed ticket this server has "
+              "ingested is already known to it, already paid, or needs a "
+              "human.")
+    else:
+        total = sum(r["amount_cents"] for r in rows)
+        print(f"{'RESTORED' if report['applied'] else 'WOULD restore'} "
+              f"{len(rows)} ticket(s) to Open, {money(total)} in total:")
+        for r in rows:
+            if r["cage_only"]:
+                what = CAGE_ONLY_TYPES.get(r["validation_type"], "cage-only")
+                print(f"  {r['number']}  {money(r['amount_cents']):>13}  "
+                      f"{what} -- CAGE ONLY, never redeemable at a machine")
+            else:
+                print(f"  {r['number']}  {money(r['amount_cents']):>13}  "
+                      f"{r['kind']:<13} pool {r['pool_id']}")
+    paid = report["to_add_redeemed"]
+    if paid:
+        total = sum(r["amount_cents"] for r in paid)
+        print()
+        print(f"{'RESTORED' if report['applied'] else 'WOULD restore'} "
+              f"{len(paid)} ticket(s) as REDEEMED, {money(total)} in total -- "
+              "a redemption was replayed for each, so these were already "
+              "PAID and are recorded as such, never as payable:")
+        for r in paid:
+            print(f"  {r['number']}  {money(r['amount_cents']):>13}  PAID")
+
+    unresolved = report["presented_unresolved"]
+    if unresolved:
+        total = sum(r["amount_cents"] for r in unresolved)
+        print()
+        print(f"NOT ADDED -- {len(unresolved)} ticket(s), {money(total)} in "
+              "total, were put into a machine with no positive completion "
+              "replayed. Refused and handed back, or paid with the "
+              "completion lost: the data cannot tell those apart and the "
+              "difference is a double payment. Decide each one:")
+        for r in unresolved:
+            print(f"  {r['number']}  {money(r['amount_cents']):>13}")
+            for when, why in r.get("why_held", []):
+                print(f"      {when}: {why}")
+        print("  If you are HOLDING one of these, the machine did not keep "
+              "it, and that is evidence this server cannot see. Restore it "
+              "by name:")
+        print("    reissue-printed --restore <18 digits> --reason \"...\" "
+              "--apply")
+        print("  The amount still comes off the wire record. Nothing is "
+              "typed, and the override is audited.")
+
+    old = report["older_than_retention"]
+    if old:
+        total = sum(r["amount_cents"] for r in old)
+        print()
+        print(f"NOT RESTORED -- {len(old)} ticket(s), {money(total)} in "
+              "total, were printed longer ago than a gateway keeps its "
+              "redemption records. For those, the absence of a redemption "
+              "proves nothing: it may simply have been pruned. Restoring "
+              "them could make paper the machine already ate payable "
+              "again, so they need a person and the stored tickets.")
+        for r in old[:20]:
+            print(f"  {r['number']}  {money(r['amount_cents']):>13}  "
+                  f"printed {r['captured_at']}")
+        if len(old) > 20:
+            print(f"  ... and {len(old) - 20} more")
+
+    if report["already_known"]:
+        print(f"({len(report['already_known'])} already in the tickets table, "
+              "or still issued -- left alone.)")
+    if report["not_a_ticket"]:
+        print(f"({report['not_a_ticket']} drained row(s) were redemption "
+              "records or no-receipt handpays, not tickets.)")
+    if (rows or paid) and not report["applied"]:
+        print()
+        print("THIS WAS A DRY RUN -- nothing was written. Check the amounts "
+              "against the paper you are holding, then re-run with --apply.")
+        print("Restoring puts back the server's own record of a ticket the "
+              "EGM printed. It never invents one, and never makes an "
+              "already-redeemed ticket payable.")
+    return 0
+
+
+def cmd_pay_ticket(args) -> int:
+    conn = open_db(args.db)
+    service = Service(conn, load_seed(args.db))
+    try:
+        cents = None if args.amount is None else round(float(args.amount) * 100)
+        result = service.pay_ticket(
+            args.number, amount_cents=cents,
+            actor=args.actor or default_actor(), reason=args.reason,
+            force=args.force)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    print(f"{result['number']}: {result['was']} -> Paid, "
+          f"{result['amount_cents'] / 100:,.2f} paid at the cashdesk. "
+          "No machine will accept this number again.")
+    if result["cage_only"]:
+        print("(a cage-only instrument -- the window was the only place it "
+              "could ever have been paid.)")
+    return 0
+
+
+# A heartbeat is every 15 s (§15). Four missed is the same patience
+# MISSED_HEARTBEATS uses before calling a gateway gone, halved: this
+# question is "may a floor open", not "is something wrong".
+RECOVERY_SILENT_S = 60.0
+# The operator's floor rule, 2026-11-28: employees keep the floor out of
+# play for this long per hundred machines, rounded up to the hundred.
+# "So if it is 150 machines, they'll prevent customers playing for 15
+# minutes." It is a BACKSTOP for gateways that never report, not the
+# gate -- the gate is every gateway reporting zero money rows waiting.
+FLOOR_MINUTES_PER_100 = 7.5
+
+
+REFUSAL_TRACE_SQL = """
+WITH rej AS (
+  SELECT at, validation_number AS n, transfer_code, reason, client_id
+    FROM validation_log
+   WHERE decision <> 'allow' AND at > ?
+), printed AS (
+  SELECT printf('%02d%016d',
+                json_extract(row_json, '$.validation_system_id'),
+                json_extract(row_json, '$.validation_number')) AS n,
+         json_extract(row_json, '$.amount_cents')    AS cents,
+         json_extract(row_json, '$.validation_type') AS vtype,
+         json_extract(row_json, '$.ticket_date')     AS tdate,
+         json_extract(row_json, '$.ticket_time')     AS ttime,
+         json_extract(row_json, '$.captured_at')     AS seen_at,
+         db_instance_id, client_id AS printed_by
+    FROM ingest WHERE table_name = 'ticket_out_history'
+)
+SELECT rej.at, rej.n, rej.reason, rej.client_id,
+       (SELECT state FROM tickets WHERE validation_number = rej.n),
+       (SELECT 1 FROM issued_numbers WHERE validation_number = rej.n),
+       (SELECT updated_at FROM tickets WHERE validation_number = rej.n),
+       (SELECT redeemed_by FROM tickets WHERE validation_number = rej.n),
+       p.cents, p.vtype, p.tdate, p.ttime, p.seen_at,
+       p.db_instance_id, p.printed_by
+  FROM rej LEFT JOIN printed p ON p.n = rej.n
+ ORDER BY rej.at
+"""
+
+
+def cmd_refusals(args) -> int:
+    """Every ticket this server refused lately, and where its number came
+    from -- or that it came from nowhere this server has ever seen.
+
+    The second answer is the useful one. A refused number with no print
+    record anywhere means no gateway reporting to THIS database has ever
+    told it that ticket existed, which usually means the ticket was
+    printed while a different gateway database was the live one and that
+    database has not drained here.
+    """
+    conn = open_db(args.db)
+    since = (datetime.datetime.now(datetime.timezone.utc)
+             - datetime.timedelta(minutes=args.minutes)).isoformat()
+    rows = conn.execute(REFUSAL_TRACE_SQL, (since,)).fetchall()
+    if not rows:
+        print(f"no ticket was refused in the last {args.minutes:g} minutes.")
+        return 0
+
+    # ONE LINE PER REFUSAL, one block per ticket. The same ticket is
+    # often recorded by more than one gateway database -- a backfill
+    # re-reads the machine's buffer -- and listing each copy as a
+    # separate "printed" made one ticket look like two.
+    seen: dict = {}
+    for row in rows:
+        seen.setdefault(row[1], []).append(row)
+    # the print-record columns moved along by two
+    C = 8
+
+    # COUNT REFUSALS, NOT JOIN ROWS. One refusal of a ticket two gateway
+    # databases both recorded comes back twice from the LEFT JOIN, and
+    # reporting that as two refusals would overstate every ticket the
+    # operator has tried on more than one poller.
+    refusals = len({(r[0], r[1]) for r in rows})
+    print(f"{refusals} refusal(s) on {len(seen)} ticket(s) in the last "
+          f"{args.minutes:g} minutes\n")
+    unknown = []
+    for n, group in seen.items():
+        at, _n, reason, asked_by, state, issued, settled_at, settled_by = \
+            group[0][:8]
+        stamps = sorted({r[0] for r in group})
+        times = [s[11:19] for s in stamps]
+        print(f"  {n}  at {asked_by}")
+        print(f"      refused {len(stamps)}x ({', '.join(times)}): {reason}")
+        if state:
+            # THE STATE IS NOW, THE REASON WAS THEN. A ticket refused for
+            # being absent and since restored and played reads "refused:
+            # not in tickets table" beside "holds it as Redeemed", and
+            # both are true of different moments.
+            detail = _redemption_line(conn, n) or f"now {state}"
+            print(f"      this server holds it: {detail}")
+        elif issued:
+            print("      issued by this server, detail not drained yet")
+        records = {(r[C], r[C+1], r[C+2], r[C+3])
+                   for r in group if r[C] is not None}
+        if not records:
+            print("      NO PRINT RECORD on this server -- no gateway "
+                  "reporting here has ever said this ticket exists")
+            unknown.append(n)
+        for cents, vtype, tdate, ttime in sorted(records):
+            kind = REDEEMABLE_TYPES.get(int(vtype), f"type 0x{int(vtype):02X}")
+            when = egm_printed_at(tdate, ttime)
+            stamp = (when.isoformat(sep=" ", timespec="seconds") if when
+                     else f"machine said date={tdate!r} time={ttime!r}")
+            by = sorted({f"{r[C+5]} on {r[C+4]}" for r in group
+                         if r[C] == cents})
+            print(f"      EGM printed it {stamp} as {kind}, "
+                  f"{int(cents) / 100:,.2f}")
+            print(f"      recorded by: {'; '.join(by)}")
+    if unknown:
+        print(f"\n{len(unknown)} of them have no print record here. If those "
+              "tickets are real paper, the gateway database that printed "
+              "them has not drained to this server -- a poller that was "
+              "replaced, or one whose client is not running. Its "
+              "ticket_out_history still holds the proof; nothing else "
+              "does.")
+    return 0
+
+
+def cmd_aft_limit(args) -> int:
+    """Show or set a machine's AFT ceiling for one day."""
+    conn = open_db(args.db)
+    rows = conn.execute("SELECT client_id FROM gateways ORDER BY client_id"
+                        ).fetchall()
+    if args.client_id:
+        if not conn.execute("SELECT 1 FROM gateways WHERE client_id = ?",
+                            (args.client_id,)).fetchone():
+            print(f"{args.client_id} is not commissioned.", file=sys.stderr)
+            return 2
+        rows = [(args.client_id,)]
+
+    if args.set is not None:
+        if not args.client_id:
+            print("--set needs a client_id: the ceiling is per machine.",
+                  file=sys.stderr)
+            return 2
+        cents = None if args.set.lower() == "default" else round(
+            float(args.set) * 100)
+        if cents is not None and cents <= 0:
+            print("a ceiling of zero or less would refuse every transfer; "
+                  "if that is the intent, stop the poller instead.",
+                  file=sys.stderr)
+            return 2
+        conn.execute("UPDATE gateways SET aft_daily_cents = ? "
+                     "WHERE client_id = ?", (cents, args.client_id))
+        conn.commit()
+        shown = ("the default" if cents is None
+                 else f"{cents / 100:,.2f}")
+        print(f"{args.client_id}: daily AFT ceiling set to {shown}.")
+
+    for (client_id,) in rows:
+        limit = aft_daily_limit(conn, client_id)
+        spent = aft_spent_today(conn, client_id)
+        own = conn.execute("SELECT aft_daily_cents FROM gateways "
+                           "WHERE client_id = ?", (client_id,)).fetchone()[0]
+        source = "its own" if own is not None else "the default"
+        left = max(0, limit - spent)
+        print(f"  {client_id}: {spent / 100:,.2f} of {limit / 100:,.2f} used "
+              f"today, {left / 100:,.2f} left ({source})")
+    if any(conn.execute("SELECT aft_daily_cents FROM gateways "
+                        "WHERE client_id = ?", (c,)).fetchone()[0] is None
+           for (c,) in rows):
+        print(f"\nThe default is {DEFAULT_AFT_DAILY_CENTS / 100:,.2f} and is "
+              "a PLACEHOLDER -- nobody has decided what a day's AFT should "
+              "be worth on this floor. Set one per machine with --set.")
+    return 0
+
+
+def cmd_recovery_status(args) -> int:
+    """May the floor open? One question, answered per gateway."""
+    conn = open_db(args.db)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rows = conn.execute(
+        "SELECT client_id, last_heartbeat, last_money_depth, "
+        "last_queue_depth, last_depth_at FROM gateways ORDER BY client_id"
+    ).fetchall()
+    if not rows:
+        print("no commissioned gateways.")
+        return 0
+
+    clear, waiting, silent, unknown = [], [], [], []
+    for client_id, beat, money, queue, at in rows:
+        age = None
+        if at:
+            try:
+                age = (now - datetime.datetime.fromisoformat(at)).total_seconds()
+            except ValueError:
+                age = None
+        if money is None or age is None:
+            unknown.append((client_id, beat))
+        elif age > args.max_age_s:
+            silent.append((client_id, age, money))
+        elif money > 0:
+            waiting.append((client_id, money, queue))
+        else:
+            clear.append((client_id, queue))
+
+    print(f"{len(rows)} commissioned gateway(s)\n")
+    for client_id, queue in clear:
+        behind = f", {queue:,} other row(s) still draining" if queue else ""
+        print(f"  CLEAR    {client_id}: no money rows waiting{behind}")
+    for client_id, money, queue in waiting:
+        print(f"  WAITING  {client_id}: {money:,} money row(s) still to come "
+              f"(of {queue:,} total)")
+    for client_id, age, money in silent:
+        print(f"  SILENT   {client_id}: last said anything {age/60:.1f} min "
+              f"ago; its {money:,} money row(s) cannot be confirmed")
+    for client_id, beat in unknown:
+        seen = f"last heartbeat {beat}" if beat else "never connected"
+        print(f"  UNKNOWN  {client_id}: has never reported a depth ({seen})")
+
+    blocked = waiting + silent + unknown
+    hundreds = -(-len(rows) // 100)
+    backstop = hundreds * FLOOR_MINUTES_PER_100
+    print()
+    if not blocked:
+        print(f"GATEWAYS CLEAR. All {len(clear)} report every money row "
+              "delivered, so every ticket REDEEMED AT A MACHINE is known.")
+        print()
+        print("THAT IS NOT THE WHOLE FLOOR. A ticket PAID AT THE CASHDESK "
+              "left no record on any gateway -- the EGM never saw it -- so "
+              "this command cannot see it either. Before opening, confirm "
+              "the cashdesk side is restored too: the CMS's own backup of "
+              "paid validation numbers, and a scan of the stamped tickets "
+              "paid since that backup was taken. Do that BEFORE "
+              "`reissue-printed`, or it will re-open them as payable and "
+              "the correction has to chase it.")
+        return 0
+    print(f"NOT SAFE TO OPEN — {len(blocked)} gateway(s) unconfirmed, "
+          f"{len(clear)} clear.")
+    print(f"Keep the floor out of play. The written backstop for "
+          f"{len(rows)} machines is {hundreds} x {FLOOR_MINUTES_PER_100:g} = "
+          f"{backstop:g} minutes from the start of recovery; this check is "
+          "what lets you open sooner, or tells you not to open on time.")
+    if silent or unknown:
+        print("A gateway that never reports cannot be waited out. Either "
+              "bring it back, or open the floor knowing that tickets "
+              "printed at ITS machine may be redeemed twice.")
+    return 1
+
+
 def default_actor() -> str:
     """Who is typing, as best this machine can tell.
 
@@ -2383,6 +3504,42 @@ def cmd_edit_ticket(args) -> int:
     return 0
 
 
+def _redemption_line(conn, number: str) -> str | None:
+    """Where a ticket now stands, and which cabinet took it.
+
+    Operator, 2026-11-28: "the server pulls all the data from gateways and
+    learns which tickets were redeemed on which machines." Having learned
+    it, the server has to be able to say it.
+    """
+    held = conn.execute(
+        "SELECT state, amount_cents, redeemed_by, redeemed_db_instance_id, "
+        "redeemed_epoch_id, redeemed_at FROM tickets "
+        "WHERE validation_number = ?", (number,)).fetchone()
+    if held is None:
+        return None
+    state, cents, by, instance, epoch, took_at = held
+    line = f"now {state}"
+    if cents is not None:
+        line += f", {int(cents) / 100:,.2f}"
+    if took_at:
+        # THE MACHINE'S TIME, NOT THE SERVER'S. After a recovery
+        # updated_at is when the replay landed; this is when the cabinet
+        # actually took the ticket, which is the window surveillance has
+        # to review.
+        line += f", taken {took_at[:19].replace('T', ' ')}"
+    if not by:
+        return line
+    where = ""
+    if instance is not None and epoch is not None:
+        machine = conn.execute(
+            "SELECT asset_number, serial_number FROM machine_epochs "
+            "WHERE db_instance_id = ? AND epoch_id = ?",
+            (instance, epoch)).fetchone()
+        if machine and (machine[0] or machine[1]):
+            where = f", asset {machine[0]} / serial {machine[1]}"
+    return line + f" at {by}{where}"
+
+
 def cmd_ticket_history(args) -> int:
     """Every recorded change to one ticket, oldest first."""
     conn = open_db(args.db)
@@ -2404,14 +3561,82 @@ def cmd_ticket_history(args) -> int:
               "2026-11-13; anything changed before then is only in the "
               "ticket's note:")
         print("   " + (held[2] or "(nothing recorded)").replace("\n", "\n   "))
+        where = _redemption_line(conn, number)
+        if where:
+            print(f"   {where}")
         return 0
     print(f"...{number[-6:]} — {len(rows)} recorded change(s)")
+    where = _redemption_line(conn, number)
+    if where:
+        print(f"   {where}")
     for at, action, actor, reason, field, old, new, host in rows:
         what = (f"{field}: {old} -> {new}" if field
                 else "created")
         print(f"  {at}  {action:<5}  {what}")
         print(f"      by {actor} on {host}: {reason}")
     return 0
+
+
+# A MACHINE'S AFT CEILING FOR ONE DAY, HELD BY THE SERVER.
+#
+# The gateway's own caps (AFT_PUSH_MAX_TOTAL_CENTS and friends) live in
+# PollState, so a poller restart clears them. That bounds an ACCIDENT --
+# a loop, a stuck script -- and nothing else: anything able to restart
+# the poller can spend the allowance again. Operator, 2026-11-28: "let's
+# move the limit server-side, per machine per day."
+#
+# This one survives a gateway restart because the server never forgot.
+# The gateway keeps its caps as a backstop for a server that is wrong.
+#
+# THE DEFAULT IS A PLACEHOLDER, not a recommendation. Nobody has decided
+# what a day's AFT should be worth on this floor; `aft-limit` sets it per
+# machine and this is only what applies until somebody does.
+DEFAULT_AFT_DAILY_CENTS = 500_000
+
+
+def aft_daily_limit(conn, client_id: str) -> int:
+    row = conn.execute("SELECT aft_daily_cents FROM gateways "
+                       "WHERE client_id = ?", (client_id,)).fetchone()
+    if row is None or row[0] is None:
+        return DEFAULT_AFT_DAILY_CENTS
+    return int(row[0])
+
+
+def aft_spent_today(conn, client_id: str, *, now=None) -> int:
+    """Cents sent to this machine today that were NOT refused.
+
+    Counts what the server QUEUED, less what the gateway reported the
+    machine turning away. A transfer whose outcome is unknown, or that
+    FAILED mid-exchange, still counts: §8.3's own advice on a broken
+    exchange is that it "may or may not have landed", and a limit that
+    assumes the generous reading of that is not a limit.
+
+    Keyed on client_id. §10.5 makes that one machine -- "one machine, one
+    gateway is a database constraint" -- but a cabinet whose gateway is
+    SWAPPED mid-day starts a fresh allowance under the new client_id.
+    That is visible in `machines` and is the honest limit of keying on
+    the thing the push is addressed to.
+    """
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    spent = 0
+    for (detail,) in conn.execute(
+            "SELECT detail FROM commands WHERE client_id = ? "
+            "AND kind = 'aft_transfer' AND created_at >= ?",
+            (client_id, now.date().isoformat())):
+        try:
+            payload = json.loads(detail)
+        except (TypeError, ValueError):
+            continue
+        total = sum(int(payload.get(k) or 0) for k in
+                    ("cashable_cents", "restricted_cents",
+                     "nonrestricted_cents"))
+        if total <= 0:
+            continue
+        state, _text = _aft_gateway_answer(conn, payload.get("transfer_id"))
+        if state == "refused":
+            continue                 # the machine never took it
+        spent += total
+    return spent
 
 
 def cmd_push_aft(args) -> int:
@@ -2454,6 +3679,18 @@ def cmd_push_aft(args) -> int:
         # transfer queued without one is a trip to the floor wasted.
         print("--restricted needs --pool-id (§8.3: restricted credits carry "
               "a pool, and a machine holds one pool at a time)",
+              file=sys.stderr)
+        return 2
+    limit = aft_daily_limit(conn, args.client_id)
+    spent = aft_spent_today(conn, args.client_id)
+    if spent + total > limit:
+        print(f"REFUSED: {args.client_id} has had {spent / 100:,.2f} today "
+              f"and its daily ceiling is {limit / 100:,.2f}. This transfer "
+              f"of {total / 100:,.2f} would take it to "
+              f"{(spent + total) / 100:,.2f}.\n"
+              f"  {max(0, limit - spent) / 100:,.2f} is left today. The "
+              "ceiling is held HERE, so restarting the gateway does not "
+              "reset it; `aft-limit` changes it for this machine.",
               file=sys.stderr)
         return 2
     payload = {"transfer_id": str(uuid.uuid4()),
@@ -2874,6 +4111,82 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("number", help="18 digits; dashes are ignored")
     h.set_defaults(func=cmd_ticket_history)
 
+    pt = sub.add_parser("pay-ticket",
+                        help="the cashdesk paid this ticket in cash; record "
+                             "it so that no machine ever accepts it again")
+    pt.add_argument("number", help="18 digits; dashes are ignored")
+    pt.add_argument("--amount", default=None,
+                    help="OPTIONAL, in currency units, e.g. 619.90. What gets "
+                         "paid is this server's own figure -- the ledger is "
+                         "definitive -- so this is only a check: pass it and "
+                         "a disagreement pays nothing. Every payout is "
+                         "cross-checked against the gateway's drained record "
+                         "of what the machine printed, whether or not you "
+                         "pass this.")
+    pt.add_argument("--actor", default=None,
+                    help="who is paying (default: this machine's user)")
+    pt.add_argument("--reason", required=True,
+                    help="REQUIRED. Why, for the audit trail.")
+    pt.add_argument("--force", action="store_true",
+                    help="pay a Pending or UNKNOWN_REDEMPTION ticket anyway, "
+                         "having looked at the machine first. Never "
+                         "overrides a ticket that is already Redeemed or "
+                         "Paid -- that is the double payment this prevents.")
+    pt.set_defaults(func=cmd_pay_ticket)
+
+    al = sub.add_parser("aft-limit",
+                        help="show or set a machine's AFT ceiling for one "
+                             "day, held by this server so a gateway restart "
+                             "cannot reset it")
+    al.add_argument("client_id", nargs="?", default=None)
+    al.add_argument("--set", default=None, metavar="AMOUNT",
+                    help="new ceiling in currency units, e.g. 2500.00, or "
+                         "the word 'default' to go back to the default")
+    al.set_defaults(func=cmd_aft_limit)
+
+    rf = sub.add_parser("refusals",
+                        help="tickets this server refused lately, and where "
+                             "each number came from")
+    rf.add_argument("--minutes", type=float, default=20.0,
+                    help="how far back to look (default: %(default)s)")
+    rf.set_defaults(func=cmd_refusals)
+
+    rs = sub.add_parser("recovery-status",
+                        help="may the floor open? Whether every gateway has "
+                             "delivered its money rows after a restore")
+    rs.add_argument("--max-age-s", type=float, default=RECOVERY_SILENT_S,
+                    help="a gateway silent for longer than this cannot be "
+                         "confirmed, whatever it last said (default: "
+                         "%(default)s)")
+    rs.set_defaults(func=cmd_recovery_status)
+
+    rp = sub.add_parser("reissue-printed",
+                        help="re-add tickets the EGM printed whose issue "
+                             "record this server lost, taking every amount "
+                             "from the gateway's own drained records rather "
+                             "than from anybody's memory")
+    rp.add_argument("--client-id", default=None,
+                    help="only this gateway's rows (default: every gateway)")
+    rp.add_argument("--actor", default=None,
+                    help="who is doing this (default: this machine's user)")
+    rp.add_argument("--reason", required=True,
+                    help="REQUIRED. Why these tickets are being re-added.")
+    rp.add_argument("--apply", action="store_true",
+                    help="actually write them. Without this it is a DRY RUN "
+                         "and nothing is changed.")
+    rp.add_argument("--restore", default=None, metavar="NUMBER",
+                    help="restore ONE ticket the tool held back as "
+                         "presented-with-unknown-outcome, because you are "
+                         "holding the paper and the machine therefore did "
+                         "not keep it. The amount still comes from the wire "
+                         "record; the override is audited.")
+    rp.add_argument("--force", action="store_true",
+                    help="apply even while a gateway has not confirmed its "
+                         "money rows are in. Means accepting that a ticket "
+                         "redeemed at that gateway may be restored as "
+                         "payable.")
+    rp.set_defaults(func=cmd_reissue_printed)
+
     a = sub.add_parser("push-aft", help="push credits to a gateway's EGM "
                        "(AFT_TRANSFER, §8.3). The gateway refuses it unless "
                        "started with --allow-server-aft.")
@@ -2939,6 +4252,30 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if getattr(args, "system_id", 1) not in range(1, 100):
         print("--system-id must be 1-99", file=sys.stderr)
+        return 2
+    # ONLY `init` MAY CREATE A DATABASE.
+    #
+    # sqlite3.connect() makes a file that is not there, so a mistyped or
+    # relative --db silently produces an EMPTY database and the command
+    # then reports nonsense about it. Twice in one evening on this
+    # project: a `commission` run with the template's POLLER_DB.sqlite3
+    # placeholder unsubstituted, which wrote the link key beside a stray
+    # file and reset the sequence counters on the wrong one; and
+    # `--db cms_standin.sqlite3 push-aft 246` run from the checkout,
+    # which answered "246 is not commissioned" because it was talking to
+    # a database that had never heard of anything. Both read as a fault
+    # in the gateway. Neither was.
+    #
+    # Checked HERE and not in open_db(), which is a library function that
+    # legitimately opens a path for the first time.
+    if args.func is not cmd_init and not os.path.exists(args.db):
+        print(f"there is no database at {args.db!r}, and only `init` "
+              f"creates one.\n"
+              "  A relative --db resolves against the current directory, "
+              "which is the usual cause: give the full path to the "
+              "database the server actually runs on.\n"
+              "  --db is a GLOBAL argument and goes BEFORE the subcommand.",
+              file=sys.stderr)
         return 2
     try:
         return args.func(args)

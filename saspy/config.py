@@ -25,7 +25,7 @@ Example file::
     game_id = 01
 
     [server]
-    ip = 192.168.100.137
+    ip = 192.168.1.50
     port = 8443
 
 ``[connection] reconnect`` (default ON) decides whether a poller that loses
