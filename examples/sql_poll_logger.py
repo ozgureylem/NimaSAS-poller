@@ -7568,7 +7568,17 @@ def poll_and_log(
     # that does not answer LP 0x6F still has most of those meters behind
     # the 39 single polls, which then become the only way to reach them.
     # So a cadence that is right alongside C-7 is wrong without it.
-    if state.c7_supported is False:
+    # A C-7 THAT DECODES WRONG IS WORSE THAN NO C-7, AND WAS BEING TREATED
+    # BETTER. This read `c7_supported is False` alone until 2026-11-29.
+    # A cabinet that ignores LP 0x6F reverts both cadences to every cycle,
+    # correctly -- but one that ANSWERS and disagrees
+    # (c7_verified is False) kept the 593s and 293s cadences while its own
+    # values were no longer trusted for money. The LP 0x2F fallback covers
+    # the sixty meters C-7 is the only source for; it does NOT cover the
+    # validation meters at 0x80-0x93, because LP 0x50 does. So a lying
+    # cabinet got those quantities every 293s where a silent one got them
+    # every cycle. Both verdicts now revert.
+    if state.c7_supported is False or state.c7_verified is False:
         full_interval, validation_interval = 0.0, 0.0
     else:
         full_interval, validation_interval = (full_meter_interval,
@@ -7583,6 +7593,31 @@ def poll_and_log(
         validation_interval <= 0
         or state.last_validation_sweep is None
         or (mono_now - state.last_validation_sweep) >= validation_interval
+        # THE PROVISIONAL PERIOD SWEEPS EVERY CYCLE. Operator, 2026-11-29:
+        # "relax the wait, not the standard."
+        #
+        # A verdict needs at least one validation pair compared on a QUIET
+        # cycle, and at 293s that pair is comparable about one cycle in
+        # twenty-four. Worse, the one cycle guaranteed to read it is the
+        # interrogation -- which follows a restart, is draining the queue
+        # the restart filled, and is therefore the cycle least likely to
+        # be quiet. Measured on asset 246: the interrogation read it at
+        # 00:36:57 while draining at 182%, the cabinet then sat perfectly
+        # still for ten cycles reaching no verdict, and VERIFIED landed at
+        # 00:41:50 when the next window came round. Three minutes on an
+        # IDLE cabinet; on one played half the time every further window
+        # is a coin flip.
+        #
+        # 12 extra long polls (40lp against 28lp, ~20s against the 16s
+        # already spent), strictly bounded: it ends at the verdict, and a
+        # new epoch reopening the question reopens this with it. Not one
+        # of the sixteen pairs is relaxed -- only the cadence, which was
+        # tuned for steady-state polling rather than for a cabinet still
+        # being interrogated.
+        #
+        # `and not draining` is applied at every consumption site, so the
+        # boost cannot lengthen a cycle that is already behind on events.
+        or state.c7_verified is None
     )
 
     heartbeat_codes: list = []
