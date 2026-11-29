@@ -73,8 +73,7 @@ python3 examples/meter_snapshot.py /dev/ttyUSB0 --address 1 --note "after RAM cl
 python3 examples/accounting_summary.py /dev/ttyUSB0 --address 1
 
 # Did the technician type the serial in correctly after a RAM clear?
-python3 examples/verify_identity.py /dev/ttyUSB0 --address 1 \
-    --expect-serial <serial-on-the-cabinet> --expect-asset <asset-number>
+python3 examples/verify_identity.py /dev/ttyUSB0 --address 1 --expect-serial <serial-on-the-cabinet> --expect-asset <asset-number>
 python3 examples/verify_identity.py /dev/ttyUSB0 --scan --roster floor.csv --machine 7
 
 # What AFT would do, before asking it to do anything
@@ -131,19 +130,14 @@ python3 examples/commission_gateway.py --output /etc/nimasas/gateway.ini
 
 # 3. The floor ceremony: verify identity against the roster, set the
 #    hostname, install keys, write client_id, log what was done
-sudo python3 deploy/commission_machine.py /dev/ttyUSB0 --scan \
-    --roster floor.csv --machine 7 \
-    --client-id TROP-042 \
-    --hmac-key-file /run/key.hex --pool-key-file /run/pool.pub
+sudo python3 deploy/commission_machine.py /dev/ttyUSB0 --scan --roster floor.csv --machine 7 --client-id TROP-042 --hmac-key-file /run/key.hex --pool-key-file /run/pool.pub
 ```
 
 `commission_machine.py` is the only tool here that needs `sudo`, because
 setting the hostname does. Rehearse it first:
 
 ```bash
-sudo python3 deploy/commission_machine.py /dev/ttyUSB0 --scan \
-    --roster floor.csv --machine 7 --client-id TROP-042 \
-    --hmac-key-file /run/key.hex --pool-key-file /run/pool.pub --dry-run
+sudo python3 deploy/commission_machine.py /dev/ttyUSB0 --scan --roster floor.csv --machine 7 --client-id TROP-042 --hmac-key-file /run/key.hex --pool-key-file /run/pool.pub --dry-run
 ```
 
 **Neither key is ever passed on the command line** — both are read from
@@ -169,14 +163,7 @@ A floor configuration, which is what `deploy/nimasas-poller.service`
 runs:
 
 ```bash
-python3 examples/sql_poll_logger.py gateway.ini \
-    --db gateway.sqlite3 \
-    --rte \
-    --mode ring \
-    --min-poll-interval 0.2 \
-    --interval 2.0 \
-    --heartbeat-every 1 \
-    --table-c7-interval 300
+python3 examples/sql_poll_logger.py gateway.ini --db gateway.sqlite3 --rte --mode ring --min-poll-interval 0.2 --interval 2.0 --heartbeat-every 1 --table-c7-interval 300
 ```
 
 Two of those flags are decisions, not tuning:

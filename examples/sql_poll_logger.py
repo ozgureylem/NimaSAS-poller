@@ -6636,16 +6636,42 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     redeemed = _interrogate_last_redeemed(client, heartbeat)
     games = _interrogate_games(client, conn, interrogation_id, heartbeat)
 
+    # ONE CLOCK READING FOR BOTH, and SIXTH OF THE FAMILY.
+    #
+    # The duration was read twice -- once for the UPDATE, once for the
+    # print -- so the database and the log disagreed by whatever the
+    # commit took. Same fault as the poll count, the verdict source, the
+    # lockout duration, the cadence stamp and the epoch comparison: a
+    # value computed at two moments is two values.
+    duration = monotonic_fn() - started
+    # AND utc_now(), NOT the cycle's `now`.
+    #
+    # `now` is stamped when interrogate() is CALLED and this line prints
+    # when it FINISHES, so a 54.6s interrogation carried a timestamp from
+    # 54.6s earlier. The operator pasted exactly that on 2026-11-29:
+    #
+    #   21:50:31.244  LOCKED OUT
+    #   21:50:32.410  ALREADY VERIFIED
+    #   21:50:32.413  Play GIVEN BACK after 1.2s
+    #   21:50:31.434  interrogation 95: 48 game(s), ..., 54.6s
+    #
+    # Sorted by their own stamps the interrogation finishes BEFORE the
+    # release it contains, and a reader has no way to see that the
+    # release happened one second into a pass that ran for another
+    # fifty-four. With the early release this is no longer cosmetic: the
+    # whole point is that work continues after play comes back, and the
+    # log has to be orderable to show it.
     conn.execute(
         "UPDATE interrogations SET games_found = ?, ticket_out_records = ?, "
         "last_redeemed = ?, duration_seconds = ? WHERE id = ?",
         (games, tickets,
          json.dumps(redeemed, sort_keys=True, default=str) if redeemed else None,
-         monotonic_fn() - started, interrogation_id))
-    _safe_commit(conn, now)
-    print(f"[{now}] interrogation {interrogation_id} ({reason}): "
+         duration, interrogation_id))
+    finished = utc_now()
+    _safe_commit(conn, finished)
+    print(f"[{finished}] interrogation {interrogation_id} ({reason}): "
           f"{games} game(s), {tickets} ticket-out record(s), "
-          f"{monotonic_fn() - started:.1f}s")
+          f"{duration:.1f}s")
     return interrogation_id
 
 

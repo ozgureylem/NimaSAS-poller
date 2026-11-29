@@ -325,6 +325,85 @@ to USB serial devices.
 
 ---
 
+## 8. Swapping a gateway on a cabinet that was already being polled
+
+Replacing the box, not the machine. Everything below is about what the
+NEW gateway does and does not know.
+
+### Stop the old one first. Not "mostly stopped"
+
+```bash
+sudo systemctl stop nimasas-poller.service
+```
+
+```bash
+systemctl is-active nimasas-poller.service
+```
+
+**Two gateways on one SAS bus is the one failure this software cannot
+detect.** `/dev/ttyS0` is exclusive per machine, so it protects you from
+two processes on ONE gateway — it does nothing about two gateways wired
+to the same cabinet. Both will poll, the machine answers whichever asked,
+and each sees a stream with holes it will attribute to the cabinet.
+Confirm the old unit is stopped, or unwired, before the new one starts.
+
+Stop it with SIGTERM — `systemctl stop`, or `pkill -TERM` — never
+`kill -9`. SIGTERM runs the teardown that disables RTE. SIGKILL cannot be
+caught and leaves the cabinet in a mode every other tool mis-reads.
+
+### The new gateway does not know the cabinet, and should not pretend to
+
+| What | Lives where | Survives a gateway swap? |
+|---|---|---|
+| meter history, events, tickets | the gateway's SQLite file | **no** — the new file is empty |
+| the machine epoch | the gateway's SQLite file | **no** — a fresh database opens a `first_seen` epoch |
+| the Table C-7 verdict | the gateway's SQLite file (`c7_verdicts`) | **no** |
+| serial, asset, SAS version | the cabinet | yes — read by the interrogation |
+
+So on first start the new gateway interrogates, finds no stored verdict,
+and **cross-checks Table C-7 from scratch.** With
+`--disable-gaming-until-c7-verdict` set that is a lockout of roughly
+45–90 seconds rather than the 1–2 seconds an already-verified cabinet
+takes. **That is correct, not a regression** — the verdict is this
+gateway's measurement of this cabinet, and a box that has never measured
+it does not inherit the answer.
+
+`epoch 1 opened (first_seen)` on first start is also correct, and is not
+a machine-change alarm. There was nothing to compare against yet.
+
+### The flags do not travel either
+
+Nothing in this repository ships an INI. Copy the old gateway's
+`gateway.ini` across, or write the flags out again — in particular
+`--disable-gaming-until-c7-verdict`, which is **off by default**, so a
+new gateway runs with no play lockout at all unless you ask for one.
+
+### Ticket-in will refuse everything until the new gateway is commissioned
+
+With `--server-ticket-authority`, every ticket is asked of the server and
+refused with `0x80` if nothing answers. A new gateway has no client id,
+no HMAC key and no server public key, so until it is commissioned **every
+ticket-in is handed back** — which is the designed behaviour, not a
+fault: a server outage must halt ticket-in. See `SERVER-LINK.md`.
+
+### What to watch on the first start
+
+```bash
+journalctl -u nimasas-poller.service --since "10 minutes ago" -o cat --no-pager | grep -E "epoch|interrogation [0-9]+ \(|LOCKED OUT|GIVEN BACK|VERIFIED|ANSWERING|PROVISIONAL|EVENTS LOST"
+```
+
+Expected on a cabinet with history: `epoch 1 opened (first_seen)`, then
+`Table C-7 is ANSWERING`, then `VERIFIED against ... single-meter
+pair(s) and ... validation meter(s)`, then `Play GIVEN BACK`.
+
+A cabinet that was RAM-cleared before the swap reads zero on every
+comparable meter, so it gets `Table C-7 PROVISIONALLY accepted` instead —
+C-7 in use, nothing written down, every pair still owed. The ordinary
+bill-in / ticket-out / ticket-in test is what settles it: see
+`COMMANDS.md`, "Watching a newly RAM-cleared cabinet reach its verdict".
+
+---
+
 ## Where to go next
 
 - **`COMMANDS.md`** — the command for each task, grouped by what it does
