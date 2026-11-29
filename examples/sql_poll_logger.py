@@ -788,7 +788,21 @@ C7_VALIDATION_PAIRS: tuple[tuple[str, str], ...] = _c7_validation_pairs(
 # active one first finishes the current game cycle. **A player's credits
 # are not trapped.** That is the single most important property here and
 # it comes from the spec, not from hoping.
-C7_VERDICT_DISABLE_TIMEOUT_S = 90.0
+# 120, NOT 90, at the operator's instruction on 2026-11-29: "just to be
+# at the safe side, please set the lockuot timeout to 120 seconds
+# (providing that as soon as c7 confirmed, lockup will be lifted without
+# waiting the timeout)". It is: measured at 1.4 MILLISECONDS between
+# VERIFIED and LP 0x02 once the release moved onto the deciding cycle.
+#
+# THIS BOUNDS THE WAIT FOR AN ANSWER, NOT THE TOTAL LOCKOUT -- the
+# operator's own choice of clock, so that the interrogation does not eat
+# the budget. The worst case a customer sees is therefore interrogation
+# plus this: about 47s + 120s on asset 246. Measured verdict waits so
+# far are 18.8s, 38.1s and 59.2s, so the margin is real rather than
+# nominal; 86.3s on 2026-11-29 at 10:23 came within 3.7s of the old 90
+# when the bound still covered the whole lockout, which is what prompted
+# both the change of clock and this headroom.
+C7_VERDICT_DISABLE_TIMEOUT_S = 120.0
 
 
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
@@ -858,7 +872,7 @@ def release_orphaned_lockout(client, conn, now: str) -> bool:
     interrogation -- the operator's "bound the time spent waiting for an
     answer, not the total". Interrogation is ~150 long polls and can take
     46s on a played cabinet; if the process dies in there, the in-process
-    90s timer never fires and the teardown never runs. The row does.
+    in-process timer never fires and the teardown never runs. The row does.
 
     Called before anything else touches the machine, so a cabinet left
     disabled by a killed predecessor is playable again within one startup
@@ -889,7 +903,7 @@ def release_orphaned_lockout(client, conn, now: str) -> bool:
     _persist_lockout(conn, now, False)
     detail = (f"A previous run (pid {pid}) died at {locked_at} while holding "
               "a Table C-7 play lockout. PLAY GIVEN BACK (LP 0x02) before "
-              "doing anything else. The in-process 90s bound cannot survive "
+              "doing anything else. The in-process bound cannot survive "
               "a SIGKILL or a watchdog abort; this row can, which is what "
               "makes it safe to lock the cabinet out before the "
               "interrogation.")
@@ -1076,10 +1090,23 @@ def c7_verdict_source(state: "PollState") -> str:
 
 
 C7_VALIDATION_PAIRS_OBSERVED: tuple[tuple[str, str], ...] = _c7_validation_pairs(
-    # Three left, and all three are AFT-to-ticket. They read zero on both
-    # sides on asset 246 -- consistent, and proving nothing, because the
-    # cabinet has never printed a ticket from an AFT transfer. One push
-    # cashed out as a ticket settles all three at once.
+    # Three left, all AFT-to-ticket, and THIS GATEWAY CANNOT PRODUCE
+    # THEM. §8.3 lets a transfer target a printed ticket instead of the
+    # credit meter; aft_push_credits.py sends exactly one transfer type,
+    # IN_HOUSE_TO_GAMING_MACHINE (0x00), and IN_HOUSE_TO_TICKET (0x20)
+    # and DEBIT_TO_TICKET (0x60) are never sent.
+    #
+    # Operator, 2026-11-29: "we don't do aft ticket printing.. For now
+    # AFT is there only to push credits on the machine."
+    #
+    # So these read zero for the life of the cabinet. They are not
+    # unfinished work -- zero equals zero, they agree trivially and
+    # block nothing, and the pairing stays unproven only because the
+    # transaction that would prove it does not exist here. If a floor
+    # ever starts printing tickets from transfers, run
+    # deploy/validation_crosscheck.py afterwards and the real numbers
+    # will say which C-7 code each type lands on. Until then there is
+    # nothing to measure and nothing to wait for.
     ("CASHABLE_TICKET_FROM_AFT_TRANSFER", "in_house_cashable_transfers_to_ticket"),
     ("RESTRICTED_TICKET_FROM_AFT_TRANSFER",
      "in_house_restricted_transfers_to_ticket",
@@ -1454,7 +1481,7 @@ CREATE TABLE IF NOT EXISTS poll_errors (
 -- nobody could make about 2026-11-08T17:16.
 -- ONE ROW, AND IT OUTLIVES THE PROCESS THAT WROTE IT.
 --
--- --disable-gaming-until-c7-verdict sends LP 0x01 and relies on a 90s
+-- --disable-gaming-until-c7-verdict sends LP 0x01 and relies on a
 -- timer to send LP 0x02 -- a timer that exists only inside a RUNNING
 -- poller. SIGKILL, a systemd watchdog abort or a power cut skips the
 -- teardown, and the NEXT process has a fresh PollState: it would not undo
@@ -6693,6 +6720,10 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         compare(f"{c7_column}/{sm_column}",
                 values.get(c7_column), values.get(sm_column))
 
+    swept_pairs = sum(
+        1 for c7_column, sm_column in C7_VERIFY_PAIRS
+        if f"{c7_column}/{sm_column}" in compared)
+
     if confirming:
         # THE CONFIRMATION PASS. C-7 is already in use; this is collecting
         # the debt the verdict left. Only the eight pairs are examined --
@@ -6883,6 +6914,25 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         # than falsely accepting."
         return
     state.c7_disagreements = 0
+    # BOTH SECTIONS, NOT ONE. Operator, 2026-11-29: "when we're doing c7
+    # cross check, I would like both section A and section B to be
+    # verified. then we'll be sure that we won't need to fallback to
+    # other meter sweeps."
+    #
+    # Section A is the validation meters, readable every 293s and boosted
+    # to every cycle while the question is open. Section B is the eight
+    # single-meter pairs -- drop, jackpot, cancelled credits, games
+    # won/lost -- reachable through NOTHING ELSE, and the only reason a
+    # verdict could ever be reached without them is that the full sweep
+    # runs every 593s.
+    #
+    # At least ONE pair, not all eight: §7.21b lets a cabinet report a
+    # meter unsupported, and a rule demanding all eight would hang for
+    # ever on the first cabinet that does. The pairs that were not
+    # comparable stay OUTSTANDING and are collected later, revocably,
+    # which is the machinery that already exists for exactly this.
+    if not swept_pairs:
+        return
     if not validation_seen:
         # Operator: "most important are validation meters.. they all have
         # to match the c7 table." A verdict reached without one of them
@@ -6924,12 +6974,22 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         print(f"[{now}] Table C-7 VERIFIED against "
               f"{' and '.join(against) or 'nothing'}: {agree} non-zero "
               "meter(s) agree to the unit. Using C-7 for this machine."
-              + ("" if swept else
-                 f" {len(C7_VERIFY_PAIRS)} single-meter pair(s) remain "
-                 "OUTSTANDING -- none was comparable on this cycle, so "
-                 "drop, jackpot, cancelled credits and games won/lost are "
-                 "not covered yet. They are checked on the first quiet "
-                 "cycle that carries a full meter sweep, and a persistent "
+              # KEYED ON WHAT IS OWED, NOT ON WHAT WAS SWEPT. This read
+              # `if swept` until 2026-11-29, which was right while a
+              # verdict could be reached with zero pairs compared. It no
+              # longer can -- the verdict now requires Section B -- so
+              # `swept` is never zero and the note would never fire
+              # again, including on a cycle that read one pair and left
+              # seven owed. Caught by a test within a minute of the rule
+              # changing, which is the only reason it is not in the next
+              # log somebody reads.
+              + ("" if not state.c7_pairs_outstanding else
+                 f" {len(state.c7_pairs_outstanding)} single-meter "
+                 "pair(s) remain OUTSTANDING: "
+                 + ", ".join(p.split("/")[0][3:]
+                             for p in state.c7_pairs_outstanding)
+                 + ". They are checked on the first quiet cycle that "
+                 "carries a full meter sweep, and a persistent "
                  "disagreement there revokes this verdict."))
 
 
@@ -8154,6 +8214,23 @@ def poll_and_log(
         full_interval <= 0
         or state.last_full_sweep is None
         or (mono_now - state.last_full_sweep) >= full_interval
+        # WHILE THE CABINET IS LOCKED OUT, SWEEP EVERY CYCLE.
+        #
+        # The verdict now needs a single-meter pair, and those come only
+        # from the full sweep -- 39 long polls, every 593s. Waiting out
+        # that cadence would mean a verdict that arrives ten minutes
+        # after the lockout released.
+        #
+        # Gated on the LOCKOUT, not merely on being unverified, and that
+        # distinction is the whole safety of it. 39 extra polls take a
+        # cycle from ~20s to ~45s; on a cabinet locked out of play that
+        # costs nothing, because nothing is happening and no events are
+        # queueing. On a cabinet still being PLAYED it would be a 45s
+        # blind window against a 67-deep queue, which is the arithmetic
+        # that destroys events rather than delaying them. So a played
+        # cabinet keeps the 593s cadence and reaches its verdict through
+        # the outstanding-pairs path instead.
+        or state.gaming_disabled_at is not None
     )
     validation_due = validation_meters_sweep and (
         validation_interval <= 0
