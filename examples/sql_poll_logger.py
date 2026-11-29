@@ -8377,6 +8377,27 @@ def poll_and_log(
             verify_c7_against_full_meters(
                 state, values, now, conn, c7_said=c7_said,
                 quiet=not machine_moved_this_cycle(state, values))
+            # GIVE PLAY BACK ON THE CYCLE THAT DECIDED, NOT THE NEXT ONE.
+            #
+            # Operator, 2026-11-29: "as soon as a verdict is reached, we
+            # won't wait whole 90 seconds. Machine will immediately be
+            # enabled for gaming."
+            #
+            # The gate at the top of the cycle runs BEFORE the sweep, and
+            # the verdict is reached AFTER it -- so a release checked only
+            # there waits out one whole cycle of a cabinet that is already
+            # decided. Measured on asset 246: VERIFIED at 02:04:25, play
+            # given back at 02:04:46. TWENTY-ONE OF THE SIXTY-ONE SECONDS
+            # OF LOCKOUT WERE AFTER THE ANSWER WAS KNOWN -- a third of the
+            # downtime, for nothing, and the provisional cycles are the
+            # long ones (40lp, ~19s) precisely because the question is
+            # still open.
+            #
+            # Cheap and safe to check twice: release_c7_play_lockout()
+            # returns at once unless this gateway holds a lockout, so on
+            # every other cycle this costs one comparison.
+            release_c7_play_lockout(client, conn, state, now, mono_now,
+                                    c7_verdict_timeout_seconds)
 
     # A gap long enough for the cable to have moved. Run here, after the
     # sweep, so the heartbeat is available to keep the exception queue
