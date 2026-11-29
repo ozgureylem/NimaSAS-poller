@@ -879,11 +879,31 @@ def restore_c7_verdict(conn, state, now: str) -> bool:
         return False
     if not row:
         return False
+
+    # THE ROW IS THE AUTHORITY, AND IT IS CHECKED FIRST. A RAM clear
+    # deletes it, so a cabinet that cleared finds nothing here and falls
+    # through to the reset -- which is why this cannot short-circuit on
+    # "we already hold a verdict" before the lookup.
+    already = state.c7_verified is True
     state.c7_verified = True
     state.c7_disagreements = 0
     state.c7_disagreeing = ()
     state.c7_pairs_outstanding = ()
     state.c7_verified_epoch = state.epoch_id
+    if already:
+        # SILENT. We are re-stamping a verdict this process already
+        # holds, not restoring one.
+        #
+        # The operator saw "ALREADY VERIFIED ... Not re-verifying" print
+        # 2.6 SECONDS AFTER the VERIFIED line it refers to, which reads
+        # as the gateway contradicting itself. The cause is an ordering
+        # quirk older than this feature: the epoch check sits at the top
+        # of the cycle and maintain_epoch() decides the epoch near the
+        # bottom, so the cycle that opens an epoch stamps
+        # c7_verified_epoch with the PREVIOUS value and the next cycle
+        # reads a change that did not happen. Harmless until something
+        # announced it.
+        return True
     print(f"[{now}] Table C-7 was ALREADY VERIFIED on this cabinet "
           f"(serial {key[0]}, asset {key[1]}) at {row[0]}, and the "
           "interrogation says it is the same machine with no RAM clear. "
