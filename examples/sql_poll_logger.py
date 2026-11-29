@@ -1746,6 +1746,11 @@ class PollState:
     # cycle: they are a question for the operator's data, not an event, and
     # a question repeated every 12 seconds is noise that buries the answer.
     c7_observed_reported: bool = False
+    # THE EIGHT SINGLE-METER PAIRS STAY ON THE BOOKS PAST THE VERDICT.
+    # None until a verdict is reached, then the pairs not yet shown to
+    # agree. Empty means every one of them has been. See
+    # verify_c7_against_full_meters().
+    c7_pairs_outstanding: tuple | None = None
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
@@ -6185,12 +6190,37 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
     matters for money: a cabinet whose C-7 decodes shifted answers every
     poll and passes support detection.
 
-    Runs only on a cycle that read both sweeps, and only until it reaches
-    a verdict. Until it does, C-7's money columns are not trusted and the
-    LP 0x2F fallback supplies them -- the operator's "only after verifying
-    that C7 table is matching the full meters, then we can use C7."
+    Until a verdict is reached, C-7's money columns are not trusted and
+    the LP 0x2F fallback supplies them -- the operator's "only after
+    verifying that C7 table is matching the full meters, then we can use
+    C7."
+
+    AND THE VERDICT IS NOT THE END OF IT. The verdict is reached on the
+    validation meters and the sixty, both of which are readable within
+    ~90 seconds of connection. The eight single-meter pairs are not: the
+    full sweep runs every 593s, so in practice they are never comparable
+    on the cycle that decides, and `drop`, `jackpot`, `cancelled
+    credits`, `games won` and `games lost` are reachable through NOTHING
+    ELSE. The "no single-meter pair was comparable" note was written for
+    an edge case and then fired on two verdicts out of two.
+
+    So they stay OUTSTANDING past the verdict, and this keeps running
+    until each has been compared and agreed. C-7 is in use the whole
+    time -- the operator's "relax the wait, not the standard" applied
+    once more -- and a disagreement that persists REVOKES the verdict.
+    It rides the 593s sweep that already happens, so it costs nothing in
+    polls.
+
+    The one measurement that makes this necessary rather than tidy: on
+    2026-11-28 23:39 the drop pair was compared for the first and only
+    time and DISAGREED, c7_total_drop_credits 35,791,667 against
+    sm_total_drop 35,698,841. The bug that cleared it is fixed; the
+    question it raised was never asked again, because nothing asked it.
     """
-    if state.c7_verified is not None:
+    if state.c7_verified is False:
+        return
+    confirming = state.c7_verified is True
+    if confirming and not state.c7_pairs_outstanding:
         return
     if not quiet:
         # A MOVING COUNTER IS NOT A DISAGREEMENT. Comparing two reads
@@ -6221,6 +6251,70 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
     for c7_column, sm_column in C7_VERIFY_PAIRS:
         compare(f"{c7_column}/{sm_column}",
                 values.get(c7_column), values.get(sm_column))
+
+    if confirming:
+        # THE CONFIRMATION PASS. C-7 is already in use; this is collecting
+        # the debt the verdict left. Only the eight pairs are examined --
+        # the validation meters and the sixty agreed to reach the verdict
+        # and re-litigating them here would only add ways to lose a sound
+        # cabinet.
+        settled = {p for p in compared if p not in disagreed}
+        still_owed = tuple(sorted(set(state.c7_pairs_outstanding) - settled))
+
+        if disagree:
+            state.c7_disagreements += 1
+            if state.c7_disagreements < C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST:
+                print(f"[{now}] Table C-7 disagreed with the single-meter "
+                      f"sweep AFTER being verified, on {disagree} meter(s) "
+                      f"({state.c7_disagreements} of "
+                      f"{C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST} before the "
+                      f"verdict is revoked): {'; '.join(mismatches)}")
+                # A pair that disagreed is still owed, not settled.
+                state.c7_pairs_outstanding = tuple(
+                    sorted(set(still_owed) | disagreed))
+                return
+            # REVOKED. C-7 was trusted for money and has now been shown
+            # wrong on a meter nothing else can reach, so it stops being
+            # the source: c7_verified False turns the LP 0x2F fallback
+            # back on for the sixty and reverts both sweep cadences to
+            # every cycle.
+            state.c7_verified = False
+            state.c7_pairs_outstanding = ()
+            detail = ("Table C-7 VERDICT REVOKED. It was verified against "
+                      "the validation meters, then disagreed with this "
+                      f"cabinet's own single-meter polls on "
+                      f"{state.c7_disagreements} consecutive comparable "
+                      f"sweeps, latest {disagree} of "
+                      f"{len(C7_VERIFY_PAIRS)}: {'; '.join(mismatches)}. No "
+                      "longer using C-7 for money on this machine. These "
+                      "five meters -- drop, jackpot, cancelled credits, "
+                      "games won and games lost -- are reachable ONLY "
+                      "through the single-meter sweep, which is why the "
+                      "pairs were kept outstanding past the verdict.")
+            print(f"[{now}] {detail}", file=sys.stderr)
+            if conn is not None:
+                try:
+                    conn.execute(
+                        "INSERT INTO poll_errors (occurred_at, poll_name, "
+                        "error_type, message) VALUES (?, ?, ?, ?)",
+                        (now, "table_c7", "C7VerdictRevoked", detail))
+                    _safe_commit(conn, now)
+                except sqlite3.Error:
+                    pass
+            return
+
+        state.c7_disagreements = 0
+        state.c7_pairs_outstanding = still_owed
+        if not still_owed:
+            print(f"[{now}] Table C-7 single-meter pairs CONFIRMED too: all "
+                  f"{len(C7_VERIFY_PAIRS)} agree, so drop, jackpot, "
+                  "cancelled credits and games won/lost are now covered as "
+                  "well. Nothing further outstanding on this cabinet.")
+        elif settled:
+            print(f"[{now}] Table C-7 single-meter pairs: "
+                  f"{len(settled)} agreed, {len(still_owed)} still waiting "
+                  f"for a quiet full sweep ({', '.join(still_owed)}).")
+        return
 
     # THE VALIDATION METERS, which the operator calls the most important
     # and which §18b found were not being checked at all: the 00:10:40
@@ -6356,6 +6450,13 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         return
     if agree >= C7_VERIFY_MIN_NONZERO:
         state.c7_verified = True
+        # WHAT THE VERDICT DID NOT COVER, WRITTEN DOWN RATHER THAN NOTED.
+        # A pair already compared and agreed on this cycle is settled; the
+        # rest are owed, and the confirmation pass above collects them.
+        state.c7_pairs_outstanding = tuple(sorted(
+            f"{c7_column}/{sm_column}"
+            for c7_column, sm_column in C7_VERIFY_PAIRS
+            if f"{c7_column}/{sm_column}" not in compared))
         # NAME THE SOURCE, because the two are not interchangeable and the
         # old wording claimed the one it had not used. On 2026-11-29 the
         # verdict came entirely from the sixty money meters -- 0x6F against
@@ -6382,10 +6483,13 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         print(f"[{now}] Table C-7 VERIFIED against "
               f"{' and '.join(against) or 'nothing'}: {agree} non-zero "
               "meter(s) agree to the unit. Using C-7 for this machine."
-              + ("" if swept else " NOTE: no single-meter pair was "
-                 "comparable on this cycle, so drop, jackpot, cancelled "
-                 "credits and games won/lost are not covered by this "
-                 "verdict."))
+              + ("" if swept else
+                 f" {len(C7_VERIFY_PAIRS)} single-meter pair(s) remain "
+                 "OUTSTANDING -- none was comparable on this cycle, so "
+                 "drop, jackpot, cancelled credits and games won/lost are "
+                 "not covered yet. They are checked on the first quiet "
+                 "cycle that carries a full meter sweep, and a persistent "
+                 "disagreement there revokes this verdict."))
 
 
 def decide_c7_support(state: "PollState", values: dict, now: str,
