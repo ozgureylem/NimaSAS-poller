@@ -3278,6 +3278,48 @@ def pool_low_water(conn: sqlite3.Connection, floor: int) -> tuple[int, str]:
                    f"would be {scaled}, too few to act on")
 
 
+def migrate_c7_verdicts(conn: sqlite3.Connection) -> None:
+    """Rebuild c7_verdicts when its key changed, and SAY SO.
+
+    WHY THIS EXISTS, and it is a mistake worth not repeating. On
+    2026-11-29 sas_version was added to the key and the schema string
+    was edited -- but `CREATE TABLE IF NOT EXISTS` is a NO-OP on a table
+    that already exists, so every floor database kept the two-column
+    version. The INSERT then named a column that was not there, the
+    SELECT filtered on one that was not there, and BOTH were swallowed
+    by the `except sqlite3.Error: pass` those helpers carry on purpose.
+
+    The feature stopped existing and said nothing. The operator found it
+    the only way left: "why didn't it give already verified?"
+
+    A silent except is right for a diagnostic write that must never
+    become the fault it is recording. It is wrong for a schema that
+    moved underneath it, and the answer is to make the schema move
+    properly rather than to make the except louder.
+
+    DROP AND RECREATE, not ALTER. This table is a CACHE of a fact the
+    gateway can re-derive in one verification, and the old rows cannot
+    answer the new question -- nobody recorded which firmware they were
+    measured on, so keeping them would mean restoring a verdict that may
+    belong to a reflashed cabinet. One re-verification per cabinet is
+    the honest price.
+    """
+    try:
+        columns = {row[1] for row in
+                   conn.execute("PRAGMA table_info(c7_verdicts)")}
+    except sqlite3.Error:
+        return
+    if not columns or "sas_version" in columns:
+        return
+    conn.execute("DROP TABLE c7_verdicts")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    print("migrated: c7_verdicts rebuilt with sas_version in the key. Any "
+          "stored verdict is gone -- the old rows did not record which "
+          "firmware they were measured on, so each cabinet earns one "
+          "fresh verification.")
+
+
 def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     """Add epoch_id to meter tables created before epochs existed.
 
@@ -10110,6 +10152,7 @@ def main() -> int:
         return 2
     conn = open_gateway_db(args.db)
     conn.executescript(SCHEMA)
+    migrate_c7_verdicts(conn)
     migrate_epoch_columns(conn)
     conn.commit()
     # The port opened, so the link is up. Recorded once here rather than
