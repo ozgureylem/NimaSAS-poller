@@ -7463,13 +7463,54 @@ def decide_c7_support(state: "PollState", values: dict, now: str,
         # "ALREADY VERIFIED 2.6s after VERIFIED" fault: the check was
         # right, the line made the gateway look like it was contradicting
         # itself.
-        print(f"[{now}] Table C-7 is ANSWERING on this cabinet: {answered} "
-              f"of {len(TABLE_C7_EXTENDED_COLUMNS)} extended meters answered "
-              "on the first sweep that carried any, so the sweep stays on "
-              "and --full-meter-interval and --validation-meters-interval "
-              "stay as given. This is the LINK check -- does 0x6F reply this "
-              "run -- and not the verdict on whether its numbers are right, "
-              "which is earned or restored separately.")
+        # SILENT ON A CABINET WE ALREADY HOLD A VERDICT FOR.
+        #
+        # Operator, 2026-11-29: "if the cabinet is already verified, that
+        # means we won't need fallback. So we don't need to confirm c7
+        # table again."
+        #
+        # He is right about the fallback, and the code already agreed with
+        # him before this line was written: c7_fallback_due reads
+        # `state.c7_verified is not True`, so a restored verdict turns the
+        # sixty LP 0x2F meters off without consulting c7_supported at all.
+        # Nothing here was switching the fallback on.
+        #
+        # So the ANNOUNCEMENT goes. decide_c7_support() runs BEFORE
+        # verification in the cycle, which makes `c7_verified is True`
+        # here mean exactly one thing -- the verdict was RESTORED, not
+        # earned this cycle -- and that is the case where the line was
+        # noise sitting a quarter-second under "Not re-verifying".
+        #
+        # THE MEASUREMENT STAYS, and it is the one thing that is not
+        # redundant. A verdict says "when this cabinet answers 0x6F its
+        # numbers are right". It does not say "this cabinet answers 0x6F
+        # today". Those come apart whenever a technician changes a SAS
+        # option in the machine menu or a comms board is swapped without
+        # the firmware version moving -- and sas_version is the only part
+        # of the identity that would otherwise catch it.
+        #
+        # What the dead-C-7 branch below does, and why nothing else can:
+        # it is the ONLY writer of c7_supported = False, which is what
+        # turns table_c7_sweep off, reverts --full-meter-interval and
+        # --validation-meters-interval to every cycle, and brings the
+        # LP 0x2F fallback back. Without it, a verified cabinet whose
+        # 0x6F has gone dark reads eight core meters a cycle and writes
+        # NULL for drop, jackpot, cancelled credits, handpays and tickets
+        # for the whole run, saying nothing -- the cadences stretched on
+        # the strength of a source that is no longer replying.
+        #
+        # It costs no polls: the sweep it measures ran anyway. Silence
+        # when the answer is the expected one, loud when it is not, which
+        # is the same rule the silent verdict re-stamp settled on.
+        if state.c7_verified is not True:
+            print(f"[{now}] Table C-7 is ANSWERING on this cabinet: "
+                  f"{answered} of {len(TABLE_C7_EXTENDED_COLUMNS)} extended "
+                  "meters answered on the first sweep that carried any, so "
+                  "the sweep stays on and --full-meter-interval and "
+                  "--validation-meters-interval stay as given. This is the "
+                  "LINK check -- does 0x6F reply this run -- and not the "
+                  "verdict on whether its numbers are right, which is "
+                  "earned or restored separately.")
         return
 
     state.c7_empty_streak += 1
