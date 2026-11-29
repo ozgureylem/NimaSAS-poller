@@ -4908,6 +4908,7 @@ def _poll_all_meters(
     give_up_optional=None,
     on_preempted=None,
     burst_preemptions: int = DRAIN_BURST_PREEMPTIONS,
+    polls_made: list | None = None,
 ) -> dict:
     """Poll every meter this tool knows how to read, in one pass, and
     return {column: value} covering every name in ALL_METER_FIELDS.
@@ -5023,6 +5024,12 @@ def _poll_all_meters(
         so a mashing customer never again looks like a dying cable.
         """
         transport, gave_up = _arm(give_up_optional)
+        # MEASURED, NOT PREDICTED. See meter_poll_count at the call site:
+        # the reported long-poll count was derived from the sweep's flags
+        # four times and was wrong four times. Every client call in this
+        # function goes through here, so this is the number.
+        if polls_made is not None:
+            polls_made[0] += 1
         try:
             result = fn(*args)
         except SASPreempted as first:
@@ -5093,6 +5100,14 @@ def _poll_all_meters(
         # retry budget. That ordering is the whole point: the optional
         # read yields, the money poll does not.
         transport, _gave_up = _arm(give_up_optional)
+        # COUNTED HERE TOO. There are TWO helpers, not one: poll() for the
+        # money reads that keep their retry budget, poll_optional() for the
+        # reads that yield -- and the 39 single meters and the LP 0x48
+        # group go through this one. Counting only poll() reported 39 of 79
+        # on the first test that looked, which is the same shape of wrong
+        # number this change exists to abolish.
+        if polls_made is not None:
+            polls_made[0] += 1
         try:
             result = _poll_optional(METER_SUPPORT, name, fn, *args)
         finally:
@@ -7785,10 +7800,12 @@ def poll_and_log(
     c7_fallback_due = ((state.c7_supported is False
                         or (state.c7_verified is not True and c7_due))
                        and not draining)
+    polls_made = [0]
     try:
         values = _poll_all_meters(
             client,
             now=now,
+            polls_made=polls_made,
             on_preempted=state.count_preempted_event,
             burst_preemptions=burst_preemptions,
             give_up_optional=(
@@ -8022,15 +8039,28 @@ def poll_and_log(
     # computed from THE SAME EXPRESSION THE CALL SITE USES, never from a
     # subset of its terms. `c7_due` is the decision to sweep; `c7_due and
     # not draining` is the sweep. Only the second one happened.
-    if c7_due and not draining:
+    # `state.draining` HERE, NOT `draining`. Both are needed and they are
+    # not the same question: `draining` was the decision at the top of the
+    # cycle, `state.draining` includes the mid-sweep probe firing. A sweep
+    # the probe abandoned has NOT happened, and stamping it resets the
+    # cadence on a read that never completed.
+    #
+    # Measured on asset 246: the 01:05:55 sweep was abandoned after about
+    # a tenth of its polls, was stamped anyway, and the next full sweep
+    # therefore came 606 seconds later instead of being retried on the
+    # next quiet cycle. With the eight single-meter pairs now kept
+    # outstanding past the verdict, that is the difference between drop
+    # and jackpot being checked and being owed indefinitely.
+    swept = not state.draining
+    if c7_due and swept:
         state.last_c7_sweep = mono_now
     # THE SAME EXPRESSION THE CALL SITE USES, for the same reason. See the
     # paragraph above: `X_due` is the decision, `X_due and not draining` is
     # the sweep, and stamping the first would make a drained cycle count as
     # a sweep that never happened.
-    if full_due and not draining:
+    if full_due and swept:
         state.last_full_sweep = mono_now
-    if validation_due and not draining:
+    if validation_due and swept:
         state.last_validation_sweep = mono_now
 
     # VERIFY. On the cycles where both paths read, the nine meters they
@@ -8231,15 +8261,25 @@ def poll_and_log(
     # the client's actual calls and compares them with this number, which
     # is the only form of the rule that cannot be broken by the next
     # person to add a term.
-    meter_poll_count = (
-        GROUPED_METER_POLL_COUNT
-        + (1 if last_accepted_bill_poll and not draining else 0)
-        + (len(SINGLE_METER_COLUMNS) if full_due and not draining else 0)
-        + (TABLE_C7_CHUNK_COUNT if c7_due and not draining else 0)
-        + (C7_FALLBACK_CHUNK_COUNT if c7_fallback_due else 0)
-        + (len(VALIDATION_METER_TYPES)
-           if validation_due and not draining else 0)
-    )
+    # AND A FOURTH TIME, 2026-11-29, in a way the rule above does not
+    # cover. Every term DID match the call site's expression. But a sweep
+    # the call site started can be ABANDONED MID-FLIGHT by the drain
+    # probe, and no flag evaluated before it knows that. Asset 246,
+    # 01:05:55: reported `79lp+11gp` in 5.056s, where the same sweep
+    # completed at 01:16:01 reported `79lp+97gp` in 46.4s. Eleven general
+    # polls is not eleven-ninety-sevenths of a heartbeat cadence -- that
+    # sweep made about a tenth of its long polls and claimed all of them.
+    #
+    # The operator could not tell an abandoned sweep from a fast one and
+    # neither could I; the diagnosis came from differencing the GENERAL
+    # poll count, which is measured.
+    #
+    # SO STOP PREDICTING IT. Every client call in _poll_all_meters() goes
+    # through its one poll() helper, which now counts them. The number is
+    # what the sweep did, and the whole class of mistake this comment
+    # records -- four occurrences, three of them costing a diagnosis --
+    # cannot recur, because there is nothing left to derive.
+    meter_poll_count = polls_made[0]
     # The heartbeats are general polls, and §2.3.3 counts general polls and
     # long polls against ONE budget. Reporting them separately keeps both
     # facts visible: how much work the sweep is, and how much of the 200 ms
