@@ -824,20 +824,49 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     if state.gaming_disabled_at is None:
         return
 
-    if state.attendant_out_of_service:
-        # Their lockout outranks ours and LP 0x02 would clear it.
-        print(f"[{now}] DROPPING this gateway's play lockout without "
-              "sending LP 0x02: an attendant took the cabinet out of "
-              "service (exception 0x86) while it was pending, and a "
-              "start-up would put it back on the floor against their "
-              "decision.")
-        state.gaming_disabled_at = None
-        state.gaming_disabled_epoch = None
-        return
-
     waited = mono_now - state.gaming_disabled_at
     decided = not c7_question_open(state)
     timed_out = waited >= timeout_s
+
+    # WHOSE DISABLE IS IT, AND CAN OURS BE CLEARED WITHOUT CLEARING
+    # THEIRS? Operator, 2026-11-29: "I guess, out of service by attendant
+    # is different than sas host disabled status. Am I mistaken?"
+    #
+    # He is almost certainly right, and the first version of this got the
+    # consequence backwards. LP 0x01/0x02 set and clear the HOST disable;
+    # exception 0x86 is the machine reporting its own ATTENDANT-initiated
+    # state. Two independent conditions, and a cabinet is playable only
+    # if neither holds. send_startup()'s "or any other means" means other
+    # HOST-side means.
+    #
+    # The first version dropped our claim and sent nothing, reasoning that
+    # a start-up would override the attendant. If the states are
+    # independent that is the WORSE error of the two: our host disable
+    # stays set, the record that would clear it is thrown away, and when
+    # the attendant puts the cabinet back in service it is still
+    # unplayable with nothing left to re-enable it. A dead machine on the
+    # floor is the exact outcome this feature's timeout exists to prevent.
+    #
+    # THE QUESTION IS NOT SETTLED HERE -- it needs the spec text or the
+    # cabinet, and it is LAB-PENDING 18. So hold, rather than choose:
+    # while 0x86 is latched we do not send LP 0x02, which respects the
+    # attendant for as long as the window lasts; and when the timeout
+    # fires we send it anyway, which guarantees OUR disable is always
+    # cleared inside 90 seconds. That is correct under both readings,
+    # bounded either way, and it reuses the bound this feature already
+    # has rather than inventing a second one.
+    if state.attendant_out_of_service and not timed_out:
+        if not state.attendant_hold_reported:
+            state.attendant_hold_reported = True
+            print(f"[{now}] HOLDING this gateway's play lockout: an "
+                  "attendant has the cabinet out of service (exception "
+                  "0x86). No LP 0x02 while that stands -- but this "
+                  f"gateway's own disable WILL be cleared at the "
+                  f"{timeout_s:.0f}s bound whatever happens, because "
+                  "leaving it set would outlive the attendant's and "
+                  "nothing else would clear it.")
+        return
+
     if not decided and not timed_out:
         return
 
@@ -861,7 +890,15 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
               f"{c7_verdict_source(state)}.")
     else:
         detail = (f"PLAY GIVEN BACK ON THE {timeout_s:.0f}s TIMEOUT, with "
-                  "the Table C-7 question still open. The cabinet is "
+                  "the Table C-7 question still open."
+                  + (" THE ATTENDANT STILL HAS THIS CABINET OUT OF SERVICE "
+                     "(0x86): this LP 0x02 clears THIS GATEWAY'S disable "
+                     "only, and on the reading that the two are "
+                     "independent conditions the cabinet stays out of "
+                     "service on the attendant's own. See LAB-PENDING 18 "
+                     "-- if that reading is wrong, this start-up released "
+                     "a cabinet somebody had locked out."
+                     if state.attendant_out_of_service else "") + " The cabinet is "
                   "playable and the LP 0x2F fallback is supplying the "
                   "money meters, so no meter is unread -- but this "
                   "cabinet reached no verdict in the window and that is "
@@ -1931,6 +1968,7 @@ class PollState:
     # If that arrives while our lockout is pending, the attendant's
     # decision outranks ours: we drop our claim and send NOTHING.
     attendant_out_of_service: bool = False
+    attendant_hold_reported: bool = False
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
