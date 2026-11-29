@@ -774,6 +774,47 @@ C7_VERDICT_DISABLE_TIMEOUT_S = 90.0
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
 
 
+def seed_meter_baseline(client, state, now: str) -> bool:
+    """One LP 0x0F before the lockout: prove the link, and leave a
+    baseline behind. Returns whether the cabinet answered.
+
+    TWO JOBS, AND BOTH ARE THE OPERATOR'S.
+
+    1. "One thing we have to be sure before sending the lockup signal is
+       to make sure that sas communication is successful" (2026-11-29).
+       send_shutdown() already raises on a dead link, but a cabinet that
+       is still booting is the case he actually hit: after the power
+       outage at 12:14 the lockout appears to have been sent to a machine
+       that was not awake, and nothing stopped it. A long poll that
+       ANSWERED is the only proof the link is real, so one is taken first
+       and the lockout is skipped if it does not.
+
+    2. It removes 38 seconds from every lockout. The first poll cycle
+       after a restart has no `last_meters`, so machine_moved_this_cycle()
+       returns True -- "unknown counts as moved", which is right and stays
+       right -- and that cycle is STRUCTURALLY INCAPABLE of reaching a
+       verdict. On asset 246 at 19:12 it was the 38.3s interrogation
+       sweep: thirty-eight seconds of a cabinet locked out of play while
+       the gateway proved it had nothing to compare against. With a
+       baseline in hand the first cycle can decide.
+
+    Six meters, not a full sweep: LP 0x0F is one exchange and carries
+    exactly METER_FIELDS, which is the dense half of C7_MOVEMENT_WATCH --
+    the columns every cycle reads and the ones the gate actually relies
+    on. A partial last_meters is safe by construction: every consumer
+    reads it with .get() and treats absent as unknown.
+    """
+    try:
+        meters = client.send_meters_10_through_15()
+    except SASError as exc:
+        print(f"[{now}] no meter baseline: {type(exc).__name__}: {exc}. "
+              "The cabinet has not answered a long poll yet.",
+              file=sys.stderr)
+        return False
+    state.last_meters = {f: getattr(meters, f, None) for f in METER_FIELDS}
+    return True
+
+
 def _persist_lockout(conn, now: str, held: bool, reason: str = "") -> None:
     """Record, durably, whether this gateway is holding a play lockout."""
     if conn is None:
@@ -8483,8 +8524,14 @@ def poll_and_log(
         # Does it AGREE, not merely answer. Needs the full sweep in the
         # same row, so it only reaches a verdict on a cycle that ran both.
         if state.c7_supported is not False and not state.draining:
+            # utc_now(), NOT the cycle's `now`. Fifth of this family:
+            # `now` is stamped at the START of a cycle and this runs after
+            # the sweep, so VERIFIED at 19:13:48 and the GIVEN BACK it
+            # triggered at 19:14:07 read nineteen seconds apart when they
+            # were simultaneous. A log nobody can order is a log nobody
+            # can reconstruct an incident from.
             verify_c7_against_full_meters(
-                state, values, now, conn, c7_said=c7_said,
+                state, values, utc_now(), conn, c7_said=c7_said,
                 quiet=not machine_moved_this_cycle(state, values))
             # GIVE PLAY BACK ON THE CYCLE THAT DECIDED, NOT THE NEXT ONE.
             #
@@ -9875,9 +9922,22 @@ def main() -> int:
     # watchdog abort would land.
     if args.disable_gaming_until_c7_verdict and c7_question_open(state):
         state.c7_gate_armed_for = (state.epoch_id,)
-        arm_c7_play_lockout(client, conn, state, utc_now(),
-                            time.monotonic(),
-                            args.c7_verdict_timeout_seconds)
+        # THE LINK FIRST. Operator, 2026-11-29: "One thing we have to be
+        # sure before sending the lockup signal is to make sure that sas
+        # communication is successful." His 12:14 run was straight after a
+        # power outage and the cabinet was probably not awake; the lockout
+        # went out anyway and cannot have landed.
+        if seed_meter_baseline(client, state, utc_now()):
+            arm_c7_play_lockout(client, conn, state, utc_now(),
+                                time.monotonic(),
+                                args.c7_verdict_timeout_seconds)
+        else:
+            print("NOT locking this cabinet out of play: it has not "
+                  "answered a long poll yet, so there is no evidence the "
+                  "SAS link is up and an LP 0x01 sent into silence would "
+                  "be recorded as a lockout that never happened. The "
+                  "cycle's own identity check will reopen this.")
+            state.c7_gate_armed_for = ()
 
     if args.interrogate_on_connect:
         print("Interrogating the machine (identity, features, every game, "
