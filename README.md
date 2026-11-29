@@ -110,11 +110,11 @@ the gateway itself. Without these there is nothing to run.
 
 how RamSys talks to a gateway. The pool goes in, ticket detail comes out, and WfA pulls run through here.
 
-- **`examples/host_cashout.py`** — answer a machine's request to cash out to the host
 - **`examples/pool_replace.py`** — the server issues validation numbers into the gateway's pool. The pool exists so the CMS network is never inside §15.7's ten seconds -- dispense is deliberately local-only
 - **`examples/ticket_history.py`** — the WfA pull run STANDALONE, when no poller holds the port. Walks LP 0x4D by INDEX, which leaves the read/unread pointer alone, so a cashier can trigger it without disturbing the drain the server is consuming
-- **`examples/ticket_redeem.py`** — act as the host for one redemption by hand -- the path the poller automates, exercised directly
 - **`examples/wfa_request.py`** — the SERVER side of a WfA pull, and the first thing in this project that asks the gateway to do something. Writes a row into host_requests and waits; the poller services it at a poll-slot boundary. It never opens the serial port -- one port, one master -- which is the whole reason an inbound table exists rather than a second tool talking to the cabinet
+
+**Host cash-out and ticket redemption by hand are in the private repository.** The poller answers both automatically — `--serve-host-requests` and `--server-ticket-authority` — and a floor gateway should not carry a tool that authorises a redemption from the command line.
 
 ### BRINGING A GATEWAY UP
 
@@ -144,11 +144,10 @@ the floor's day-to-day: money paths, lockups, and reading what a machine says ab
 
 how a developer checks our claims instead of believing them. These are the acceptance criteria made runnable.
 
-- **`deploy/sql_samples.py`** — every table and view in the gateway database, as CSV: the last N rows of each, and a header for EVERY table including the empty ones, because "exists and is empty" and "does not exist" are different facts. Validation numbers are replaced with a pseudonym shared across tables, so a pool number and the ticket printed with it still line up and neither leaves the gateway
-- **`examples/outage_loss.py`** — what an outage COST: credits played while nobody was polling, against the events the cabinet could still hand back. The recovery is bounded by §2.2.1's queue rather than by the length of the gap, so a long outage loses nearly all of it however fast the host polls afterwards -- which is the number §19 is about (A1, C2, C4)
-- **`examples/queue_safety.py`** — could the queue have overflowed, and was the gateway why (C5). Overflow is acceptable only when the link was lost
 - **`examples/rte_reconcile.py`** — five detectors: did RTE lose anything, and do the meters and the events agree, award side included (C2, C4)
 - **`examples/unwanted_handpays.py`** — the migration's own scorecard. 0x66 -> 0x57 -> 0x51 with no ticket printed is a handpay the HOST caused by not answering §15.7's ten seconds. Reads the cause off the wire, so no ticket-out limit has to be configured and a jackpot -- which raises no validation request -- cannot appear
+
+**The acceptance-evidence tools are in the private repository**: the queue-overflow check, the outage-cost calculation, the cashout ladder, the who-was-playing report and the CSV sampler. They produce numbers for a report rather than answers somebody needs standing at a machine; the two kept above are the ones that answer a dispute at the cabinet.
 
 ### THE BENCH
 
@@ -170,11 +169,12 @@ list. Tests whose *subject* is a lab tool go with it; tests that merely
 reference one stay and skip.
 
 Also absent: floor captures, survey data, machine serials, the licensed
-specification, and `legacy/sas.py` (private repository) — the Python 2 predecessor this was
-cleaned from, which stays private so the clean-room separation keeps
-meaning something. `legacy/meter_snapshot-2026-11-08-pre-probe-table.py` is
-here, because surveys taken before that date were taken with it and a
-snapshot can only be read against the tool that wrote it.
+specification, and the Python 2 predecessor this was cleaned from, which
+stays in the private repository so the clean-room separation keeps
+meaning something. The whole of `legacy/` is private as of 2026-11-29 —
+the frozen meter-snapshot copy it held existed so a survey taken with
+that version could be read against it, and nothing on a floor unit reads
+a survey.
 
 ## Verified against real hardware
 

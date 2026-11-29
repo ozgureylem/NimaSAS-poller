@@ -253,14 +253,15 @@ python3 examples/aft_push_credits.py /dev/ttyUSB0 --address 1 --amount 5.00 --re
 # Clear a pending handpay without a reset key
 python3 examples/handpay_clear.py /dev/ttyUSB0 --address 1 --reset
 
-# Answer a machine's request to cash out to the host
-python3 examples/host_cashout.py /dev/ttyUSB0 --address 1
-python3 examples/host_cashout.py /dev/ttyUSB0 --address 1 --deny
-
-# Act as the host for one ticket redemption, by hand
-python3 examples/ticket_redeem.py /dev/ttyUSB0 --address 1 --as cashable --amount 25.00
-python3 examples/ticket_redeem.py /dev/ttyUSB0 --address 1 --as nonrestricted --amount 10.00
 ```
+
+**Host cash-out and ticket redemption are not here, on purpose.** The
+poller answers both automatically — that is what `--serve-host-requests`
+and `--server-ticket-authority` are for. The hand-operated versions
+(`host_cashout.py`, `ticket_redeem.py`) exercise the same paths one
+exchange at a time and live in the private repository, because a floor
+gateway should not carry a tool that authorises a redemption from the
+command line.
 
 **`--restricted` and `--nonrestricted` are the easiest flags in this
 repository to get backwards**, and they are not opposites of each other
@@ -286,28 +287,21 @@ and safe to run on a copy somewhere else.
 python3 examples/unwanted_handpays.py gateway.sqlite3
 python3 examples/unwanted_handpays.py gateway.sqlite3 --window 90
 
-# Could the exception queue have overflowed, and were we why?
-python3 examples/queue_safety.py gateway.sqlite3
-python3 examples/queue_safety.py gateway.sqlite3 --queue-depth 20
-
-# What an outage actually cost
-python3 examples/outage_loss.py gateway.sqlite3
-python3 examples/outage_loss.py gateway.sqlite3 --min-gap 300
-
 # Did RTE lose anything, and do meters and events agree?
 python3 examples/rte_reconcile.py gateway.sqlite3
 python3 examples/rte_reconcile.py gateway.sqlite3 --since 2026-10-28T20:00:00
-
-# Every table and view as CSV, with a header for every table
-# including the empty ones
-python3 deploy/sql_samples.py gateway.sqlite3
 ```
 
-`sql_samples.py` replaces validation numbers with a pseudonym that is
-shared across tables, so a pool number and the ticket printed with it
-still line up and neither leaves the gateway. "Exists and is empty" and
-"does not exist" are different facts, which is why empty tables still
-get a header.
+**The two kept here answer questions at a cabinet.**
+`unwanted_handpays.py` is the migration's own scorecard — handpays the
+HOST caused by being slow, which is the reason this project exists — and
+`rte_reconcile.py` is the credit ledger: credits before, minus wagers,
+plus wins, equals credits after.
+
+The acceptance-evidence tools are in the private repository:
+`queue_safety.py`, `outage_loss.py`, `cashout_ladder.py`,
+`whois_playing.py` and the CSV sampler. They produce the numbers that go
+in a report rather than answers somebody needs standing at a machine.
 
 The CMS side — the server issuing into the pool, and pulling ticket
 detail back:
