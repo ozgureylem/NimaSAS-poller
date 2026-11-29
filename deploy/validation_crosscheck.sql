@@ -1,26 +1,28 @@
 -- Table C-7 against every other source the gateway can read.
 --
--- SECTION A, the VALIDATION meters: three independent sources for the
--- same ticket and handpay money.
---   LP 0x2F codes 0x0D-0x14   the basic cashable/restricted ticket meters
---   Table C-7  codes 0x80-0x93, 0xA8-0xAB   the validated breakdown
---   LP 0x50    one call per validation type (Table 15.13c), every 293s
+-- SECTION A, the VALIDATION meters. SECTION B, the eight single-meter
+-- pairs the verdict blocks on. The two read DIFFERENT ROWS -- LP 0x50
+-- runs every 293s, the single-meter sweep every 593s -- and each prints
+-- its own timestamp.
 --
--- SECTION B, the EIGHT SINGLE-METER PAIRS the verdict blocks on --
--- added 2026-11-29 after the operator asked "i wonder why we never
--- check jackpot meters as well". We do: jackpot, drop, cancelled
--- credits and games won/lost are compared on every quiet full sweep and
--- have agreed on this cabinet three times. They were simply not in this
--- report, so the only jackpot rows visible were the VALIDATED handpay
--- meters -- which count handpays that went through the validation
--- system, and read zero on a cabinet whose jackpots were keyed off by
--- an attendant without one. A report that shows only the zero is a
--- report that invites the wrong conclusion.
+-- THREE KINDS OF ZERO, AND THEY ARE NOT THE SAME (2026-11-29). A report
+-- that prints "both zero" for all of them invites exactly the wrong
+-- inference, and did: this author read Table 15.13c, saw three zero
+-- rows, and called them unfinished work. The operator: "we don't do aft
+-- ticket printing.. For now AFT is there only to push credits on the
+-- machine."
 --
--- THE TWO SECTIONS READ DIFFERENT ROWS, deliberately. LP 0x50 runs every
--- 293s and the single-meter sweep every 593s, so the newest cycle
--- carrying one usually does not carry the other. Each section takes the
--- newest row that has its own source in it, and prints its timestamp.
+--   'both zero'                      the meter exists and is genuinely at zero
+--   'zero so far -- blocking,        the four VALIDATED HANDPAY pairs. Nothing
+--    checked when one occurs'        has written them yet, and the verdict
+--                                    WILL check them the day one does.
+--   'n/a -- this gateway never       the three AFT-TO-TICKET pairs. §8.3 lets
+--    transfers to a ticket'          a transfer target a printed ticket;
+--                                    aft_push_credits.py sends only
+--                                    IN_HOUSE_TO_GAMING_MACHINE (0x00), so
+--                                    nothing will EVER write these. Not a gap
+--                                    in the testing -- absent from the
+--                                    business.
 .mode box
 .headers on
 WITH vrow AS (
@@ -107,13 +109,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_debit_ticket_out_cents AS table_c7, r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_debit_ticket_out_cents IS NULL AND r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'n/a -- this gateway never transfers to a ticket'
            WHEN r.c7_debit_ticket_out_cents IS NULL AND COALESCE(r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_debit_ticket_out_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_debit_ticket_out_cents = r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents THEN
-                CASE WHEN r.c7_debit_ticket_out_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_debit_ticket_out_cents = 0 THEN 'n/a -- this gateway never transfers to a ticket' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_debit_ticket_out_cents - r.lp50_debit_ticket_from_aft_transfer_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -122,13 +124,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_in_house_cashable_transfers_to_ticket_cents AS table_c7, r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_in_house_cashable_transfers_to_ticket_cents IS NULL AND r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'n/a -- this gateway never transfers to a ticket'
            WHEN r.c7_in_house_cashable_transfers_to_ticket_cents IS NULL AND COALESCE(r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_in_house_cashable_transfers_to_ticket_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_in_house_cashable_transfers_to_ticket_cents = r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents THEN
-                CASE WHEN r.c7_in_house_cashable_transfers_to_ticket_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_in_house_cashable_transfers_to_ticket_cents = 0 THEN 'n/a -- this gateway never transfers to a ticket' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_in_house_cashable_transfers_to_ticket_cents - r.lp50_cashable_ticket_from_aft_transfer_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -137,13 +139,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_in_house_restricted_transfers_to_ticket_cents AS table_c7, r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_in_house_restricted_transfers_to_ticket_cents IS NULL AND r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'n/a -- this gateway never transfers to a ticket'
            WHEN r.c7_in_house_restricted_transfers_to_ticket_cents IS NULL AND COALESCE(r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_in_house_restricted_transfers_to_ticket_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_in_house_restricted_transfers_to_ticket_cents = r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents THEN
-                CASE WHEN r.c7_in_house_restricted_transfers_to_ticket_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_in_house_restricted_transfers_to_ticket_cents = 0 THEN 'n/a -- this gateway never transfers to a ticket' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_in_house_restricted_transfers_to_ticket_cents - r.lp50_restricted_ticket_from_aft_transfer_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -152,13 +154,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_validated_cancelled_credit_handpay_receipt_printed_cents AS table_c7, r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents IS NULL AND r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'zero so far -- blocking, checked when one occurs'
            WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents IS NULL AND COALESCE(r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents = r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents THEN
-                CASE WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_validated_cancelled_credit_handpay_receipt_printed_cents = 0 THEN 'zero so far -- blocking, checked when one occurs' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_validated_cancelled_credit_handpay_receipt_printed_cents - r.lp50_cancelled_credit_handpay_receipt_printed_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -167,13 +169,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_validated_jackpot_handpay_receipt_printed_cents AS table_c7, r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents IS NULL AND r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'zero so far -- blocking, checked when one occurs'
            WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents IS NULL AND COALESCE(r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents = r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents THEN
-                CASE WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_validated_jackpot_handpay_receipt_printed_cents = 0 THEN 'zero so far -- blocking, checked when one occurs' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_validated_jackpot_handpay_receipt_printed_cents - r.lp50_jackpot_handpay_receipt_printed_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -182,13 +184,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_validated_cancelled_credit_handpay_no_receipt_cents AS table_c7, r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents IS NULL AND r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'zero so far -- blocking, checked when one occurs'
            WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents IS NULL AND COALESCE(r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents = r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents THEN
-                CASE WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_validated_cancelled_credit_handpay_no_receipt_cents = 0 THEN 'zero so far -- blocking, checked when one occurs' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_validated_cancelled_credit_handpay_no_receipt_cents - r.lp50_cancelled_credit_handpay_no_receipt_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
@@ -197,13 +199,13 @@ WITH vrow AS (
          NULL AS lp2f_0x2F, r.c7_validated_jackpot_handpay_no_receipt_cents AS table_c7, r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents AS lp50_0x50,
          CASE
            WHEN r.c7_validated_jackpot_handpay_no_receipt_cents IS NULL AND r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents IS NULL
-                THEN 'no data for either in this row'
+                THEN 'zero so far -- blocking, checked when one occurs'
            WHEN r.c7_validated_jackpot_handpay_no_receipt_cents IS NULL AND COALESCE(r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents,0) <> 0
                 THEN 'C-7 SILENT, 0x50 HAS MONEY'
            WHEN r.c7_validated_jackpot_handpay_no_receipt_cents IS NULL THEN 'C-7 silent, 0x50 reports zero'
            WHEN r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents IS NULL THEN 'no 0x50 in this row'
            WHEN r.c7_validated_jackpot_handpay_no_receipt_cents = r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents THEN
-                CASE WHEN r.c7_validated_jackpot_handpay_no_receipt_cents = 0 THEN 'both zero' ELSE 'MATCH' END
+                CASE WHEN r.c7_validated_jackpot_handpay_no_receipt_cents = 0 THEN 'zero so far -- blocking, checked when one occurs' ELSE 'MATCH' END
            ELSE 'MISMATCH  diff=' || (r.c7_validated_jackpot_handpay_no_receipt_cents - r.lp50_jackpot_handpay_no_receipt_cumulative_amount_cents)
          END AS c7_vs_0x50
   FROM vrow r
