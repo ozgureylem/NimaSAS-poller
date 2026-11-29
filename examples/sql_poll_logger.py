@@ -774,6 +774,70 @@ C7_VERDICT_DISABLE_TIMEOUT_S = 90.0
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
 
 
+def _persist_lockout(conn, now: str, held: bool, reason: str = "") -> None:
+    """Record, durably, whether this gateway is holding a play lockout."""
+    if conn is None:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO play_lockout (id, locked_at, pid, reason) "
+            "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+            "locked_at = excluded.locked_at, pid = excluded.pid, "
+            "reason = excluded.reason",
+            (now if held else None, os.getpid(), reason or None))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        pass
+
+
+def release_orphaned_lockout(client, conn, now: str) -> bool:
+    """Give play back if a PREVIOUS run died holding a lockout.
+
+    This is what makes it safe to lock a cabinet out BEFORE the
+    interrogation -- the operator's "bound the time spent waiting for an
+    answer, not the total". Interrogation is ~150 long polls and can take
+    46s on a played cabinet; if the process dies in there, the in-process
+    90s timer never fires and the teardown never runs. The row does.
+
+    Called before anything else touches the machine, so a cabinet left
+    disabled by a killed predecessor is playable again within one startup
+    rather than until somebody notices.
+    """
+    if conn is None:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT locked_at, pid FROM play_lockout WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return False
+    if not row or not row[0]:
+        return False
+    locked_at, pid = row[0], row[1]
+    try:
+        client.send_startup()
+    except SASError as exc:
+        detail = (f"A PREVIOUS RUN (pid {pid}) LEFT THIS CABINET LOCKED OUT "
+                  f"at {locked_at} and the start-up failed: "
+                  f"{type(exc).__name__}: {exc}. THE CABINET IS PROBABLY "
+                  "STILL UNPLAYABLE. Clear it with 'python3 "
+                  "examples/play_lockout.py <gateway.ini> --enable'.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_play_lockout", "OrphanedLockout",
+                           detail)
+        return False
+    _persist_lockout(conn, now, False)
+    detail = (f"A previous run (pid {pid}) died at {locked_at} while holding "
+              "a Table C-7 play lockout. PLAY GIVEN BACK (LP 0x02) before "
+              "doing anything else. The in-process 90s bound cannot survive "
+              "a SIGKILL or a watchdog abort; this row can, which is what "
+              "makes it safe to lock the cabinet out before the "
+              "interrogation.")
+    print(f"[{now}] {detail}")
+    _record_poll_error(conn, now, "c7_play_lockout", "OrphanedLockoutCleared",
+                       detail)
+    return True
+
+
 def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
                         timeout_s: float = C7_VERDICT_DISABLE_TIMEOUT_S) -> None:
     """Lock the cabinet out of play for the duration of the C-7 question.
@@ -803,6 +867,7 @@ def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
         return
     state.gaming_disabled_at = mono_now
     state.gaming_disabled_epoch = state.epoch_id
+    _persist_lockout(conn, now, True, "table c-7 verdict pending")
     print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) until the Table "
           f"C-7 question is answered, at most {timeout_s:.0f}s. §7.4.1: "
           "cash-out and change/attendant still work, and an active "
@@ -824,7 +889,26 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     if state.gaming_disabled_at is None:
         return
 
-    waited = mono_now - state.gaming_disabled_at
+    # THE CLOCK STARTS WHEN A VERDICT BECOMES POSSIBLE, NOT WHEN THE
+    # LOCKOUT WAS PLACED. Operator, 2026-11-29: "Start the clock at the
+    # verdict attempt, not at the lockout -- bound the time spent waiting
+    # for an answer, not the total. 90s keeps meaning what you meant by
+    # it."
+    #
+    # The lockout is now placed BEFORE the interrogation, which took 46.2s
+    # on asset 246 and is the window a player could otherwise spend on a
+    # cabinet whose C-7 nobody has checked. Counting that against the
+    # bound would mean 46.2 + 61.4 = 107.6s and the timeout firing with
+    # the question still open -- play given back WITHOUT an answer, the
+    # exact opposite of the intent.
+    #
+    # So the first cycle that could reach a verdict starts the clock. The
+    # 90s is what a customer waits for an ANSWER; interrogation time is
+    # not that, and is reported separately.
+    if state.c7_verdict_clock_from is None:
+        state.c7_verdict_clock_from = mono_now
+    locked_for = mono_now - state.gaming_disabled_at
+    waited = mono_now - state.c7_verdict_clock_from
     decided = not c7_question_open(state)
     timed_out = waited >= timeout_s
 
@@ -885,12 +969,16 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
 
     state.gaming_disabled_at = None
     state.gaming_disabled_epoch = None
+    state.c7_verdict_clock_from = None
+    _persist_lockout(conn, now, False)
     if decided:
-        print(f"[{now}] Play GIVEN BACK (LP 0x02) after {waited:.1f}s: "
+        print(f"[{now}] Play GIVEN BACK (LP 0x02) after {locked_for:.1f}s "
+              f"locked out ({waited:.1f}s of it waiting for a verdict): "
               f"{c7_verdict_source(state)}.")
     else:
-        detail = (f"PLAY GIVEN BACK ON THE {timeout_s:.0f}s TIMEOUT, with "
-                  "the Table C-7 question still open."
+        detail = (f"PLAY GIVEN BACK ON THE {timeout_s:.0f}s TIMEOUT after "
+                  f"{locked_for:.1f}s locked out, with the Table C-7 "
+                  "question still open."
                   + (" THE ATTENDANT STILL HAS THIS CABINET OUT OF SERVICE "
                      "(0x86): this LP 0x02 clears THIS GATEWAY'S disable "
                      "only, and on the reading that the two are "
@@ -1300,6 +1388,24 @@ CREATE TABLE IF NOT EXISTS poll_errors (
 -- row with no matching 'stopped' is positive evidence that the process was
 -- ended by something it could not catch, which is exactly the distinction
 -- nobody could make about 2026-11-08T17:16.
+-- ONE ROW, AND IT OUTLIVES THE PROCESS THAT WROTE IT.
+--
+-- --disable-gaming-until-c7-verdict sends LP 0x01 and relies on a 90s
+-- timer to send LP 0x02 -- a timer that exists only inside a RUNNING
+-- poller. SIGKILL, a systemd watchdog abort or a power cut skips the
+-- teardown, and the NEXT process has a fresh PollState: it would not undo
+-- a lockout it has no record of placing, while it WOULD arm another. LP
+-- 0x01 on every restart and LP 0x02 never.
+--
+-- Not poller_lifecycle, which db_maintain prunes. A cabinet locked out of
+-- play must not become playable again because its evidence aged out.
+CREATE TABLE IF NOT EXISTS play_lockout (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    locked_at TEXT,               -- NULL: no lockout is held by this gateway
+    pid INTEGER,
+    reason TEXT
+);
+
 CREATE TABLE IF NOT EXISTS poller_lifecycle (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -1969,6 +2075,9 @@ class PollState:
     # decision outranks ours: we drop our claim and send NOTHING.
     attendant_out_of_service: bool = False
     attendant_hold_reported: bool = False
+    # When the 90s started counting: the first cycle that could reach a
+    # verdict, NOT when LP 0x01 was sent. See release_c7_play_lockout().
+    c7_verdict_clock_from: float | None = None
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
@@ -8396,8 +8505,26 @@ def poll_and_log(
             # Cheap and safe to check twice: release_c7_play_lockout()
             # returns at once unless this gateway holds a lockout, so on
             # every other cycle this costs one comparison.
-            release_c7_play_lockout(client, conn, state, now, mono_now,
-                                    c7_verdict_timeout_seconds)
+            # monotonic_fn() LIVE, NOT mono_now. The operator caught this
+            # on his own wristwatch: "machine went out of service for 45
+            # seconds" against a log line that said 10.4s.
+            #
+            # `now` and `mono_now` are taken at the START of a cycle. This
+            # release runs at the END, after the sweep -- 38.3s of it on
+            # the run that exposed this -- so the stale clock under-reports
+            # the lockout by a whole sweep. And the TIMEOUT is computed
+            # from the same value, so a 90s bound measured at cycle start
+            # can really run 90 + sweep, about 136s at the interrogation
+            # sweep's length. A hard bound that is soft by the length of
+            # whatever just ran is not a bound.
+            # Guarded, so the clock is not read on the overwhelming
+            # majority of cycles that hold no lockout: monotonic_fn() is
+            # injectable and a needless call per cycle is a needless tick
+            # in every test that measures one.
+            if state.gaming_disabled_at is not None:
+                release_c7_play_lockout(client, conn, state, utc_now(),
+                                        monotonic_fn(),
+                                        c7_verdict_timeout_seconds)
 
     # A gap long enough for the cable to have moved. Run here, after the
     # sweep, so the heartbeat is available to keep the exception queue
@@ -9718,6 +9845,39 @@ def main() -> int:
     if _watchdog_setup():
         _watchdog_notify(b"READY=1")
         _watchdog_notify(b"STATUS=polling")
+
+    # A PREVIOUS RUN MAY HAVE DIED HOLDING A LOCKOUT. Before anything
+    # else touches the cabinet, and unconditionally -- not behind the
+    # flag -- because the row may have been written by a run that HAD the
+    # flag and this one may not. A cabinet left unplayable must not stay
+    # that way because the operator removed an argument.
+    release_orphaned_lockout(client, conn, utc_now())
+
+    # AND LOCK IT OUT BEFORE THE INTERROGATION, NOT AFTER.
+    #
+    # Operator, 2026-11-29: "let's say gateway needs to interrogate the
+    # egm for any reason, and c7 cross check is also necessary; machine
+    # will be remotely disabled for gaming until a verdict is clear."
+    #
+    # The first version armed in the first poll cycle, which is AFTER
+    # interrogation returns -- and interrogation took 46.2s on asset 246
+    # while the cabinet stayed fully playable. Forty-six seconds of play
+    # on a gateway that had no idea yet whether this cabinet's C-7 told
+    # the truth, which is the thing the feature exists to prevent.
+    #
+    # It may also be the cure for the livelock of 02:0x: interrogation is
+    # ~150 long polls and a cabinet in continuous play pre-empts each of
+    # them 24 times until it fails, and LP 0x0E 00 with it. Locking play
+    # out first stops the flood that breaks the interrogation.
+    #
+    # Safe only because release_orphaned_lockout() exists: the 90s bound
+    # lives inside this process and interrogation is exactly where a
+    # watchdog abort would land.
+    if args.disable_gaming_until_c7_verdict and c7_question_open(state):
+        state.c7_gate_armed_for = (state.epoch_id,)
+        arm_c7_play_lockout(client, conn, state, utc_now(),
+                            time.monotonic(),
+                            args.c7_verdict_timeout_seconds)
 
     if args.interrogate_on_connect:
         print("Interrogating the machine (identity, features, every game, "
