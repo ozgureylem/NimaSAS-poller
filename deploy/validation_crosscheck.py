@@ -35,17 +35,31 @@ def main(argv: list[str]) -> int:
     # query uses, because every number below is meaningless without it:
     # the LP 0x50 sweep runs every 293s, so the newest row that carries it
     # may be minutes old, and after a restart there may be none at all.
-    read_at = conn.execute(
-        "SELECT polled_at FROM meters_history WHERE "
-        "lp50_cashable_ticket_redeemed_cumulative_amount_cents IS NOT NULL "
-        "ORDER BY polled_at DESC LIMIT 1").fetchone()
-    if read_at is None:
-        print("No cycle in meters_history has read the LP 0x50 validation "
-              "sweep yet.")
-        print("It runs every --validation-meters-interval seconds (293 on "
-              "the floor unit), so give it that long after a restart.")
+    # TWO SECTIONS, TWO ROWS, TWO TIMESTAMPS. LP 0x50 runs every 293s and
+    # the single-meter sweep every 593s, so the newest cycle carrying one
+    # usually does not carry the other. Printing one timestamp over both
+    # would be the fourth log line this project has had that described a
+    # moment it was not taken at.
+    stamps = []
+    for label, probe in (
+            ("validation meters (LP 0x50)",
+             "lp50_cashable_ticket_redeemed_cumulative_amount_cents"),
+            ("single-meter sweep", "sm_total_drop")):
+        row = conn.execute(
+            f"SELECT polled_at FROM meters_history WHERE {probe} IS NOT NULL "
+            "ORDER BY polled_at DESC LIMIT 1").fetchone()
+        stamps.append((label, row[0] if row else None))
+    if all(at is None for _lab, at in stamps):
+        print("No cycle in meters_history has read either sweep yet.")
+        print("LP 0x50 runs every --validation-meters-interval seconds (293 "
+              "on the floor unit) and the single-meter sweep every "
+              "--full-meter-interval (593), so give it that long after a "
+              "restart.")
         return 0
-    print(f"newest cycle that read the LP 0x50 sweep: {read_at[0]}\n")
+    for label, at in stamps:
+        print(f"newest cycle that read the {label}: "
+              f"{at if at else 'NEVER in this database'}")
+    print()
 
     # One statement, and leading comments are stripped rather than used to
     # decide what is a statement: splitting on ';' and dropping anything
@@ -54,21 +68,32 @@ def main(argv: list[str]) -> int:
     body = "\n".join(line for line in SQL.read_text().splitlines()
                      if not line.startswith(".")
                      and not line.lstrip().startswith("--"))
-    for statement in [x for x in body.split(";") if x.strip()]:
+    titles = ["SECTION A -- validation meters: LP 0x2F / Table C-7 / LP 0x50",
+              "SECTION B -- the eight pairs the verdict BLOCKS on: "
+              "LP 0x0F / Table C-7 / single meter"]
+    for n, statement in enumerate(x for x in body.split(";") if x.strip()):
         try:
             cur = conn.execute(statement)
         except sqlite3.Error as exc:
             print(f"query failed: {exc}", file=sys.stderr)
             return 1
+        print(titles[n] if n < len(titles) else "")
         names = [d[0] for d in cur.description]
         rows = cur.fetchall()
         if not rows:
-            print("No cycle in meters_history has read the LP 0x50 "
-                  "validation sweep yet.")
-            print("It runs every --validation-meters-interval seconds "
-                  "(293 on the floor unit), so give it that long after a "
-                  "restart.")
-            return 0
+            # SECTION-AWARE. The first version printed the LP 0x50 message
+            # under section B, which reads the single-meter sweep and has
+            # nothing to do with 0x50 -- a message that names the wrong
+            # poll sends the reader to the wrong interval.
+            print("  no cycle in meters_history carries this source yet; "
+                  "it runs every "
+                  + ("--validation-meters-interval seconds (293 on the "
+                     "floor unit)." if n == 0 else
+                     "--full-meter-interval seconds (593 on the floor "
+                     "unit), and only on a cycle drain priority did not "
+                     "defer."))
+            print()
+            continue
         # drop the ordering column, which is plumbing rather than data
         drop = {"ord"}
         keep = [i for i, n in enumerate(names) if n not in drop]
