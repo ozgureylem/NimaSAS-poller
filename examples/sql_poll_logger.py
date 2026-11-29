@@ -735,6 +735,160 @@ C7_VALIDATION_PAIRS: tuple[tuple[str, str], ...] = _c7_validation_pairs(
 #
 # deploy/validation_crosscheck.sql prints all three sources side by side
 # from meters_history. When the numbers say which, these move up.
+# A NEW CABINET IS LOCKED OUT OF PLAY UNTIL THE C-7 QUESTION IS ANSWERED.
+#
+# Operator, 2026-11-29: "what i am planning to add is to remotely disable
+# the gaming machine until c7 is verified... once we know if we'll use c7
+# fallback or c7 table is okay, gaming machine will be enabled for
+# gaming."
+#
+# THE GATE IS A DECIDED QUESTION, NOT A POSITIVE ANSWER, and that
+# distinction is the whole safety of it. "Until C-7 is verified" would
+# leave a cabinet that simply does not implement LP 0x6F disabled
+# forever. Any of these three is an answer:
+#
+#     c7_supported is False   no C-7 at all      -> fallback
+#     c7_verified   is True   C-7 agrees         -> C-7
+#     c7_verified   is False  C-7 answers wrong  -> fallback
+#
+# AND IT HELPS RATHER THAN FIGHTS. The verdict needs a cycle on which
+# nothing moved, and a machine locked out of play is a machine where
+# nothing moves -- so the lockout is what produces the quiet cycle it is
+# waiting for.
+#
+# SCOPED TO A NEW EPOCH, NOT TO EVERY INTERROGATION. The gateway
+# interrogates on every comms-restored gap, and §14m is a cable swap no
+# detector saw; disabling the floor on every comms blip would be its own
+# incident. A new epoch is a new cabinet, a RAM clear or a machine
+# change -- commissioning, which is when this is wanted, and a handful of
+# events a month rather than an hour.
+#
+# §7.4.1 ON WHAT A DISABLED MACHINE CAN STILL DO: an idle machine
+# disables immediately "except for cash-out and change/attendant", and an
+# active one first finishes the current game cycle. **A player's credits
+# are not trapped.** That is the single most important property here and
+# it comes from the spec, not from hoping.
+C7_VERDICT_DISABLE_TIMEOUT_S = 90.0
+
+
+ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
+
+
+def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
+                        timeout_s: float = C7_VERDICT_DISABLE_TIMEOUT_S) -> None:
+    """Lock the cabinet out of play for the duration of the C-7 question.
+
+    Called once per epoch, and only when the question is actually open:
+    a cabinet whose verdict survived the epoch change needs no lockout.
+    """
+    if state.attendant_out_of_service:
+        print(f"[{now}] NOT locking this cabinet out for the Table C-7 "
+              "verdict: an attendant has already taken it out of service "
+              "(exception 0x86). Their decision stands and this gateway "
+              "sends nothing.")
+        return
+    try:
+        client.send_shutdown()
+    except SASError as exc:
+        # A LOCKOUT THAT FAILED IS NOT A REASON TO STOP POLLING. The
+        # meters are still read, the verdict is still reached, and the
+        # fallback still covers the money. Record it and carry on.
+        detail = (f"could not lock the cabinet out of play for the Table "
+                  f"C-7 verdict: {type(exc).__name__}: {exc}. Polling "
+                  "continues and the verdict will still be reached; the "
+                  "machine was simply never disabled.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_play_lockout", type(exc).__name__,
+                           detail)
+        return
+    state.gaming_disabled_at = mono_now
+    state.gaming_disabled_epoch = state.epoch_id
+    print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) until the Table "
+          f"C-7 question is answered, at most {timeout_s:.0f}s. §7.4.1: "
+          "cash-out and change/attendant still work, and an active "
+          "machine finishes its current game first. The lockout is also "
+          "what produces the quiet cycle the verdict needs.")
+
+
+def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
+                            timeout_s: float = C7_VERDICT_DISABLE_TIMEOUT_S
+                            ) -> None:
+    """Give play back: on a verdict, or on the timeout, whichever first.
+
+    THE TIMEOUT IS THE POINT, not a fallback. A machine left disabled
+    because a gateway died, hung or lost its cable is far worse than a
+    machine running on the LP 0x2F fallback with C-7 unverified -- every
+    meter is still read either way, so giving up is MILD and refusing to
+    give up is a dead cabinet on the floor that nobody can explain.
+    """
+    if state.gaming_disabled_at is None:
+        return
+
+    if state.attendant_out_of_service:
+        # Their lockout outranks ours and LP 0x02 would clear it.
+        print(f"[{now}] DROPPING this gateway's play lockout without "
+              "sending LP 0x02: an attendant took the cabinet out of "
+              "service (exception 0x86) while it was pending, and a "
+              "start-up would put it back on the floor against their "
+              "decision.")
+        state.gaming_disabled_at = None
+        state.gaming_disabled_epoch = None
+        return
+
+    waited = mono_now - state.gaming_disabled_at
+    decided = not c7_question_open(state)
+    timed_out = waited >= timeout_s
+    if not decided and not timed_out:
+        return
+
+    try:
+        client.send_startup()
+    except SASError as exc:
+        detail = (f"COULD NOT GIVE PLAY BACK after {waited:.0f}s: "
+                  f"{type(exc).__name__}: {exc}. THE CABINET MAY STILL BE "
+                  "LOCKED OUT. Retried every cycle from here; if it does "
+                  "not clear, an attendant can re-enable the machine at "
+                  "the cabinet.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_play_lockout", type(exc).__name__,
+                           detail)
+        return  # keep gaming_disabled_at set, so the next cycle retries
+
+    state.gaming_disabled_at = None
+    state.gaming_disabled_epoch = None
+    if decided:
+        print(f"[{now}] Play GIVEN BACK (LP 0x02) after {waited:.1f}s: "
+              f"{c7_verdict_source(state)}.")
+    else:
+        detail = (f"PLAY GIVEN BACK ON THE {timeout_s:.0f}s TIMEOUT, with "
+                  "the Table C-7 question still open. The cabinet is "
+                  "playable and the LP 0x2F fallback is supplying the "
+                  "money meters, so no meter is unread -- but this "
+                  "cabinet reached no verdict in the window and that is "
+                  "worth looking at: it means no cycle was both quiet and "
+                  "carried the sweeps it needed.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_play_lockout", "C7VerdictTimeout",
+                           detail)
+
+
+def c7_question_open(state: "PollState") -> bool:
+    """Is the C-7 source still undecided on this cabinet?"""
+    if state.c7_supported is False:
+        return False
+    return state.c7_verified is None
+
+
+def c7_verdict_source(state: "PollState") -> str:
+    """What the answer turned out to be, for the log line."""
+    if state.c7_supported is False:
+        return "no Table C-7 on this cabinet; the LP 0x2F fallback is the source"
+    if state.c7_verified is False:
+        return ("Table C-7 answers but disagrees; the LP 0x2F fallback is "
+                "the source")
+    return "Table C-7 verified; it is the source"
+
+
 C7_VALIDATION_PAIRS_OBSERVED: tuple[tuple[str, str], ...] = _c7_validation_pairs(
     ("CASHABLE_TICKET_OR_HANDPAY_WIN_NO_LOCKUP", "regular_cashable_ticket_out"),
     ("CASHABLE_TICKET_FROM_AFT_TRANSFER", "in_house_cashable_transfers_to_ticket"),
@@ -1751,6 +1905,32 @@ class PollState:
     # agree. Empty means every one of them has been. See
     # verify_c7_against_full_meters().
     c7_pairs_outstanding: tuple | None = None
+    # THE PLAY LOCKOUT WHILE THE C-7 QUESTION IS OPEN. See
+    # c7_question_open() and C7_VERDICT_DISABLE_TIMEOUT_S.
+    #
+    # `gaming_disabled_at` is set ONLY when this gateway itself sent LP
+    # 0x01, and LP 0x02 is sent ONLY when it is set. That is deliberate
+    # and it is a safety property, not bookkeeping: send_startup()
+    # re-enables a machine disabled "by any other means", so a gateway
+    # that enabled on a timer rather than on its own record could clear
+    # an ATTENDANT'S lockout and put a machine someone had taken out of
+    # service back on the floor. We only ever undo our own action.
+    gaming_disabled_at: float | None = None
+    gaming_disabled_epoch: int | None = None
+    # A TUPLE, NOT AN INT OR NONE, and the reason is a bug this caught on
+    # its first test. `epoch_id` is None when epoch bookkeeping FAILED --
+    # "continuing to log into epoch None" is a real runtime path, printed
+    # when the identity poll does not answer. With `None` meaning both
+    # "no epoch known" and "gate not yet armed", `epoch_id !=
+    # c7_gate_epoch` was None != None on exactly the cabinet whose
+    # identity could not be read: the lockout silently never armed. An
+    # unknown epoch is still a cycle where the C-7 question may be open.
+    # () is a value no epoch can take, so the first cycle always arms.
+    c7_gate_armed_for: tuple = ()
+    # Exception 0x86, "gaming machine is out of service (by attendant)".
+    # If that arrives while our lockout is pending, the attendant's
+    # decision outranks ours: we drop our claim and send NOTHING.
+    attendant_out_of_service: bool = False
     c7_sweeps_done: int = 0
     c7_sweeps_with_data: int = 0
     c7_empty_streak: int = 0
@@ -3515,6 +3695,28 @@ def _record_lifecycle(conn, event: str, reason: str | None) -> None:
     except Exception as e:  # noqa: BLE001 - see docstring
         print(f"WARNING: could not record lifecycle '{event}': "
               f"{type(e).__name__}: {e}", file=sys.stderr)
+
+
+def _record_poll_error(conn, now: str, poll_name: str, error_type: str,
+                       message: str) -> None:
+    """File one poll_errors row, and never let the filing be the failure.
+
+    The inline form of this -- execute, _safe_commit, swallow
+    sqlite3.Error -- appears all over this module, and every copy exists
+    because a diagnostic that raises while recording a fault turns one
+    problem into two. `conn` may be None on the paths that run before a
+    database is open.
+    """
+    if conn is None:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
+            (now, poll_name, error_type, message))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        pass
 
 
 def _safe_commit(conn: sqlite3.Connection, now: str) -> bool:
@@ -5640,6 +5842,19 @@ def _dispatch_exception(
             state.events_this_cycle += 1
             if int(exception_code) == BUFFER_OVERFLOW_EXCEPTION:
                 state.overflows_this_cycle += 1
+            # AN ATTENDANT'S DECISION OUTRANKS THIS GATEWAY'S.
+            #
+            # Recorded here, in the one dispatch every exception passes
+            # through, because the play lockout must never send LP 0x02
+            # to a cabinet somebody has taken out of service --
+            # send_startup() re-enables a machine disabled "by any other
+            # means", so a start-up sent on a timer would put it back on
+            # the floor against them. Sticky for the run: an attendant
+            # who locked a cabinet out did not ask this gateway to
+            # un-lock it, and SAS gives us no "back in service" event to
+            # clear it with.
+            if int(exception_code) == ATTENDANT_OUT_OF_SERVICE_EXCEPTION:
+                state.attendant_out_of_service = True
         conn.execute(
             "INSERT INTO machine_events (occurred_at, exception_code, description, "
             "source, rte_fields) VALUES (?, ?, ?, ?, ?)",
@@ -7500,6 +7715,8 @@ def poll_and_log(
     validation_meters_sweep: bool = True,
     full_meter_interval: float = DEFAULT_FULL_METER_INTERVAL,
     validation_meters_interval: float = DEFAULT_VALIDATION_METERS_INTERVAL,
+    disable_gaming_until_c7_verdict: bool = False,
+    c7_verdict_timeout_seconds: float = C7_VERDICT_DISABLE_TIMEOUT_S,
     c7_probation_minutes: float = DEFAULT_C7_PROBATION_MINUTES,
     heartbeat_every: int = 8,
     last_accepted_bill_poll: bool = True,
@@ -7676,6 +7893,25 @@ def poll_and_log(
     # after decide_c7_support() measured it, never by assumption.
     if state.c7_supported is False:
         table_c7_sweep = False
+
+    # THE PLAY LOCKOUT, ARMED ONCE PER EPOCH AND RELEASED EVERY CYCLE.
+    #
+    # Before the sweep decisions, deliberately: a cabinet whose epoch just
+    # opened should be locked out on the cycle that noticed, not the one
+    # after, and play should come back on the cycle the verdict lands
+    # rather than waiting for the next sweep.
+    #
+    # Arming is gated on the question being OPEN. An epoch change that
+    # did not reopen it -- the same cabinet, same C-7 verdict -- locks
+    # nobody out.
+    if (disable_gaming_until_c7_verdict
+            and state.c7_gate_armed_for != (state.epoch_id,)):
+        state.c7_gate_armed_for = (state.epoch_id,)
+        if c7_question_open(state) and state.gaming_disabled_at is None:
+            arm_c7_play_lockout(client, conn, state, now, mono_now,
+                                c7_verdict_timeout_seconds)
+    release_c7_play_lockout(client, conn, state, now, mono_now,
+                            c7_verdict_timeout_seconds)
 
     c7_due = table_c7_sweep and (
         table_c7_interval <= 0
@@ -9023,6 +9259,32 @@ def build_parser() -> argparse.ArgumentParser:
         "interlock.",
     )
     parser.add_argument(
+        "--disable-gaming-until-c7-verdict",
+        action="store_true",
+        help="on a NEW EPOCH -- a new cabinet, a RAM clear, a machine "
+        "change -- lock the cabinet out of play (LP 0x01) until the Table "
+        "C-7 question is answered, then give play back (LP 0x02). The gate "
+        "is a DECIDED question, not a positive answer: C-7 verified, C-7 "
+        "distrusted and no C-7 at all are all answers, so a cabinet that "
+        "does not implement LP 0x6F is not left disabled. Per SAS 6.02 "
+        "§7.4.1 a disabled machine still allows CASH-OUT and "
+        "change/attendant, and an active one finishes its current game "
+        "first, so no player's credits are trapped. Never fires on an "
+        "ordinary comms-restored interrogation. Off by default: remotely "
+        "disabling a gaming machine is opted into, never inherited.",
+    )
+    parser.add_argument(
+        "--c7-verdict-timeout-seconds",
+        type=float,
+        default=C7_VERDICT_DISABLE_TIMEOUT_S,
+        metavar="SECONDS",
+        help="the hard bound on that lockout (default %(default)s). When it "
+        "expires play is given back WITH the question still open, and the "
+        "fact is recorded in poll_errors. A machine left disabled because "
+        "a gateway died is worse than one running on the LP 0x2F "
+        "fallback: every meter is read either way.",
+    )
+    parser.add_argument(
         "--c7-probation-minutes",
         type=float,
         default=DEFAULT_C7_PROBATION_MINUTES,
@@ -9616,6 +9878,10 @@ def main() -> int:
                         validation_meters_sweep=not args.skip_validation_meters_sweep,
                         full_meter_interval=args.full_meter_interval,
                         validation_meters_interval=args.validation_meters_interval,
+                        disable_gaming_until_c7_verdict=(
+                            args.disable_gaming_until_c7_verdict),
+                        c7_verdict_timeout_seconds=(
+                            args.c7_verdict_timeout_seconds),
                         c7_probation_minutes=args.c7_probation_minutes,
                         heartbeat_every=args.heartbeat_every,
                         credit_poll_every=args.credit_poll_every,
