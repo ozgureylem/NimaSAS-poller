@@ -808,20 +808,31 @@ C7_VERDICT_DISABLE_TIMEOUT_S = 120.0
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
 
 
-def _verdict_key(state) -> tuple[str, str] | None:
-    """(serial, asset) for the cabinet, or None if identity is unread.
+def _verdict_key(state) -> tuple[str, str, str] | None:
+    """(serial, asset, sas_version), or None if identity is unread.
 
-    BOTH, not just the serial. The operator's rule since 2026-11-18 is
-    that no asset number is used twice on a floor, and a serial that
-    turns up under a different asset is a cabinet that has been moved --
-    which is a swap by any useful definition, whatever the serial says.
+    ASSET as well as serial: the operator's rule since 2026-11-18 is
+    that no asset number is used twice on a floor, so a serial under a
+    different asset is a cabinet that has been MOVED -- a swap by any
+    useful definition, whatever the serial says.
+
+    SAS_VERSION as well as both: a RAM clear keeps the verdict, and a
+    clear is usually a technician inside the machine. The same visit can
+    bring new firmware, and new firmware is new meter-reporting code --
+    the only thing the verification actually measures. A reflash that
+    changes the reported version therefore earns a fresh verdict, while
+    a pure clear does not.
+
+    All three required. A verdict must never be restored onto a cabinet
+    we have not fully identified.
     """
     identity = getattr(state, "identity", None) or {}
     serial = identity.get("serial_number")
     asset = identity.get("asset_number")
-    if not serial or not asset:
+    version = identity.get("sas_version")
+    if not serial or not asset or not version:
         return None
-    return (str(serial), str(asset))
+    return (str(serial), str(asset), str(version))
 
 
 def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
@@ -832,29 +843,37 @@ def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
     try:
         conn.execute(
             "INSERT INTO c7_verdicts (serial_number, asset_number, "
-            "verified_at, epoch_id, detail) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(serial_number, asset_number) DO UPDATE SET "
-            "verified_at = excluded.verified_at, "
+            "sas_version, verified_at, epoch_id, detail) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(serial_number, asset_number, sas_version) "
+            "DO UPDATE SET verified_at = excluded.verified_at, "
             "epoch_id = excluded.epoch_id, detail = excluded.detail",
-            (key[0], key[1], now, state.epoch_id, detail))
+            (key[0], key[1], key[2], now, state.epoch_id, detail))
         _safe_commit(conn, now)
     except sqlite3.Error:
         pass
 
 
 def forget_c7_verdict(conn, identity: dict, now: str) -> None:
-    """A RAM clear makes the cabinet earn its trust again.
+    """Throw away a stored verdict this cabinet has disproved.
 
-    Called from the ram_clear epoch paths only. A machine swap needs no
-    call: the new cabinet has a different key and simply finds no row.
+    Called ONLY from the three paths where C-7 was caught being wrong:
+    a revocation after the verdict, a distrust before one, and C-7 going
+    silent on money LP 0x50 reports. Not from a RAM clear -- see the
+    c7_verdicts schema comment -- and not from a machine swap, which
+    needs no call because the new cabinet has a different key and
+    simply finds no row.
     """
-    serial = (identity or {}).get("serial_number")
-    asset = (identity or {}).get("asset_number")
-    if conn is None or not serial or not asset:
+    identity = identity or {}
+    serial = identity.get("serial_number")
+    asset = identity.get("asset_number")
+    version = identity.get("sas_version")
+    if conn is None or not serial or not asset or not version:
         return
     try:
         conn.execute("DELETE FROM c7_verdicts WHERE serial_number = ? "
-                     "AND asset_number = ?", (str(serial), str(asset)))
+                     "AND asset_number = ? AND sas_version = ?",
+                     (str(serial), str(asset), str(version)))
         _safe_commit(conn, now)
     except sqlite3.Error:
         pass
@@ -874,7 +893,8 @@ def restore_c7_verdict(conn, state, now: str) -> bool:
     try:
         row = conn.execute(
             "SELECT verified_at, detail FROM c7_verdicts WHERE "
-            "serial_number = ? AND asset_number = ?", key).fetchone()
+            "serial_number = ? AND asset_number = ? AND sas_version = ?",
+            key).fetchone()
     except sqlite3.Error:
         return False
     if not row:
@@ -1606,10 +1626,40 @@ CREATE TABLE IF NOT EXISTS poll_errors (
 -- DIFFERENT CABINET, OR THE SAME ONE CLEARED, EARNS ITS OWN TRUST" --
 -- which is right, and is not what keying on epoch_id implements.
 --
---   poller restart   same serial   KEEP   nothing about the cabinet changed
---   comms gap        same serial   KEEP   events lost, firmware identical
---   RAM clear        same serial   DROP   meters reset; it earns trust again
---   machine swap     new serial    DROP   a different key entirely
+--   poller restart   same key   KEEP   nothing about the cabinet changed
+--   comms gap        same key   KEEP   events lost, firmware identical
+--   RAM CLEAR        same key   KEEP   see below -- the operator was right
+--   firmware update  new key    DROP   a different sas_version
+--   machine swap     new key    DROP   a different serial or asset
+--
+-- A RAM CLEAR DOES NOT FORFEIT IT, and this file said the opposite for
+-- about an hour. Operator, 2026-11-29: "i think keeping a verdict across
+-- a RAM clear isn't wrong.. Because the machine's c7 is still reliable,
+-- because it is proven to give c7 correctly.. Am I wrong?"
+--
+-- He is not. The verification tests whether the FIRMWARE encodes and
+-- reports meters correctly; a clear zeroes the VALUES and leaves the
+-- firmware alone. The argument for dropping it came from
+-- C7_VERIFY_MIN_NONZERO's comment -- "a RAM-cleared cabinet reads zero
+-- on all eight, and zero equals zero" -- but that says a verdict cannot
+-- be REACHED on zeros, not that one earned on real numbers becomes
+-- false.
+--
+-- And dropping it costs more than it protects. After a clear every
+-- meter is zero, so the cabinet CANNOT re-verify until money moves --
+-- the operator's bill in, ticket out, ticket in. Forfeiting the verdict
+-- there means the lockout times out with no answer and the cabinet runs
+-- on the LP 0x2F fallback until somebody finishes that test, at
+-- commissioning, which is the worst moment to be slow.
+--
+-- sas_version IS in the key, because a clear is usually a technician
+-- inside the machine and the same visit can bring new firmware. A pure
+-- clear keeps the verdict; a reflash that changes the reported version
+-- earns a fresh one.
+--
+-- AND IT IS REVOCABLE, which is what makes this safe rather than
+-- optimistic: if a cleared cabinet's C-7 is wrong after all, the first
+-- quiet full sweep with non-zero meters disagrees and revokes it.
 --
 -- ONLY POSITIVE VERDICTS ARE STORED, which gives the operator's second
 -- case for free: a cabinet that never verified, or was distrusted, has
@@ -1617,10 +1667,11 @@ CREATE TABLE IF NOT EXISTS poll_errors (
 CREATE TABLE IF NOT EXISTS c7_verdicts (
     serial_number TEXT NOT NULL,
     asset_number  TEXT NOT NULL,
+    sas_version   TEXT NOT NULL,
     verified_at   TEXT NOT NULL,
     epoch_id      INTEGER,
     detail        TEXT,
-    PRIMARY KEY (serial_number, asset_number)
+    PRIMARY KEY (serial_number, asset_number, sas_version)
 );
 
 CREATE TABLE IF NOT EXISTS play_lockout (
@@ -3380,10 +3431,14 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
             if changed:
                 detail += f"; {changed[1]} (a RAM clear wipes the asset number)"
             state.epoch_id = open_epoch(conn, now, "ram_clear", identity, detail)
-            # A CLEARED CABINET EARNS ITS TRUST AGAIN. Its meters are back at
-            # zero, so the numbers a previous verdict agreed on no longer
-            # exist. The row goes and the next sweep re-measures.
-            forget_c7_verdict(conn, identity, now)
+            # A RAM CLEAR DOES NOT FORFEIT THE TABLE C-7 VERDICT, and this
+            # called forget_c7_verdict() here until the operator asked
+            # why it should: "the machine's c7 is still reliable, because
+            # it is proven to give c7 correctly". The verification
+            # measures the FIRMWARE's meter reporting; a clear zeroes the
+            # values and leaves that alone. See the c7_verdicts schema
+            # comment -- sas_version is in the key, so a reflash during
+            # the same service visit still earns a fresh verdict.
             # The machine queues its meter-reset announcement in a NON-VOLATILE
             # buffer (§2.2.1), so a clear performed while the gateway was
             # stopped is still waiting to be drained when it starts. Both
@@ -3578,10 +3633,14 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
               f"confirmed over {CLEAR_CONFIRM_CYCLES} cycles; first seen "
               f"{state.clear_first_seen_at}")
     state.epoch_id = open_epoch(conn, now, "ram_clear", state.identity or {}, detail)
-    # A CLEARED CABINET EARNS ITS TRUST AGAIN. Its meters are back at
-    # zero, so the numbers a previous verdict agreed on no longer
-    # exist. The row goes and the next sweep re-measures.
-    forget_c7_verdict(conn, state.identity or {}, now)
+    # A RAM CLEAR DOES NOT FORFEIT THE TABLE C-7 VERDICT, and this
+    # called forget_c7_verdict() here until the operator asked
+    # why it should: "the machine's c7 is still reliable, because
+    # it is proven to give c7 correctly". The verification
+    # measures the FIRMWARE's meter reporting; a clear zeroes the
+    # values and leaves that alone. See the c7_verdicts schema
+    # comment -- sas_version is in the key, so a reflash during
+    # the same service visit still earns a fresh verdict.
     state.clear_candidate_cycles = 0
     state.clear_first_seen_at = None
     state.clear_baseline = None
