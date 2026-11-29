@@ -1100,12 +1100,24 @@ def release_orphaned_lockout(client, conn, now: str) -> bool:
                            detail)
         return False
     _persist_lockout(conn, now, False)
-    detail = (f"A previous run (pid {pid}) died at {locked_at} while holding "
-              "a Table C-7 play lockout. PLAY GIVEN BACK (LP 0x02) before "
-              "doing anything else. The in-process bound cannot survive "
-              "a SIGKILL or a watchdog abort; this row can, which is what "
-              "makes it safe to lock the cabinet out before the "
-              "interrogation.")
+    # "died at {locked_at}" WAS A LIE, AND IT COST THE OPERATOR TIME
+    # DURING A LIVE INCIDENT. locked_at is when the LOCKOUT WAS PLACED.
+    # Nothing records when the run died -- it was killed -- so he read
+    # "died at 22:07:02", which was the same instant as the LOCKED OUT
+    # line above it, and reasonably concluded the run died the moment it
+    # locked the cabinet out. It had in fact run for another sixty
+    # seconds and been SIGABRTed by the watchdog.
+    #
+    # Seventh of the timestamp family, and the only one that stated a
+    # fact it did not have rather than one it measured at the wrong
+    # moment. Say what the row knows.
+    detail = (f"A previous run (pid {pid}) locked this cabinet out at "
+              f"{locked_at} and did not live to release it (when it died "
+              "is not recorded; `systemctl status` and the journal have "
+              "it). PLAY GIVEN BACK (LP 0x02) before doing anything "
+              "else. The in-process bound cannot survive a SIGKILL or a "
+              "watchdog abort; this row can, which is what makes it safe "
+              "to lock the cabinet out before the interrogation.")
     print(f"[{now}] {detail}")
     _record_poll_error(conn, now, "c7_play_lockout", "OrphanedLockoutCleared",
                        detail)
@@ -1757,6 +1769,29 @@ CREATE TABLE IF NOT EXISTS play_lockout (
     reason TEXT
 );
 
+-- THE FRAMING STATE, ACROSS RESTARTS, because the fault IS a restart loop.
+--
+-- A cabinet left in real time event mode answers every general poll with
+-- its own address byte, and LP 0x0E 00 -- the command to leave that mode
+-- -- is a long poll like any other, so Section 12.3 lets a queued event
+-- pre-empt it. On a cabinet in continuous play the escape is pre-empted
+-- every time: the busier the machine, the less able the gateway is to get
+-- out. recover_stuck_rte() detected and reported this correctly on
+-- 2026-11-29 and then the run died and systemd started another, which
+-- detected and reported it again, for as long as it took somebody to
+-- look.
+--
+-- An in-memory counter cannot see that, because every restart gets a new
+-- memory. The count has to be on disk or it counts to one for ever.
+CREATE TABLE IF NOT EXISTS rte_framing (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    consecutive_stuck INTEGER NOT NULL DEFAULT 0,
+    first_stuck_at TEXT,          -- when the current run of stuck starts began
+    last_stuck_at TEXT,
+    last_code INTEGER,            -- the general-poll byte that gave it away
+    escalated_at TEXT             -- set once, so the alert is raised not repeated per start
+);
+
 CREATE TABLE IF NOT EXISTS poller_lifecycle (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -2404,6 +2439,9 @@ class PollState:
     # it right -- only that nothing proves it wrong.
     c7_provisional: bool = False
     c7_provisional_baseline: dict | None = None
+    # Said once, not once a cycle: a cabinet that never answers would
+    # otherwise print this line every two seconds for ever.
+    c7_link_wait_reported: bool = False
     # THE PLAY LOCKOUT WHILE THE C-7 QUESTION IS OPEN. See
     # c7_question_open() and C7_VERDICT_DISABLE_TIMEOUT_S.
     #
@@ -2840,6 +2878,111 @@ def rte_looks_stuck(code: int, address: int) -> bool:
     """Whether one general-poll byte says the cabinet is still in RTE."""
     return (int(code) == int(address)
             and 0 < int(address) < RTE_STUCK_DETECTABLE_BELOW)
+
+
+# HOW MANY CONSECUTIVE STARTS MAY FIND THE FRAMING STUCK BEFORE IT IS
+# SOMEBODY'S PROBLEM RATHER THAN THE GATEWAY'S.
+#
+# Operator's own framing of it, LAB-PENDING 19: "Two is a coincidence;
+# three is a cabinet that will not recover on its own."
+#
+# Two is genuinely a coincidence: an unclean stop leaves the mode on, the
+# next start clears it, and a second unclean stop in the same session is
+# an ordinary evening in a lab. Three consecutive starts that CANNOT
+# clear it is a cabinet whose event flood is winning, and no number of
+# further restarts changes that -- only stopping play, or a power cycle,
+# which Section 12 guarantees clears the mode.
+RTE_STUCK_STARTS_BEFORE_ALERT = 3
+
+
+def read_rte_framing(conn) -> tuple[int, str | None, str | None]:
+    """(consecutive stuck starts, when the run began, when it escalated)."""
+    if conn is None:
+        return (0, None, None)
+    try:
+        row = conn.execute(
+            "SELECT consecutive_stuck, first_stuck_at, escalated_at "
+            "FROM rte_framing WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return (0, None, None)
+    return (int(row[0]), row[1], row[2]) if row else (0, None, None)
+
+
+def record_rte_framing_ok(conn, now: str) -> None:
+    """Ordinary framing: the count goes back to zero.
+
+    CONSECUTIVE means consecutive. A clean start between two stuck ones
+    is a cabinet that recovered, and carrying the old count past it would
+    escalate on three stuck starts spread over three weeks -- which is
+    three unclean stops, not a cabinet that cannot escape.
+    """
+    if conn is None:
+        return
+    try:
+        conn.execute(
+            "INSERT INTO rte_framing (id, consecutive_stuck, first_stuck_at, "
+            "last_stuck_at, last_code, escalated_at) "
+            "VALUES (1, 0, NULL, NULL, NULL, NULL) "
+            "ON CONFLICT (id) DO UPDATE SET consecutive_stuck = 0, "
+            "first_stuck_at = NULL, escalated_at = NULL")
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        pass
+
+
+def record_rte_framing_stuck(conn, now: str, code: int | None,
+                             detail: str) -> int:
+    """Count this start, raise at the threshold, return the count.
+
+    The row is written BEFORE the alert is decided, so a run that dies
+    immediately afterwards still contributed its count. That is the whole
+    point: the thing being counted is runs that do not survive.
+    """
+    count, _first, escalated = read_rte_framing(conn)
+    count += 1
+    if conn is None:
+        return count
+    try:
+        conn.execute(
+            "INSERT INTO rte_framing (id, consecutive_stuck, first_stuck_at, "
+            "last_stuck_at, last_code) VALUES (1, 1, ?, ?, ?) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "consecutive_stuck = consecutive_stuck + 1, "
+            "first_stuck_at = COALESCE(first_stuck_at, excluded.first_stuck_at), "
+            "last_stuck_at = excluded.last_stuck_at, "
+            "last_code = excluded.last_code",
+            (now, now, int(code) if code is not None else None))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        return count
+
+    _record_poll_error(conn, now, "rte_framing", "RteFramingStuck", detail)
+
+    if count >= RTE_STUCK_STARTS_BEFORE_ALERT and not escalated:
+        # RAISED ONCE, not re-raised per start. A row per start is already
+        # in poll_errors; a second, louder row on every restart would bury
+        # the first alert under its own repetitions, and the server would
+        # see a flood where the fact is singular: this cabinet is stuck.
+        message = (
+            f"CABINET STUCK IN REAL TIME EVENT MODE across {count} "
+            "consecutive gateway starts. LP 0x0E 00 has been sent and "
+            "pre-empted every time (SS12.3 lets a queued event pre-empt "
+            "any long poll, and the escape is a long poll), which is what "
+            "a cabinet in continuous play does. THIS WILL NOT CLEAR BY "
+            "RESTARTING THE GATEWAY. Stop play on the machine, or "
+            "power-cycle it -- SS12 requires the ordinary mode on power "
+            "up. Until then this gateway's readings from this cabinet are "
+            "misframed and it will not interrogate it.")
+        print(f"[{now}] ALERT: {message}", file=sys.stderr)
+        _record_poll_error(conn, now, "rte_framing", "RteStuckEscalated",
+                           message)
+        try:
+            conn.execute("UPDATE rte_framing SET escalated_at = ? WHERE id = 1",
+                         (now,))
+            _safe_commit(conn, now)
+        except sqlite3.Error:
+            pass
+    return count
 
 
 def recover_stuck_rte(client, address: int | None = None) -> tuple[str, int | None]:
@@ -5705,12 +5848,45 @@ def _poll_all_meters(
     values: dict = {}
     exchanges = 0
 
+    def liveness():
+        """WATCHDOG KEEPALIVE FOR AN ATTEMPT, SUCCEEDED OR FAILED.
+
+        THE 2026-11-29 22:0x RESTART LOOP, AND IT IS THE WORST BUG FOUND
+        ON THIS PROJECT SO FAR.
+
+        beat() below is called AFTER the try/finally in poll(), so every
+        exception path -- every `raise _MeterPollFailure` -- skips it. The
+        first poll of a sweep is mandatory: on a cabinet whose long polls
+        time out it raises, the sweep aborts, and the cycle feeds the
+        watchdog ZERO times. After 60s systemd sent SIGABRT, which does
+        not run the teardown, so the play lockout stood until the next
+        start gave it back -- then the new run did the same thing. Seven
+        restarts in eleven minutes, a cabinet dark for most of each one,
+        and the operator watching a machine disable itself while he was
+        not touching the gateway.
+
+        The old comment here said "a long sweep keeps the watchdog fed
+        while a wedged poller does not". True of a sweep that is slow and
+        WORKING. Exactly inverted for a sweep that is slow BECAUSE
+        everything times out: the condition that makes a cycle slowest
+        was the condition that fed the watchdog least.
+
+        WHAT THE WATCHDOG IS FOR, restated, because that is what decides
+        this: catching "a poller alive, holding the serial port, and no
+        longer polling". A poller timing out on every long poll IS still
+        polling -- it is doing its job, which is to report that this
+        cabinet has stopped answering. Restarting it does not fix a
+        cabinet that is powered off, in an error state, or being swapped;
+        it only loses the report and leaves a lockout standing. A poller
+        truly wedged inside a blocking read still reaches no attempt at
+        all, so it is still killed.
+        """
+        _watchdog_notify()
+
     def beat():
         nonlocal exchanges
         exchanges += 1
-        # Every exchange, rate-limited inside. A sweep IS exchanges, so a
-        # long sweep keeps the watchdog fed while a wedged poller does not.
-        _watchdog_notify()
+        liveness()
         if heartbeat is not None and exchanges % heartbeat_every == 0:
             heartbeat()
 
@@ -5844,6 +6020,12 @@ def _poll_all_meters(
             # never inherit a meter poll's give-up state.
             if transport is not None:
                 transport.give_up_requeue = None
+            # AND THE WATCHDOG, HERE RATHER THAN AFTER THE RETURN. See
+            # liveness(): this poll is mandatory, so its failure aborts
+            # the sweep, and for as long as the keepalive sat below the
+            # `return` a cabinet that timed out starved the watchdog into
+            # killing a healthy poller every 60 seconds.
+            liveness()
         METER_SUPPORT.record_success(name)
         beat()
         return result
@@ -5876,6 +6058,7 @@ def _poll_all_meters(
         finally:
             if transport is not None:
                 transport.give_up_requeue = None
+            liveness()
         beat()
         return result
 
@@ -8710,10 +8893,60 @@ def poll_and_log(
     # nobody out.
     if (disable_gaming_until_c7_verdict
             and state.c7_gate_armed_for != (state.epoch_id,)):
-        state.c7_gate_armed_for = (state.epoch_id,)
-        if c7_question_open(state) and state.gaming_disabled_at is None:
-            arm_c7_play_lockout(client, conn, state, now, mono_now,
-                                c7_verdict_timeout_seconds)
+        # THE LINK CHECK THE STARTUP MAKES, CARRIED HERE TOO.
+        #
+        # 2026-11-29 22:0x. The startup refused to lock this cabinet out,
+        # for exactly the right reason and in its own words:
+        #
+        #   no meter baseline: SASTimeoutError: got 2/28 bytes. The
+        #   cabinet has not answered a long poll yet.
+        #   NOT locking this cabinet out of play: ... an LP 0x01 sent
+        #   into silence would be recorded as a lockout that never
+        #   happened.
+        #
+        # Twenty-three seconds later THIS line armed it anyway, because
+        # the condition that caused the refusal was not repeated here.
+        # The startup deliberately clears c7_gate_armed_for so "the
+        # cycle's own identity check will reopen this" -- the retry is
+        # intended. It just has to carry the same test, or the refusal
+        # buys nothing but a log line.
+        #
+        # state.last_meters, not another long poll: this runs before the
+        # sweep, every cycle, and spending an LP 0x0F here to prove what
+        # the last sweep already proved would be a poll per cycle for
+        # ever. It is set by seed_meter_baseline() and by every
+        # successful sweep, and on a cabinet that answers nothing it
+        # stays empty -- which is the case this exists for.
+        # state.last_meters first, then the SAME poll the startup makes.
+        #
+        # On a healthy cabinet last_meters is already there -- the startup
+        # seed set it, or a previous sweep did -- so this costs nothing in
+        # the ordinary case. It is only a cabinet with NO proven long poll
+        # that pays one LP 0x0F, and that is precisely the cabinet whose
+        # lockout must not be recorded as having happened.
+        #
+        # Calling seed_meter_baseline() rather than inventing a second
+        # test: "carry the same condition" means the same function, or the
+        # two drift and only one of them is ever exercised.
+        link_proven = bool(state.last_meters) or seed_meter_baseline(
+            client, state, now)
+        if not link_proven:
+            # NOT re-stamped: leave the gate open so a cabinet that comes
+            # back later is still locked out when it does. Stamping it
+            # here would mean one silent cycle costs the lockout for the
+            # whole epoch.
+            if not state.c7_link_wait_reported:
+                state.c7_link_wait_reported = True
+                print(f"[{now}] NOT locking this cabinet out of play yet: "
+                      "no long poll has been answered on this link, so an "
+                      "LP 0x01 would be recorded as a lockout that never "
+                      "happened. Waiting for the cabinet to answer.")
+        else:
+            state.c7_gate_armed_for = (state.epoch_id,)
+            state.c7_link_wait_reported = False
+            if c7_question_open(state) and state.gaming_disabled_at is None:
+                arm_c7_play_lockout(client, conn, state, now, mono_now,
+                                    c7_verdict_timeout_seconds)
     release_c7_play_lockout(client, conn, state, now, mono_now,
                             c7_verdict_timeout_seconds)
 
@@ -10543,6 +10776,25 @@ def main() -> int:
     # identity and configuration readings that look fine and are not.
     framing, probed_code = recover_stuck_rte(client)
     print(f"  framing check: {framing}")
+    # STILL STUCK IS A COUNTED, ESCALATING FACT, not a line of output.
+    #
+    # LAB-PENDING 19: the detection was never the gap. On 2026-11-29 this
+    # check reported the stuck mode correctly and the run then went on
+    # into an interrogation that could not succeed in that framing, died,
+    # and systemd started another -- which detected and reported it
+    # again. Nothing was alerted and no row recorded the stuck state, so
+    # the server saw a gateway connecting and disconnecting rather than a
+    # cabinet that needs a power cycle.
+    framing_stuck = "STILL on after LP 0x0E" in framing or (
+        "disabling it FAILED" in framing)
+    if framing_stuck:
+        stuck_starts = record_rte_framing_stuck(
+            conn, utc_now(), probed_code, f"framing check: {framing}")
+        print(f"  this is start {stuck_starts} in a row that could not "
+              f"clear it (alert at {RTE_STUCK_STARTS_BEFORE_ALERT}).")
+    else:
+        record_rte_framing_ok(conn, utc_now())
+        stuck_starts = 0
     if probed_code is not None and probed_code != ExceptionCode.NONE:
         # The probe consumed a real exception. It predates this run's
         # reconciliation window, same as the startup drain below.
@@ -10604,7 +10856,64 @@ def main() -> int:
                   "cycle's own identity check will reopen this.")
             state.c7_gate_armed_for = ()
 
-    if args.interrogate_on_connect:
+    # AND NOW TRY THE ESCAPE AGAIN, BECAUSE THE FLOOD IS WHAT WAS WINNING.
+    #
+    # The comment on the lockout above already guessed this: "Locking play
+    # out first stops the flood that breaks the interrogation." It was
+    # right and it was in the wrong place -- recover_stuck_rte() runs
+    # BEFORE the lockout, which is correct (nothing should read the wire
+    # before the framing is probed) and means its LP 0x0E 00 goes into a
+    # cabinet at full event rate, where SS12.3 pre-empts it every time.
+    #
+    # Here the cabinet is locked out of play. The flood is draining
+    # rather than being produced. One more long poll, and the measured
+    # cause of the livelock is no longer present. This is the step that
+    # lets a stuck cabinet recover WITHOUT anybody walking to it.
+    if framing_stuck and state.gaming_disabled_at is not None:
+        print("  Retrying the real time event escape now that play is "
+              "locked out: LP 0x0E 00 was being pre-empted by the event "
+              "flood it was trying to stop (SS12.3).")
+        again, again_code = recover_stuck_rte(client)
+        print(f"  framing check, second attempt: {again}")
+        if "STILL on after LP 0x0E" not in again and (
+                "disabling it FAILED" not in again):
+            framing_stuck = False
+            record_rte_framing_ok(conn, utc_now())
+            print("  RECOVERED. The lockout is what cleared it, so no "
+                  "power cycle is needed.")
+            if again_code is not None and again_code != ExceptionCode.NONE:
+                _dispatch_exception(client, conn, utc_now(), again_code,
+                                    source="startup-backlog", state=state)
+                _safe_commit(conn, utc_now())
+
+    if args.interrogate_on_connect and framing_stuck:
+        # REFUSING TO INTERROGATE IN FRAMING WE HAVE ALREADY DECIDED TO
+        # DISBELIEVE. recover_stuck_rte()'s docstring: "The identity and
+        # configuration an interrogation reads in that state cannot be
+        # trusted."
+        #
+        # Running it anyway spent ~150 long polls to produce numbers we
+        # had decided in advance were wrong -- and it is the step that
+        # killed the run, because a misframed reply reaches a decoder as
+        # garbage and raises something that is not a SASError, which the
+        # except clause below does not catch. That exception reached
+        # main()'s handler, exited non-zero, and systemd started the whole
+        # thing again. THAT is the restart loop, and this is the line that
+        # ends it.
+        #
+        # It is also why nothing here exits. A gateway that stays up
+        # saying "this cabinet needs a power cycle" is worth more than one
+        # that disappears and leaves a flapping unit as the only symptom.
+        print("NOT interrogating this cabinet: its framing is stuck, so "
+              "every reading would be misframed -- and interrogating in "
+              "that state is what killed previous runs. This gateway "
+              "stays up and keeps polling; the identity check in the "
+              "cycle reopens the question once the framing clears.")
+        _record_poll_error(
+            conn, utc_now(), "interrogation", "SkippedStuckFraming",
+            "startup interrogation skipped: real time event mode is still "
+            "on, so identity and configuration readings cannot be trusted")
+    elif args.interrogate_on_connect:
         print("Interrogating the machine (identity, features, every game, "
               "ticket history)...")
         # THE HEARTBEAT IS NOT OPTIONAL HERE, and this call used to omit it.
@@ -10874,6 +11183,18 @@ def main() -> int:
             try:
                 while args.cycles == 0 or cycle < args.cycles:
                     cycle += 1
+                    # THE BACKSTOP KEEPALIVE: this loop turning is the
+                    # liveness the watchdog is actually asking about.
+                    #
+                    # The per-attempt feed inside the sweep covers a slow
+                    # or failing sweep; this covers a cycle that never
+                    # reaches the sweep at all -- an exception on the way
+                    # in, a cadence that skipped every optional poll, a
+                    # cabinet answering nothing. A poller genuinely wedged
+                    # inside a blocking read never gets back here, so it
+                    # is still killed, which is the whole purpose of
+                    # WatchdogSec=60.
+                    _watchdog_notify()
                     poll_and_log(
                         client,
                         conn,
