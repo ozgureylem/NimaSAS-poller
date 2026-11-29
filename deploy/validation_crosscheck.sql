@@ -16,13 +16,6 @@ WITH row AS (
    WHERE lp50_cashable_ticket_redeemed_cumulative_amount_cents IS NOT NULL
    ORDER BY polled_at DESC LIMIT 1
 )
-SELECT (SELECT polled_at FROM row) AS read_at;
-
-WITH row AS (
-  SELECT * FROM meters_history
-   WHERE lp50_cashable_ticket_redeemed_cumulative_amount_cents IS NOT NULL
-   ORDER BY polled_at DESC LIMIT 1
-)
   SELECT 0 AS ord, 'cashable ticket IN (redeemed)' AS quantity,
          ticket_in_cashable_cents AS lp2f_0x2F, r.c7_regular_cashable_ticket_in_cents AS table_c7, r.lp50_cashable_ticket_redeemed_cumulative_amount_cents AS lp50_0x50,
          CASE
