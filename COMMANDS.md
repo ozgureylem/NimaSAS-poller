@@ -65,6 +65,14 @@ python3 examples/address_scan.py /dev/ttyUSB0 --range 1-8
 python3 examples/wire_diagnostics.py /dev/ttyUSB0 --address 1
 python3 examples/polling_capability.py /dev/ttyUSB0 --address 1
 
+# THE NEGATIVE CONTROL. Run this FIRST when long polls fail. Unplug the
+# SAS cable from the cabinet, then sweep: everything must read zero.
+python3 examples/wire_diagnostics.py /dev/ttyUSB0 --address 1
+
+# The raw bytes, read to an inter-byte gap instead of an expected count --
+# the only instrument that cannot misreport a response length.
+python3 examples/poll_test_tool.py /dev/ttyUSB0 --address 1
+
 # Everything this machine will tell you about itself, to a file
 python3 examples/meter_snapshot.py /dev/ttyUSB0 --address 1
 python3 examples/meter_snapshot.py /dev/ttyUSB0 --address 1 --note "after RAM clear"
@@ -83,6 +91,23 @@ python3 examples/aft_status.py /dev/ttyUSB0 --address 1
 python3 examples/handpay_clear.py /dev/ttyUSB0 --address 1
 python3 examples/handpay_queue_drain.py /dev/ttyUSB0 --address 1 --dry-run
 ```
+
+**Take the negative control before you theorise about a wire.** Measured
+2026-11-30: a bench whose gateway had no earth bond answered general
+polls **30/30** and failed every multi-byte long poll, and the sweep's
+own summary reported that the sync byte "bought nothing" — on a link
+that could not carry one long poll. Sections A and B passing is not
+evidence the link works. Unplug the SAS cable from the cabinet and sweep
+again: every count must read zero. Anything still passing with nothing
+connected is an artefact of the instrument, and chasing it costs hours.
+
+Two things the same session established the hard way. A partial byte
+count is a **measurement, so record the bytes** — `poll_test_tool.py`
+reads to an inter-byte gap rather than to an expected length, which is
+the only way to learn how long a response really was. And when a
+symptom tracks something you can physically move, **move it**: carrying
+one monitor cable between two gateways, and watching the fault follow
+the cable, settled in two minutes what six hypotheses had not.
 
 Watchers. These sit and report while somebody plays:
 
