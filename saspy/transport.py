@@ -45,7 +45,8 @@ import time
 from typing import Protocol
 
 from .constants import RTE_EVENT_IDENTIFIER
-from .exceptions import SASPreempted, SASPortCapabilityError, SASTimeoutError
+from .exceptions import (SASLoopbackError, SASPreempted, SASPortCapabilityError,
+                         SASTimeoutError)
 
 
 class SerialLike(Protocol):
@@ -261,6 +262,58 @@ class SASTransport:
                 f"port does not support the wakeup-bit parity scheme: {e}"
             ) from e
 
+    #: Shortest frame that can carry a CRC: address, command, CRC lo, CRC hi.
+    #: Below this there is no CRC to recognise, and a two-byte frame's own
+    #: bytes are what EVERY legitimate reply opens with, so comparing them
+    #: would call every good response a loopback.
+    _MIN_CRC_FRAME = 4
+
+    def _check_not_our_own_frame(self, sent: bytes, received: bytes) -> None:
+        """Raise if ``received`` is the frame we just sent coming back.
+
+        THE ONLY RELIABLE WITNESS IS THE CRC WE COMPUTED. A real response
+        opens with the address and the command byte, byte-for-byte the
+        first two bytes of our own frame, so a prefix comparison cannot
+        tell an echo from a reply -- and a loopback with bit errors (which
+        is what a link without a ground reference produces) breaks a
+        whole-frame comparison too. But the machine computes its CRC over
+        ITS data, so our own CRC arriving back is one chance in 65,536.
+
+        Measured 2026-11-30: two of three Table C-7 chunks came back
+        carrying 3b bf, the CRC this host had just computed, with the
+        middle of the frame corrupted and bytes dropped.
+
+        Checked on the TAIL, not the whole frame, precisely because the
+        corruption is in the middle. A length-prefixed read can also stop
+        short of the full echo, so a received frame that merely ENDS where
+        ours does is not enough on its own -- the two CRC bytes are.
+
+        TWO POLLS CANNOT BE PROTECTED BY THIS, AND IT IS THE SPEC'S DOING.
+        Callers pass allow_echo_response=True where a byte-for-byte echo is
+        a LEGITIMATE response shape:
+
+          * LP 0x71's status-query form (redeem_ticket_status). §15.12b
+            sends `01 71 01 FF cc cc` and the "no previous redemption
+            cycle" answer is those same bytes back. A looped-back link
+            therefore reads as a successful status query reporting no
+            previous cycle, and nothing in the bytes can say otherwise.
+          * LP 0x4C's query form (set_secure_enhanced_validation_id with
+            machine_id=0), whose read-back of zeros is the request.
+
+        That is a real hazard, not a formality: on a loopback a ticket's
+        completion status reads clean. The defence has to come from the
+        link being known-good, which is what every OTHER poll in a cycle
+        now establishes -- a loopback cannot hide from a meter read.
+        """
+        if len(sent) < self._MIN_CRC_FRAME or len(received) < 2:
+            return
+        if received[-2:] != sent[-2:]:
+            return
+        raise SASLoopbackError(
+            sent, received,
+            f"the last two bytes are the CRC this host computed "
+            f"({sent[-2:].hex(' ')})")
+
     def _read_exact(self, count: int, deadline: float) -> bytes:
         buf = bytearray()
         while len(buf) < count:
@@ -273,7 +326,8 @@ class SASTransport:
                 buf.extend(chunk)
         return bytes(buf)
 
-    def exchange_fixed(self, frame: bytes, response_length: int, *, timeout: float) -> bytes:
+    def exchange_fixed(self, frame: bytes, response_length: int, *, timeout: float,
+                       allow_echo_response: bool = False) -> bytes:
         """Send ``frame`` and read back exactly ``response_length`` bytes.
 
         The whole exchange (write + read) holds the transport lock, so it
@@ -283,10 +337,14 @@ class SASTransport:
             self._serial.reset_input_buffer()
             self.write_with_wakeup(frame)
             deadline = time.monotonic() + timeout
-            return self._read_exact(response_length, deadline)
+            got = self._read_exact(response_length, deadline)
+            if not allow_echo_response:
+                self._check_not_our_own_frame(frame, got)
+            return got
 
     def exchange_length_prefixed(
-        self, frame: bytes, *, header_length: int = 3, crc_length: int = 2, timeout: float
+        self, frame: bytes, *, header_length: int = 3, crc_length: int = 2, timeout: float,
+        allow_echo_response: bool = False
     ) -> bytes:
         """Send ``frame`` and read a response shaped address, command, length,
         data[length bytes], CRC — i.e. the length byte is the last byte of
@@ -299,7 +357,10 @@ class SASTransport:
             header = self._read_exact(header_length, deadline)
             data_length = header[-1]
             rest = self._read_exact(data_length + crc_length, deadline)
-            return header + rest
+            got = header + rest
+            if not allow_echo_response:
+                self._check_not_our_own_frame(frame, got)
+            return got
 
     #: Set by a caller around OPTIONAL polls: a zero-argument callable
     #: returning True when the reissue loop should stop early. None means
@@ -318,6 +379,7 @@ class SASTransport:
         crc_length: int = 2,
         max_requeue: int = 24,
         max_requeue_seconds: float = 15.0,
+        allow_echo_response: bool = False,
     ) -> bytes:
         """A long poll that survives being pre-empted by a real time event.
 
@@ -472,9 +534,15 @@ class SASTransport:
                     preempted += 1
                     continue  # 12.4: treat as a NACK and reissue
                 if response_length is not None:
-                    return head + self._read_exact(response_length - 2, deadline)
+                    got = head + self._read_exact(response_length - 2, deadline)
+                    if not allow_echo_response:
+                        self._check_not_our_own_frame(frame, got)
+                    return got
                 header = head + self._read_exact(header_length - 2, deadline)
-                return header + self._read_exact(header[-1] + crc_length, deadline)
+                got = header + self._read_exact(header[-1] + crc_length, deadline)
+                if not allow_echo_response:
+                    self._check_not_our_own_frame(frame, got)
+                return got
             raise SASPreempted(
                 f"long poll pre-empted by a real time event {max_requeue} times "
                 f"in a row (section 12.3). Each reissue collected a real event, so "

@@ -137,18 +137,30 @@ class SASClient:
     # Every long poll goes through these two, so that real time event mode is
     # handled in one place rather than 40. See enable_real_time_events().
 
-    def _exchange_fixed(self, frame: bytes, response_length: int, *, timeout: float) -> bytes:
+    def _exchange_fixed(self, frame: bytes, response_length: int, *, timeout: float,
+                        allow_echo_response: bool = False) -> bytes:
+        """``allow_echo_response`` turns OFF the transport's loopback guard,
+        for the two polls whose legitimate answer is the request echoed
+        back. See SASTransport._check_not_our_own_frame() for which, and
+        for why they cannot be protected.
+        """
         if not self._rte_active:
-            return self.transport.exchange_fixed(frame, response_length, timeout=timeout)
+            return self.transport.exchange_fixed(
+                frame, response_length, timeout=timeout,
+                allow_echo_response=allow_echo_response)
         return self.transport.exchange_rte_aware(
             frame,
             timeout=timeout,
             data_len_for=rte_data_length,
             on_event=self._capture_rte_event,
             response_length=response_length,
+            allow_echo_response=allow_echo_response,
         )
 
     def _exchange_length_prefixed(self, frame: bytes, *, timeout: float, **kwargs) -> bytes:
+        """``allow_echo_response=True`` in kwargs turns OFF the transport's
+        loopback guard; see SASTransport._check_not_our_own_frame().
+        """
         if not self._rte_active:
             return self.transport.exchange_length_prefixed(frame, timeout=timeout, **kwargs)
         return self.transport.exchange_rte_aware(
@@ -729,7 +741,11 @@ class SASClient:
         poll = LongPoll.SET_SECURE_ENHANCED_VALIDATION_ID
         command_and_data = bytes([poll]) + encode_binary_le(machine_id, 3) + encode_binary_le(sequence_number, 3)
         frame = build_command(self.address, command_and_data, crc_required=self._crc_required(poll))
-        raw = self._exchange_fixed(frame, response_length=10, timeout=self.timeout)
+        # The read-back form (machine_id=0) answers with the request's own
+        # bytes, so the loopback guard cannot run here. See
+        # SASTransport._check_not_our_own_frame().
+        raw = self._exchange_fixed(frame, response_length=10, timeout=self.timeout,
+                                   allow_echo_response=True)
         payload = self._strip(raw)
         return models.EnhancedValidationId(
             machine_id=decode_binary_le(payload[1:4]),
@@ -1203,7 +1219,15 @@ class SASClient:
         poll = LongPoll.REDEEM_TICKET
         command_and_data = bytes([poll, 0x01, 0xFF])  # length=1, body=transfer_code FF only
         frame = build_command(self.address, command_and_data, crc_required=self._crc_required(poll))
-        raw = self._exchange_length_prefixed(frame, timeout=self.timeout)
+        # THE LOOPBACK GUARD CANNOT RUN ON THIS POLL, and it matters here
+        # more than anywhere else. §15.12b's "no previous redemption cycle"
+        # answer IS these same bytes back, so on a link that returns our own
+        # transmission this reads as a clean status query reporting no
+        # previous cycle. A ticket's completion status therefore cannot be
+        # trusted on a link that has not proved itself on some OTHER poll
+        # first -- a meter read, which a loopback cannot fake.
+        raw = self._exchange_length_prefixed(frame, timeout=self.timeout,
+                                             allow_echo_response=True)
         payload = self._strip(raw)
         return self._parse_redeem_ticket_response(payload)
 

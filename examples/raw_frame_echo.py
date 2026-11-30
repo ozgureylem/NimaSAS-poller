@@ -135,6 +135,24 @@ def verdict(tx: bytes, rx: bytes) -> str:
         return (f"reply claims address 0x{rx[0]:02X}, we polled "
                 f"0x{tx[0]:02X}")
 
+    # THE CRC IS THE WITNESS, AND IT IS AT THE END.
+    #
+    # The first version of this function compared only a PREFIX and called
+    # the decisive measurement of 2026-11-30 merely "SUSPICIOUS": the frame
+    # came back with its middle corrupted, so agreement stopped at byte
+    # four or five -- while the LAST five bytes, our own CRC among them,
+    # were identical. The machine computes its CRC over its own data, so
+    # ours coming back is one chance in 65,536.
+    if len(tx) >= 4 and len(rx) >= 2 and rx[-2:] == tx[-2:]:
+        tail = 0
+        while tail < min(len(tx), len(rx)) and tx[-1 - tail] == rx[-1 - tail]:
+            tail += 1
+        exact = " EXACTLY" if rx == tx else ""
+        return (f"*** ECHO{exact}: the last {tail} byte(s) are ours, "
+                f"INCLUDING THE CRC WE COMPUTED ({tx[-2:].hex(' ')}). A real "
+                "reply computes its CRC over its own data -- this is our "
+                "transmission coming back ***")
+
     matched = 0
     for a, b in zip(tx, rx):
         if a != b:
@@ -146,14 +164,15 @@ def verdict(tx: bytes, rx: bytes) -> str:
         return ("plausible reply: it shares only the address and command "
                 "byte with our frame, which is what a real response does")
     if matched == len(rx) == len(tx):
-        return "*** RX IS OUR OWN FRAME, EXACTLY -- ECHO ***"
+        return "*** ECHO: RX is our own frame, exactly ***"
     if matched == len(rx):
         return (f"*** ECHO, TRUNCATED: all {len(rx)} received byte(s) are "
                 f"ours, {beyond} of them PAST the address and command that "
                 "a real reply would share ***")
-    return (f"*** SUSPICIOUS: the first {matched} byte(s) are ours, "
-            f"{beyond} of them past the address and command, then it "
-            f"diverges at byte {matched + 1} ***")
+    return (f"suspicious: the first {matched} byte(s) are ours, {beyond} of "
+            f"them past the address and command, then it diverges at byte "
+            f"{matched + 1}. If the CRC at the end is NOT ours this may be "
+            "a real reply over a noisy link rather than an echo")
 
 
 def main(argv=None) -> int:

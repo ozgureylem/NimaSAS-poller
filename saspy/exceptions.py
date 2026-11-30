@@ -62,6 +62,54 @@ class SASCommandNackedError(SASError):
         self.address = address
 
 
+class SASLoopbackError(SASError):
+    """What came back is the frame we SENT, not a reply.
+
+    MEASURED 2026-11-30 on a gateway whose RS-485 pair had no signal-ground
+    reference. A 31-byte Table C-7 request came back as 27-28 bytes, twice
+    carrying OUR OWN CRC in the last two positions:
+
+        TX 31  01 6f 1a 00 00 00 ... 00 0b 00 3b bf
+        RX 28  01 6f 1a 00 80 00 ... 00 0b 00 3b bf
+                                           ^^^^^ our CRC
+
+    A real response computes its own CRC over its own meter data, so
+    matching ours is one chance in 65,536 -- and it happened on two of
+    three attempts. The middle was corrupted (our 0x00 bytes returned as
+    0x80, 0xC0, 0xFC: bits pushed toward mark) and bytes were dropped,
+    which is a receiver sampling its own transmitter through degraded
+    edges rather than hearing the machine.
+
+    WHY THIS NEEDS ITS OWN TYPE. For eight hours this looked like a
+    timeout, a short reply, a CRC fault and a cabinet in a lockup, because
+    that is what every other error type could say about it. Worse, a
+    one-byte general poll on address 1 returns 0x81 under loopback -- which
+    is the host's own poll byte, the NACK for address 1, AND an assigned
+    Table A-1 code ("hopper level low detected"). It was filed as a real
+    hopper fault seventeen times against a ticket-only cabinet and drained
+    to the CMS.
+
+    A loopback is a LINK FAULT: nothing read on it means anything, and in
+    particular a general poll answering proves nothing about the cabinet
+    being there at all.
+    """
+
+    def __init__(self, sent: bytes, received: bytes, why: str):
+        super().__init__(
+            f"the link returned our own frame, not a reply ({why}). "
+            f"Sent {len(sent)} byte(s): {sent.hex(' ')}. "
+            f"Read {len(received)} byte(s): {received.hex(' ')}. "
+            "Nothing read on this link can be trusted -- not meters, not "
+            "identity, and not a general poll. Check the wire: an RS-485 "
+            "pair with no signal-ground reference lets the receiver hear "
+            "its own transmitter. examples/raw_frame_echo.py prints both "
+            "sides for comparison."
+        )
+        self.sent = bytes(sent)
+        self.received = bytes(received)
+        self.why = why
+
+
 class SASPortCapabilityError(SASError):
     """The underlying serial port/driver rejected something the wakeup-bit
     scheme needs (typically setting mark/space parity).
