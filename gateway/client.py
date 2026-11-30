@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import getpass
 import json
 import os
 import select
@@ -1686,14 +1687,76 @@ def run(args) -> int:
 
 def commission(args) -> int:
     """§10.5: the technician enters the key ON the device. Nothing here
-    travels over the link being commissioned."""
+    travels over the link being commissioned.
+
+    AND NOTHING COMES FROM ARGV. --hmac-key was a required flag until
+    2026-11-30, which put the secret in shell history and in the process
+    table, where every user on the box can read it with `ps`. The
+    docstring above has claimed §10.5 since the day it was written and
+    the flag contradicted it.
+
+    deploy/commission_machine.py already got this right, and
+    tests/test_commission_machine.py has enforced it there for weeks:
+    "Arguments are visible in the process table to every user on the box
+    and land in shell history." The rule existed, was tested, and had
+    been applied to one of the two commissioning tools.
+
+    It broke exactly the way it was always going to: on 2026-11-29 the
+    server printed a ready-to-paste command with a live key in it, and
+    the key reached a chat -- past a warning printed twenty lines BELOW
+    the command it was warning about.
+    """
+    # EVERY PATH CHECK BEFORE THE KEY IS ASKED FOR.
+    #
+    # Ordering, not tidiness: the key is sixty-four characters typed by
+    # hand at a cabinet, and discovering the --db path was wrong AFTER
+    # typing it means typing it again. Nothing below needs the key, so
+    # nothing below should cost the technician one.
+    #
+    # THE PLACEHOLDER IS CAUGHT BY NAME. The server prints
+    # /PATH/TO/POLLER.sqlite3 so that pasting the line unedited cannot
+    # quietly succeed -- the previous placeholder, POLLER_DB.sqlite3, was
+    # a valid filename and sqlite3 simply created it, empty, wherever the
+    # technician happened to be standing. The client then ran against a
+    # database the poller had never heard of, no validation query ever
+    # reached the server, and nothing said why.
+    #
+    # Failing is not enough by itself: unedited, this ended in a
+    # FileNotFoundError traceback on .linkkey.json, which tells a
+    # technician nothing about what to substitute. Say it in a sentence.
+    db_path = Path(args.db)
+    if "/PATH/TO/" in str(args.db) or db_path.name in (
+            "POLLER_DB.sqlite3", "POLLER.sqlite3"):
+        print(f"{args.db} is the EXAMPLE path, not a real one. Replace it "
+              "with the database your poller writes to -- the path after "
+              "--db in /etc/systemd/system/nimasas-poller.service (on the "
+              "lab gateway: /home/nima-sas/NimaSAS/gateway.sqlite3). The "
+              "client and the poller must share one file.", file=sys.stderr)
+        return 2
+    if not db_path.parent.exists():
+        print(f"{db_path.parent} does not exist, so {args.db} cannot be the "
+              "poller's database. Use the path after --db in "
+              "/etc/systemd/system/nimasas-poller.service.", file=sys.stderr)
+        return 2
+    if not db_path.exists():
+        print(f"{args.db} does not exist. Commission the client against the "
+              "database the POLLER ALREADY WRITES TO -- creating a new one "
+              "here gives the client a file the poller has never heard of, "
+              "and no ticket query will ever reach the server.",
+              file=sys.stderr)
+        return 2
     keyfile = Path(args.key_file) if args.key_file else default_keyfile(args.db)
     if keyfile.exists() and not args.force:
         print(f"{keyfile} already exists. A gateway holds one key; pass "
               "--force to replace it (the old key stops working the moment "
               "the server recommissions this client_id).", file=sys.stderr)
         return 2
-    data = {"client_id": args.client_id, "hmac_key": args.hmac_key.strip(),
+    try:
+        hmac_key = read_hmac_key(args)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    data = {"client_id": args.client_id, "hmac_key": hmac_key,
             "server_public_key": args.server_public_key.strip(),
             "server_host": args.server_host, "server_port": args.server_port}
     # Create it unreadable to anyone else BEFORE the key is written into it.
@@ -1714,6 +1777,37 @@ def commission(args) -> int:
     return 0
 
 
+def read_hmac_key(args) -> str:
+    """The key, from a file, from stdin, or typed. NEVER from argv.
+
+    Typed is the default and the one §10.5 describes. getpass() does not
+    echo, so the key does not end up on a technician's screen either --
+    which matters because the screen is what gets photographed.
+    """
+    if args.hmac_key_file:
+        key = Path(args.hmac_key_file).read_text()
+    elif args.hmac_key_stdin:
+        key = sys.stdin.read()
+    else:
+        print("The server printed an HMAC key. Type it here -- it will not "
+              "be echoed.")
+        key = getpass.getpass("HMAC key (hex): ")
+    key = key.strip()
+    if not key:
+        raise ValueError("no HMAC key given")
+    try:
+        raw = bytes.fromhex(key)
+    except ValueError:
+        raise ValueError(
+            "the HMAC key must be hex. Check for a truncated paste: the "
+            "server prints it as one unbroken string.") from None
+    if len(raw) < 16:
+        raise ValueError(
+            f"the HMAC key is {len(raw)} bytes; at least 16 are required. "
+            "A short key usually means part of the line was lost.")
+    return key
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m gateway.client",
@@ -1729,7 +1823,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="default: the database path with .linkkey.json")
     c.add_argument("--client-id", required=True,
                    help="the floor position's stable identity, e.g. LAB-001")
-    c.add_argument("--hmac-key", required=True, help="hex, from the server")
+    # NO --hmac-key. See read_hmac_key(): argv is readable by every user
+    # on the box through `ps`, and it is kept in shell history for ever.
+    c.add_argument("--hmac-key-file", default=None, metavar="PATH",
+                   help="read the key from this file instead of typing it")
+    c.add_argument("--hmac-key-stdin", action="store_true",
+                   help="read the key from standard input instead of "
+                        "typing it")
     c.add_argument("--server-public-key", required=True,
                    help="hex Ed25519 public key, from the server")
     c.add_argument("--server-host", required=True)

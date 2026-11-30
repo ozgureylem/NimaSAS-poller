@@ -2792,15 +2792,48 @@ def cmd_commission(args) -> int:
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
-    host = args.server_host or "<THIS-LAPTOP'S-IP>"
+    # A PLACEHOLDER MUST SURVIVE BEING PASTED INTO A SHELL -- and this one
+    # did not. "<THIS-LAPTOP'S-IP>" is a redirection followed by an
+    # unterminated quote: bash answers "THIS-LAPTOP: No such file or
+    # directory" and then hangs waiting for the quote to close. The
+    # comment below records that exact lesson being learned for the --db
+    # placeholder on 2026-11-13, and this line was never given the same
+    # treatment.
+    host = args.server_host or "SERVER-IP-HERE"
     print(f"{'RE' if existed else ''}commissioned {args.client_id}. "
           "Sequence counters reset on this side.")
     if existed:
         print("The previous key for this client_id no longer works.")
     print()
+    # THE SECRET IS NOT IN THE COMMAND ANY MORE, AND THE WARNING COMES
+    # FIRST. Both changed on 2026-11-30 for the same reason.
+    #
+    # This printed a ready-to-paste line with a live HMAC key in it, and
+    # the warning not to let that key escape was TWENTY LINES BELOW the
+    # command -- after the reader had already copied it. On 2026-11-29 a
+    # key reached a chat that way, for the second time. A warning placed
+    # after the thing it warns about is decoration.
+    #
+    # The key is now typed at a prompt on the gateway, which is what
+    # §10.5 asks for in the first place: "the technician enters the key
+    # ON the device". getpass() does not echo it, so it is not on the
+    # screen that gets photographed either.
+    print("=" * 66)
+    print("The HMAC key below is a SECRET and is shown once.")
+    print("TYPE it at the prompt on the gateway. Do not paste it into a")
+    print("chat, a ticket, a repository, or a command line -- a key in a")
+    print("command is kept in shell history and is readable by every user")
+    print("on that box through `ps`.")
+    print()
+    print(f"    HMAC key:  {key}")
+    print("=" * 66)
+    print()
     print("Run this ON THE GATEWAY, in the repository directory (one line).")
-    print("REPLACE POLLER_DB.sqlite3 with the SAME database your poller")
-    print("writes to (sql_poll_logger.py --db ...). The client and the")
+    print("It will ask for the key above; nothing is echoed as you type.")
+    print()
+    print("REPLACE /PATH/TO/POLLER.sqlite3 with the SAME database your")
+    print("poller writes to -- the path after --db in")
+    print("/etc/systemd/system/nimasas-poller.service. The client and the")
     print("poller must share one file: the poller writes validation_queries")
     print("and the client is what carries them to this server.")
     print()
@@ -2810,9 +2843,25 @@ def cmd_commission(args) -> int:
     # pasted it verbatim on 2026-11-13: bash read < as a redirection and
     # answered "poller-db: No such file or directory". A placeholder that
     # breaks the line it is embedded in is worse than no placeholder.
-    print(f"  python3 -m gateway.client commission --db POLLER_DB.sqlite3 "
+    # /PATH/TO/POLLER.sqlite3 RATHER THAN POLLER_DB.sqlite3, and the
+    # difference is the whole point of a placeholder.
+    #
+    # POLLER_DB.sqlite3 is a perfectly valid filename. Pasted literally it
+    # does not fail -- sqlite3 CREATES it, empty, in whatever directory
+    # the technician happened to be in. The client then runs happily
+    # against a database the poller has never heard of, no validation
+    # query ever reaches this server, and nothing says why. HANDOVER's
+    # own working rules carry this: "sqlite3 silently creates an empty
+    # database at a wrong path rather than erroring. It has cost us three
+    # times."
+    #
+    # /PATH/TO/POLLER.sqlite3 is still shell-safe -- no redirection, no
+    # quote, no glob -- but there is no /PATH directory, so sqlite3 says
+    # "unable to open database file" and the technician reads the one
+    # sentence that tells them what to substitute.
+    print(f"  python3 -m gateway.client commission --db /PATH/TO/POLLER.sqlite3 "
           f"--client-id {args.client_id} --server-host {host} "
-          f"--server-port {args.port} --hmac-key {key} "
+          f"--server-port {args.port} "
           f"--server-public-key {service.public_key.hex()}"
           + (" --force" if existed else ""))
     print()
@@ -2830,16 +2879,18 @@ def cmd_commission(args) -> int:
     print("Then stop any client still running with the OLD key, and start")
     print("one on that same database:")
     print("  pkill -f 'gateway.client run'")
-    print("  python3 -m gateway.client run --db POLLER_DB.sqlite3")
+    print("  python3 -m gateway.client run --db /PATH/TO/POLLER.sqlite3")
     print()
     print("A client left running from before this recommission still holds")
     print("the old key, so the server will log 'AuthenticationFailed: bad")
     print("tag' once a second until it is stopped.")
     print()
-    print("The HMAC key above is a secret. §10.5 has the technician type it "
-          "on the device rather than send it over the floor network; for a "
-          "lab, pasting it into your SSH session to the gateway is the same "
-          "thing. Do not put it in a chat, a ticket or a repository.")
+    print("The key is printed ABOVE the command, not inside it, so that a "
+          "copied command carries no secret. §10.5 has the technician type "
+          "it on the device rather than send it over the floor network. If "
+          "it has already been pasted somewhere it should not be, "
+          "recommission this client_id: that mints a new key and the old "
+          "one stops working immediately.")
     return 0
 
 
