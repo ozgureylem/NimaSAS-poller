@@ -283,7 +283,7 @@ import random
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pathlib import Path
 
@@ -855,6 +855,52 @@ C7_VERDICT_DISABLE_TIMEOUT_S = 120.0
 
 
 ATTENDANT_OUT_OF_SERVICE_EXCEPTION = 0x86
+
+# HOW MANY CONSECUTIVE CYCLES A SUPPORTED LONG POLL MAY BE REFUSED, WHILE
+# GENERAL POLLS KEEP ANSWERING, BEFORE IT STOPS BEING READ AS A LINK FAULT.
+#
+# Three, for the same reason the RTE escalation uses three: one is noise,
+# two is a coincidence, and the thing this must not break -- a cable pull
+# the general poll's retry budget absorbed -- resolves inside one or two
+# cycles either way. A lockup lasts as long as it takes somebody to walk
+# to the machine.
+REFUSED_POLL_STREAK_BEFORE_NOT_A_LINK_FAULT = 3
+
+
+def note_refused_poll(state, poll_name: str, known_good: bool) -> bool:
+    """Is this a cabinet REFUSING a poll rather than a link going down?
+
+    True once a supported long poll has timed out on
+    REFUSED_POLL_STREAK_BEFORE_NOT_A_LINK_FAULT consecutive cycles while
+    the GENERAL POLL kept answering. A link that carries general polls is
+    up, whatever one long poll does on it.
+
+    Extracted from the cycle so it can be tested without driving one: the
+    bug it fixes produced three log lines every four seconds for as long
+    as a cabinet sat in a handpay lockup, and a test that needs a whole
+    poll loop to reproduce that is a test nobody writes.
+    """
+    if not known_good:
+        return False
+    if state.general_poll_ok_this_cycle:
+        state.refused_poll_streak[poll_name] = (
+            state.refused_poll_streak.get(poll_name, 0) + 1)
+    else:
+        # The general poll is failing too, so this IS the link. Reset, and
+        # let the gap clock do its job -- which is what this whole branch
+        # was written for on 2026-11-17.
+        state.refused_poll_streak.pop(poll_name, None)
+        state.refused_poll_reported.discard(poll_name)
+    return (state.refused_poll_streak.get(poll_name, 0)
+            >= REFUSED_POLL_STREAK_BEFORE_NOT_A_LINK_FAULT)
+
+
+def clear_refused_poll(state, poll_name: str) -> None:
+    """The poll answered again: forget the streak, and allow the next
+    episode to be reported. Silence on recovery is deliberate -- a
+    cabinet coming out of a lockup is not news."""
+    state.refused_poll_streak.pop(poll_name, None)
+    state.refused_poll_reported.discard(poll_name)
 
 
 def _verdict_key(state) -> tuple[str, str, str] | None:
@@ -2518,6 +2564,11 @@ class PollState:
     # walking off with the cable.
     consecutive_poll_failures: int = 0
     gap_started_mono: float | None = None
+    # A cabinet in a lockup answers general polls and refuses long polls.
+    # See the REFUSING-NOT-DISCONNECTED block in the meter-failure path.
+    general_poll_ok_this_cycle: bool = False
+    refused_poll_streak: dict = field(default_factory=dict)
+    refused_poll_reported: set = field(default_factory=set)
     interrogation_pending: float | None = None  # gap seconds, once recovered
     # --rte was asked for, and whether the machine has actually been put into
     # it. They are not the same thing, and the gap between them is where a
@@ -8833,6 +8884,7 @@ def poll_and_log(
         # another cabinet is a different event entirely, and only the clock
         # tells them apart.
         poll_mono = monotonic_fn()
+        state.general_poll_ok_this_cycle = False
         if state.gap_started_mono is None:
             state.gap_started_mono = poll_mono
         state.consecutive_poll_failures += 1
@@ -8843,6 +8895,7 @@ def poll_and_log(
             f"{state.consecutive_poll_failures} cycle(s))"
         )
     else:
+        state.general_poll_ok_this_cycle = True
         if state.gap_started_mono is not None:
             gap = monotonic_fn() - state.gap_started_mono
             print(f"[{now}] link restored after {gap:.0f}s and "
@@ -9256,10 +9309,58 @@ def poll_and_log(
         # force_identity_check on ANY recovery, and the full
         # interrogation past --comms-gap-seconds. Re-using it beats
         # duplicating the decision in two places that could drift.
-        if (isinstance(failure.original, SASTimeoutError)
-                and not isinstance(failure.original, SASPreempted)
-                and METER_SUPPORT.is_known_good(failure.poll_name)
-                and state.gap_started_mono is None):
+        # REFUSING IS NOT DISCONNECTED, AND THE GENERAL POLL KNOWS WHICH.
+        #
+        # 2026-11-30, asset 246 sitting in a handpay lockup. The cabinet
+        # answered EVERY general poll and refused LP 0x0F, so this branch
+        # started the gap clock, the general poll's recovery branch cleared
+        # it, and the pair repeated every 4.03 seconds for as long as the
+        # lockup lasted:
+        #
+        #   link restored after 4s and 0 failed cycle(s)
+        #   send_meters_10_through_15 ... treating this as the link going down
+        #   meters poll failed ... got 0/26 bytes before timeout
+        #
+        # "Restored after 4s and 0 failed cycle(s)" is the giveaway: it
+        # recovered from an outage in which no cycle failed, because there
+        # was no outage. Three lines and a forced identity re-read, fifteen
+        # times a minute, indefinitely -- and EVERY handpay and jackpot on
+        # every cabinet does this.
+        #
+        # The comment above distinguishes two cases: §4.4 silence from an
+        # unsupported poll, and a dead link. There is a THIRD, and it is
+        # the common one on a floor: the poll is supported, the link is up,
+        # and the CABINET'S STATE means it will not answer right now.
+        #
+        # Gating on the general poll alone would break what this was
+        # written for -- a cable pull the general poll's retry budget
+        # absorbs, which is exactly when the general poll looks fine. So
+        # the discriminator is PERSISTENCE. A pull is transient: either the
+        # general poll fails too within a cycle or two, or the long poll
+        # comes back. A lockup repeats, identically, for as long as
+        # somebody takes to pay the customer.
+        known_good = (isinstance(failure.original, SASTimeoutError)
+                      and not isinstance(failure.original, SASPreempted)
+                      and METER_SUPPORT.is_known_good(failure.poll_name))
+        refusing = note_refused_poll(state, failure.poll_name, known_good)
+        if refusing:
+            # SAID ONCE, not fifteen times a minute. The condition can last
+            # as long as an attendant takes to arrive.
+            if failure.poll_name not in state.refused_poll_reported:
+                state.refused_poll_reported.add(failure.poll_name)
+                detail = (
+                    f"{failure.poll_name} has been refused on "
+                    f"{state.refused_poll_streak[failure.poll_name]} "
+                    "consecutive cycles while GENERAL POLLS KEEP ANSWERING. "
+                    "The link is up; this cabinet is declining one long "
+                    "poll, which is what a machine in a handpay or jackpot "
+                    "lockup does. NOT treating it as a link outage, so no "
+                    "gap clock and no forced identity re-read. This is said "
+                    "once; the next success is silent.")
+                print(f"[{now}] {detail}")
+                _record_poll_error(conn, now, failure.poll_name,
+                                   "PollRefusedNotLinkDown", detail)
+        elif known_good and state.gap_started_mono is None:
             state.gap_started_mono = mono_now
             print(f"[{now}] {failure.poll_name} has answered before and "
                   "answered nothing now: treating this as the link going "
