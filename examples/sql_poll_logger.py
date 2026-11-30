@@ -6815,9 +6815,53 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     # is the right way round, and with the early release above it is also
     # the order that gets the recoverable data while the cabinet is still
     # dark and quiet.
-    tickets = backfill_ticket_out_history(client, conn)
-    redeemed = _interrogate_last_redeemed(client, heartbeat)
-    games = _interrogate_games(client, conn, interrogation_id, heartbeat)
+    # A CABINET THAT ANSWERED NOTHING HAS NOT TOLD US IT HAS NOTHING.
+    #
+    # 2026-11-30, after a power cut. The gateway came back before the EGM
+    # did -- the usual order, since a Pi boots faster than a cabinet --
+    # and the interrogation ran against a machine answering `got 0/1
+    # bytes` to every poll. It recorded:
+    #
+    #   ticket-out backfill: no response at indices 1-2; this machine has
+    #   no readable ticket-out buffer (no printer configured).
+    #   interrogation 2 (first_connect): 0 game(s), 0 ticket-out record(s)
+    #
+    # BOTH FALSE. That cabinet has a printer -- 32 records had been read
+    # from it an hour earlier -- and 48 games. The backfill's give-up rule
+    # is right for the machine it was written for (an EGT Premier with no
+    # printer, 31 timeouts at every startup), and a booting cabinet
+    # produces an identical silence.
+    #
+    # The gateway already knew: the framing probe above had just failed
+    # with the same timeout. It interrogated anyway and wrote the absence
+    # down as a finding.
+    #
+    # This is the same shape as the stuck-framing refusal in the startup
+    # path, and as the lockout's link check: AN ABSENCE OF ANSWER IS NOT
+    # AN ANSWER. read_identity() is the cheapest possible probe -- it has
+    # already run, above -- and a cabinet that gave none of serial, asset
+    # or SAS version is not a cabinet that can be interrogated.
+    #
+    # It costs nothing to wait: the link coming back fires
+    # comms_restored, which interrogates again with the cabinet awake.
+    answering = any(identity.get(f) for f in
+                    ("serial_number", "asset_number", "sas_version"))
+    if not answering:
+        detail = ("interrogation skipped: the cabinet answered none of "
+                  "serial number, asset number or SAS version, so it is not "
+                  "answering long polls at all. Nothing is concluded from "
+                  "its silence -- in particular NOT that it has no printer "
+                  "and no games. The link coming back triggers a fresh "
+                  "interrogation.")
+        print(f"[{now}] {detail}")
+        _record_poll_error(conn, now, "interrogation", "CabinetNotAnswering",
+                           detail)
+        games = tickets = 0
+        redeemed = None
+    else:
+        tickets = backfill_ticket_out_history(client, conn)
+        redeemed = _interrogate_last_redeemed(client, heartbeat)
+        games = _interrogate_games(client, conn, interrogation_id, heartbeat)
 
     # ONE CLOCK READING FOR BOTH, and SIXTH OF THE FAMILY.
     #
