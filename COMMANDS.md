@@ -77,6 +77,11 @@ python3 examples/poll_test_tool.py /dev/ttyUSB0 --address 1
 python3 examples/meter_snapshot.py /dev/ttyUSB0 --address 1
 python3 examples/meter_snapshot.py /dev/ttyUSB0 --address 1 --note "after RAM clear"
 
+# Did that survey actually get Table C-7? Reads the newest capture back.
+# Opens no serial port, so it is safe while the gateway is polling.
+python3 examples/capture_summary.py
+python3 examples/capture_summary.py captures/2026-11-01T17-32-42Z.json
+
 # The accounting figures, grouped the way an operator reads them
 python3 examples/accounting_summary.py /dev/ttyUSB0 --address 1
 
