@@ -150,6 +150,11 @@ class SASTransport:
         self._min_poll_interval = min_poll_interval
         self._last_poll_start: float | None = None
         self._lock = threading.Lock()
+        self._wake_echo_streak = 0
+
+    #: Consecutive messages whose wake byte came straight back before the
+    #: link is called looped back. See _wake_line() for why it is not one.
+    _WAKE_ECHOES_BEFORE_LOOPBACK = 2
 
     def _pace(self) -> None:
         """Hold off until §2.3.3's interval has passed since the last message.
@@ -171,6 +176,33 @@ class SASTransport:
         Any reply it draws is discarded: the callers above flush input
         before calling in, so a reply arriving after that flush would
         otherwise be read back as the answer to the real message.
+
+        AND IT IS ALSO A FREE LOOPBACK TEST, which is why the discarded
+        bytes are now looked at first.
+
+        The wake byte is 0x80: a general poll to the BROADCAST address,
+        which a gaming machine does not answer (0/20 measured on the lab
+        EGT, which is why it was chosen as a safe byte to throw away). So
+        0x80 arriving back cannot be a reply. It can only be our own
+        transmission returning.
+
+        WHY THIS MATTERS MORE THAN THE CRC GUARD. The operator's own
+        summary of 2026-11-30: "every general poll in the bench was our
+        own 0x81 returning. This is something that we should watch in
+        future, so we don't mistake as machine replies general polls but
+        fails long polls." A one-byte general poll cannot be checked
+        against a CRC -- it has none -- and on address 1 the byte we send
+        (0x81) is simultaneously the NACK for address 1 and a real Table
+        A-1 code ("hopper level low detected"). Nothing in that byte can
+        be appealed to. But the wake byte that PRECEDES it can, and it
+        precedes every message, general polls included.
+
+        TWO CONSECUTIVE MESSAGES, not one. A stray late byte from the
+        previous exchange could be a genuine 0x80 ("hopper full
+        detected"), and a false link-down on a working floor link halts
+        ticket-in, which is expensive. Our own byte comes back on every
+        single message, so requiring two costs a loopback nothing and
+        makes a coincidence survivable.
         """
         if self._wake_byte is None:
             return
@@ -182,7 +214,23 @@ class SASTransport:
         self._drain()
         if self._wake_gap:
             time.sleep(self._wake_gap)
+        # The port is opened with timeout=0, so this returns whatever is
+        # already buffered and costs no wall-clock time.
+        drawn = self._serial.read(4) or b""
         self._serial.reset_input_buffer()
+        if drawn[:1] == bytes([self._wake_byte]):
+            self._wake_echo_streak += 1
+            if self._wake_echo_streak >= self._WAKE_ECHOES_BEFORE_LOOPBACK:
+                streak = self._wake_echo_streak
+                self._wake_echo_streak = 0
+                raise SASLoopbackError(
+                    bytes([self._wake_byte]), drawn,
+                    f"the broadcast wake byte "
+                    f"0x{self._wake_byte:02X} came back on {streak} "
+                    "consecutive messages, and a gaming machine does not "
+                    "answer a broadcast general poll")
+        else:
+            self._wake_echo_streak = 0
 
     def _drain(self) -> None:
         """Block until bytes already written are physically on the wire.
@@ -253,6 +301,14 @@ class SASTransport:
                 # spurious message start on them.
                 self._drain()
             self._last_tx = time.monotonic()
+        except SASLoopbackError:
+            # MUST NOT be reworded. _wake_line() runs inside this try, and
+            # the blanket handler below turned a proven loopback into "port
+            # does not support the wakeup-bit parity scheme" -- which sends
+            # the reader to buy a different adapter for a broken cable. A
+            # masked diagnosis is how 2026-11-30 lasted eight hours; this
+            # one is already named, so it passes through untouched.
+            raise
         except Exception as e:
             # Not every USB-serial adapter honors mark/space parity, and a
             # virtual pty never does (see the module docstring) — surface

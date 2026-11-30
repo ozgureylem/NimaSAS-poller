@@ -30,7 +30,8 @@ from .constants import (
     describe_exception,
     rte_data_length,
 )
-from .exceptions import SASAddressMismatchError, SASCommandNackedError, SASEncodingError, SASError
+from .exceptions import (SASAddressMismatchError, SASCommandNackedError,
+                         SASEncodingError, SASError, SASLoopbackError)
 from datetime import datetime, timezone
 
 from .framing import build_command, parse_response
@@ -122,9 +123,50 @@ class SASClient:
     # -- General poll ------------------------------------------------------
 
     def general_poll(self) -> int:
-        """Send a general poll and return the raw exception code (0x00 = none)."""
+        """Send a general poll and return the raw exception code (0x00 = none).
+
+        Raises SASLoopbackError when the byte read back is the byte we sent.
+
+        WHY A BYTE THAT LOOKS LIKE A REAL CODE IS REFUSED. The general poll
+        for address N is `N | 0x80`, and for every address this project will
+        ever use that value is ALSO an assigned Table A-1 exception code:
+
+            addr 1 -> 0x81  hopper level low detected
+            addr 2 -> 0x82  display meters or attendant menu entered
+            addr 6 -> 0x86  gaming machine is out of service (by attendant)
+
+        and it is simultaneously Table 7.4b's NACK for that address. One
+        byte cannot distinguish the three, so returning it as an exception
+        code is a guess dressed as a reading -- and on 2026-11-30 that guess
+        filed `0x81 hopper level low` SEVENTEEN TIMES against a ticket-only
+        cabinet with no hopper, over a link that was returning our own
+        transmission and had never carried a reply. Those rows drain to the
+        CMS.
+
+        Address 6 is the one that would have been worse than wrong data:
+        0x86 sets a STICKY out-of-service flag that suppresses the play
+        lockout for the rest of the run, so a single echoed byte would
+        silently disable the C-7 verdict gate.
+
+        The cost of refusing it is losing a genuine hopper-level or
+        attendant-menu event on the one cabinet whose address collides with
+        it. That is the right trade: the event is advisory, and the
+        alternative is a gateway that cannot tell a dead link from a
+        working one. A real code is still readable the moment it arrives on
+        a cabinet at any other address, and the link's health is
+        established by long polls, which carry CRCs and cannot be faked
+        this way.
+        """
         response = self.transport.general_poll(self.address, timeout=self.timeout)
-        return response[0]
+        code = response[0]
+        if code == (self.address | 0x80):
+            raise SASLoopbackError(
+                bytes([self.address | 0x80]), response,
+                f"a general poll to address {self.address} returned "
+                f"0x{code:02X}, which is the byte this host just sent, the "
+                f"NACK for address {self.address}, and an assigned Table "
+                f"A-1 code -- one byte cannot say which")
+        return code
 
     # -- Enable/disable (Table 7.4a/7.4b) -----------------------------------
     # Only the two commands this project actually wants to send remotely
