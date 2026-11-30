@@ -3196,8 +3196,13 @@ def cmd_commission(args) -> int:
     print(f"    HMAC key:  {key}")
     print("=" * 66)
     print()
-    print("Run this ON THE GATEWAY, in the repository directory (one line).")
-    print("It will ask for the key above; nothing is echoed as you type.")
+    print("Run this ON THE GATEWAY. It will ask for the key above;")
+    print("nothing is echoed as you type.")
+    print()
+    print("The `cd` is part of the command, not advice. `python3 -m")
+    print("gateway.client` only resolves from the repository directory --")
+    print("run it anywhere else and python answers \"No module named")
+    print("'gateway'\", which says nothing about directories.")
     print()
     print("REPLACE /PATH/TO/POLLER.sqlite3 with the SAME database your")
     print("poller writes to -- the path after --db in")
@@ -3227,6 +3232,19 @@ def cmd_commission(args) -> int:
     # quote, no glob -- but there is no /PATH directory, so sqlite3 says
     # "unable to open database file" and the technician reads the one
     # sentence that tells them what to substitute.
+    # THE cd IS PRINTED AS PART OF THE COMMAND.
+    #
+    # "in the repository directory" was prose above a command that did not
+    # do it, and on 2026-11-30 the operator ran the command from his home
+    # directory and got:
+    #
+    #   /usr/bin/python3: Error while finding module specification for
+    #   'gateway.client' (ModuleNotFoundError: No module named 'gateway')
+    #
+    # Which names neither the directory nor the fix. An instruction whose
+    # precondition is prose is an instruction with a step missing: put the
+    # step in the command.
+    print("  cd /PATH/TO/NimaSAS        # where the gateway/ directory is")
     print(f"  python3 -m gateway.client commission --db /PATH/TO/POLLER.sqlite3 "
           f"--client-id {args.client_id} --server-host {host} "
           f"--server-port {args.port} "
@@ -3247,6 +3265,7 @@ def cmd_commission(args) -> int:
     print("Then stop any client still running with the OLD key, and start")
     print("one on that same database:")
     print("  pkill -f 'gateway.client run'")
+    print("  cd /PATH/TO/NimaSAS")
     print("  python3 -m gateway.client run --db /PATH/TO/POLLER.sqlite3")
     print()
     print("A client left running from before this recommission still holds")
