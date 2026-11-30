@@ -2633,6 +2633,9 @@ class PollState:
     # retracted when it is. See _retract_misframed_events().
     recent_event_rows: list = field(default_factory=list)
     framing_fault_reported: bool = False
+    # Said once per run, not once per poll: a cabinet in RTE answers every
+    # general poll with its address, and LP 0x0E either takes or it does not.
+    rte_recovery_attempted: bool = False
     multibyte_link_reported: bool = False
     interrogation_pending: float | None = None  # gap seconds, once recovered
     # --rte was asked for, and whether the machine has actually been put into
@@ -6830,6 +6833,57 @@ def _dispatch_exception(
     acted on, because acting on a misread byte is how a gateway resets a
     handpay or stamps a ticket on the strength of noise.
     """
+    # RTE FIRST, BECAUSE IT IS A DIFFERENT FAULT WITH A DIFFERENT FIX.
+    #
+    # A general poll answering with this client's own ADDRESS is not garbage
+    # and not a wire problem: it is the address byte of a Table 12.5 frame,
+    # i.e. real time event mode left on in the cabinet. rte_looks_stuck()
+    # has detected exactly this since 2026-11-02 -- but only inside
+    # recover_stuck_rte(), which runs at STARTUP. A cabinet that enters RTE
+    # mid-run was never recovered.
+    #
+    # And on 2026-11-30 the framing quarantine below made that worse rather
+    # than better. It fired on `0x01 0x01 0x01`, reported "this is a
+    # misframed link ... check the wire", and DISCARDED the polls -- on a
+    # cabinet whose wire was fine and whose mode LP 0x0E would have fixed in
+    # one exchange. Telling an operator to check a healthy wire is the exact
+    # misdiagnosis that cost that day; shipping one in the fix for it is
+    # worse.
+    #
+    # Worse still, discarding general polls discards 0x67 TICKET INSERTED
+    # with them, so ticket-in cannot work while the quarantine holds. That
+    # is a floor-critical path, which is why this branch comes first and
+    # recovers instead of refusing.
+    # isinstance, not `is not None`: a caller may pass a stand-in whose
+    # every attribute answers (the test harness does), and int() on that
+    # raises TypeError from inside the one dispatch every exception passes
+    # through. A diagnostic that raises while recording a fault turns one
+    # problem into two -- the same rule _record_poll_error() is built on.
+    address = getattr(client, "address", None)
+    if not isinstance(address, int):
+        address = None
+    if (state is not None and address is not None
+            and rte_looks_stuck(int(exception_code), address)):
+        if not state.rte_recovery_attempted:
+            state.rte_recovery_attempted = True
+            try:
+                outcome, _probed = recover_stuck_rte(client, address)
+            except Exception as e:  # noqa: BLE001 - never crash the dispatch
+                outcome = (f"the recovery attempt itself failed "
+                           f"({type(e).__name__}: {e})")
+            detail = (
+                f"the general poll answered 0x{int(exception_code):02X}, "
+                f"which is this client's own address: real time event mode "
+                f"is ON in the cabinet and the byte is a Table 12.5 address, "
+                f"NOT a wire fault and NOT an exception. Recovering with "
+                f"LP 0x0E rather than discarding: {outcome}. Nothing from "
+                "this poll is filed or acted on -- a Table 12.5 address byte "
+                "is not an event.")
+            print(f"[{now}] {detail}")
+            _record_poll_error(conn, now, "general_poll",
+                               "RealTimeEventModeStuckMidRun", detail)
+        return
+
     # BEFORE the count, the row, and every action below it. Every code goes
     # through the window including NONE, because a run of clean idle polls is
     # what clears the fault.
@@ -10392,7 +10446,19 @@ def poll_and_log(
     # resetting, deliberately, and this anchor stays with them.
     state.events_window_mono = mono_sweep_end
 
-    note = "history written" if write_history else "history skipped (cadence)"
+    # NAME THE CADENCE, DO NOT JUST CITE IT. "(cadence)" on its own sent the
+    # operator to ask what it meant twice -- 2026-11-30 and earlier -- which
+    # makes the line the problem, not the reader. The number is right here
+    # and costs nothing to print, and "skipped" reads as "a reading was
+    # lost" unless the line says otherwise: the meters on this same line
+    # ARE this cycle's, only the history ROW was skipped.
+    if write_history:
+        note = "history written"
+    else:
+        waited = (0.0 if state.last_history_write is None
+                  else mono_now - state.last_history_write)
+        note = (f"history row skipped -- meters read, --history-interval is "
+                f"{history.interval:g}s and {waited:.0f}s have passed")
     if decreased:
         note += ", meter decrease detected"
     elif anomaly:
