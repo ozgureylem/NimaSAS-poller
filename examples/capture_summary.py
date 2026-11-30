@@ -175,7 +175,17 @@ def summarise(path: Path) -> int:
     print()
 
     games = data.get("games") or []
-    print(f"  games: {len(games)}")
+    if len(games) <= 1:
+        # game 0 is the cabinet-wide total and is recorded for every
+        # snapshot whatever the machine said, so "1" is the floor, not a
+        # reading. Printing a bare 1 beside "answered nothing" read as a
+        # cabinet with one game -- and in survey_store.py the same number
+        # kept the dead-link guard from ever firing.
+        print(f"  games: {len(games)} -- that is game 0 only, which is "
+              "recorded even when nothing answered")
+    else:
+        print(f"  games: {len(games)} (game 0 plus "
+              f"{len(games) - 1} reported by the machine)")
     balances = data.get("balances_cents")
     if balances:
         print("  balances (cents): " + ", ".join(
