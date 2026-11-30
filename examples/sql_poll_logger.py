@@ -294,6 +294,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from saspy.config import connect_from_config, load_config
 from saspy.constants import (
     AFT_TRANSFER_CODE_FULL_ONLY,
+    GENERAL_POLL_EXCEPTIONS,
     HANDPAY_RESET_CODES,
     SIMPLE_METER_WIDTH_BCD,
     AftTransferType,
@@ -901,6 +902,61 @@ def clear_refused_poll(state, poll_name: str) -> None:
     cabinet coming out of a lockup is not news."""
     state.refused_poll_streak.pop(poll_name, None)
     state.refused_poll_reported.discard(poll_name)
+    # Re-arm the multi-byte link fault once enough polls are answering again
+    # that the condition no longer holds. Checked rather than assumed: one
+    # poll recovering out of four does not mean the link carries frames.
+    if not multibyte_link_looks_down(state):
+        state.multibyte_link_reported = False
+
+
+# HOW MANY DISTINCT KNOWN-GOOD LONG POLLS MUST BE FAILING AT ONCE BEFORE
+# "THE CABINET IS REFUSING ONE POLL" BECOMES "THE LINK CANNOT CARRY
+# MULTI-BYTE FRAMES".
+#
+# Two, and the reason is a measurement rather than a feeling. A cabinet in
+# a handpay or jackpot lockup -- the case note_refused_poll() above was
+# written for -- declines the polls that lockup gates, which in practice is
+# one family at a time. A link that has lost the ability to carry multi-byte
+# frames declines EVERY long poll, because none of them fit, while general
+# polls keep answering perfectly: a single byte sent straight after our own
+# transmission always lands.
+#
+# MEASURED 2026-11-30, and this is the fault that made the constant
+# necessary. An unbonded bench gave:
+#
+#     A. plain general poll        30/30
+#     B. sync byte, every gap      30/30
+#     C. 0x54 / 0x1F / 0x0F / 0xA0  0/10 each
+#
+# while the poller logged 709 consecutive meter-poll failures AND NEVER
+# DECLARED THE LINK DOWN -- because note_refused_poll() returned True for
+# each poll separately and said, correctly for one poll and wrongly for all
+# of them, "the link is up; this cabinet is declining one long poll". Eight
+# hours went into the wire on the strength of that sentence.
+#
+# The premise it rests on -- "a link that carries general polls is up" -- is
+# false, and wire_diagnostics.py's own docstring has said so all along: "a
+# bus that passes A and B can still fail every long poll."
+DISTINCT_POLLS_REFUSED_BEFORE_LINK_FAULT = 2
+
+
+def multibyte_link_looks_down(state) -> bool:
+    """Is this the LINK failing on multi-byte frames rather than a cabinet
+    refusing one poll?
+
+    True once DISTINCT_POLLS_REFUSED_BEFORE_LINK_FAULT different known-good
+    long polls are each in a full refusal streak at the same time. One poll
+    refused is a cabinet state; all of them refused, with general polls
+    still answering, is a link that carries single bytes and nothing longer.
+
+    Deliberately reads the same streak counters note_refused_poll() keeps,
+    so there is no second notion of "refused" to drift out of step with the
+    first.
+    """
+    return sum(
+        1 for count in state.refused_poll_streak.values()
+        if count >= REFUSED_POLL_STREAK_BEFORE_NOT_A_LINK_FAULT
+    ) >= DISTINCT_POLLS_REFUSED_BEFORE_LINK_FAULT
 
 
 def _verdict_key(state) -> tuple[str, str, str] | None:
@@ -2569,6 +2625,15 @@ class PollState:
     general_poll_ok_this_cycle: bool = False
     refused_poll_streak: dict = field(default_factory=dict)
     refused_poll_reported: set = field(default_factory=set)
+    # The last few general-poll bytes, and whether the framing fault they
+    # can add up to has been reported. See note_general_poll_code().
+    recent_poll_codes: list = field(default_factory=list)
+    # (exception code, machine_events rowid) for the rows filed recently,
+    # so the ones filed before a framing fault became detectable can be
+    # retracted when it is. See _retract_misframed_events().
+    recent_event_rows: list = field(default_factory=list)
+    framing_fault_reported: bool = False
+    multibyte_link_reported: bool = False
     interrogation_pending: float | None = None  # gap seconds, once recovered
     # --rte was asked for, and whether the machine has actually been put into
     # it. They are not the same thing, and the gap between them is where a
@@ -2929,6 +2994,135 @@ def rte_looks_stuck(code: int, address: int) -> bool:
     """Whether one general-poll byte says the cabinet is still in RTE."""
     return (int(code) == int(address)
             and 0 < int(address) < RTE_STUCK_DETECTABLE_BELOW)
+
+
+# A BURST OF UNASSIGNED CODES IS A FRAMING FAULT, NOT A STREAM OF EVENTS.
+#
+# MEASURED 2026-11-30, on a cold boot of a gateway with no earth bond. Sixty
+# bytes were filed into machine_events as real cabinet events. The complete
+# set of distinct values, in binary:
+#
+#     0x01  00000001     0 leading ones
+#     0x81  10000001     1
+#     0xC1  11000001     2
+#     0xE0  11100000     3
+#     0xF0  11110000     4
+#     0xF8  11111000     5
+#     0xFC  11111100     6
+#     0xFE  11111110     7
+#     0xFF  11111111     8
+#
+# Nine values, each with exactly one more leading 1 bit than the last, and
+# eight of the nine UNASSIGNED in Table A-1. RS-485 idles at mark (logical
+# 1), so this is one UART triggering on an edge and sampling an undriven
+# pair -- a single artefact, not nine events.
+#
+# WHY IT MATTERS MORE THAN A WRONG LOG LINE. machine_events drains to the
+# CMS. 0x81 is assigned ("hopper level low detected") and was filed
+# SEVENTEEN TIMES against a ticket-only cabinet that has no hopper, so the
+# server was told something false about a machine, from a link that could
+# not carry a single long poll. That is the wrong-player-data failure this
+# project exists to remove, arriving through our own front door.
+#
+# WHY THE DETECTOR TRIGGERS ON "UNASSIGNED" AND NOT ON THE BIT PATTERN.
+# A rule shaped like the staircase would be fitted to one night's noise;
+# plenty of legitimate codes have the same few bit transitions. Unassigned
+# codes, by contrast, are the one thing a conforming cabinet never sends:
+# Table A-1 defines 0x00 and then 0x11 upward, so anything it does not list
+# is either a misread byte or a vendor extension this gateway must not
+# invent meaning for. Counting those is enough to catch the artefact, and
+# the QUARANTINE then covers the assigned values caught up in it -- which is
+# how the seventeen 0x81s get stopped without writing 0x81 into a rule.
+#
+# A WINDOW, NOT A STREAK. The burst interleaved assigned and unassigned
+# values, so a consecutive-run counter would have been broken by every
+# 0x81 and never fired.
+FRAMING_FAULT_WINDOW = 8
+UNASSIGNED_CODES_BEFORE_FRAMING_FAULT = 3
+
+
+def code_is_assigned(code: int) -> bool:
+    """Does Table A-1 define this general-poll exception code at all?"""
+    return int(code) in GENERAL_POLL_EXCEPTIONS
+
+
+def note_general_poll_code(state, code: int) -> bool:
+    """Record one general-poll byte; return True while the byte stream must
+    be treated as a framing fault rather than a stream of events.
+
+    Once this returns True the caller must neither FILE the code nor ACT on
+    it. Dropping a real event that happens to fall inside the window is the
+    deliberate trade: on a link this broken the event was never readable,
+    and the operator's own rule applies -- "i prefer false refusal than
+    falsely accepting an outcome unknown". A gateway that acts on a misread
+    byte can reset a handpay or stamp a ticket on the strength of noise.
+
+    Also deliberately does NOT touch the event rate or the drain decision.
+    The 2026-11-30 burst tripped drain priority and changed the poll rate,
+    which is a second-order symptom of the same fault; the fix is to stop
+    feeding drain priority garbage, not to change how it weighs what it is
+    given.
+    """
+    window = state.recent_poll_codes
+    window.append(int(code))
+    del window[:-FRAMING_FAULT_WINDOW]
+    unassigned = sum(1 for c in window if not code_is_assigned(c))
+    if unassigned >= UNASSIGNED_CODES_BEFORE_FRAMING_FAULT:
+        return True
+    # Clear only on a window with NOTHING unassigned in it. A single good
+    # byte among the noise is not a recovery.
+    if unassigned == 0:
+        state.framing_fault_reported = False
+    return False
+
+
+def _retract_misframed_events(conn, state) -> tuple[int, int]:
+    """Delete the machine_events rows filed before the framing fault became
+    detectable. Returns (retracted, already drained to the server).
+
+    WHY THIS IS NECESSARY AND NOT FUSSY. A framing fault cannot be seen
+    from its first byte -- the pattern does not exist yet -- so by the time
+    note_general_poll_code() can say so, UNASSIGNED_CODES_BEFORE_FRAMING_
+    FAULT bytes have already been filed. On 2026-11-30 the second byte of
+    the burst was 0x81, which decodes to a real hopper fault. Stopping the
+    other sixteen and keeping that one would still be telling the server
+    something false about a ticket-only cabinet.
+
+    Scoped to codes still inside the detector's window, so a genuine event
+    from before the burst is not swept up with it. A real event that falls
+    INSIDE the window is retracted, deliberately: on a link this misframed
+    its bytes are not trustworthy either, and that is the same call the
+    quarantine itself makes.
+
+    Rows the drain has already sent carry synced_at, and deleting them here
+    would not unsay anything -- the server has them. They are counted and
+    reported instead, because an operator needs to know the CMS holds rows
+    this gateway has since disowned.
+    """
+    if conn is None or not state.recent_event_rows:
+        return (0, 0)
+    suspect = set(state.recent_poll_codes)
+    ids = [rowid for code, rowid in state.recent_event_rows if code in suspect]
+    if not ids:
+        return (0, 0)
+    marks = ",".join("?" * len(ids))
+    try:
+        drained = conn.execute(
+            f"SELECT COUNT(*) FROM machine_events WHERE id IN ({marks}) "
+            "AND synced_at IS NOT NULL", ids).fetchone()[0]
+        cur = conn.execute(
+            f"DELETE FROM machine_events WHERE id IN ({marks}) "
+            "AND synced_at IS NULL", ids)
+        retracted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    except sqlite3.Error:
+        return (0, 0)
+    state.recent_event_rows = [
+        (code, rowid) for code, rowid in state.recent_event_rows
+        if rowid not in set(ids)]
+    # The headroom numerator must lose them too, or drain priority still
+    # weighs events this gateway has disowned.
+    state.events_this_cycle = max(0, state.events_this_cycle - retracted)
+    return (retracted, drained)
 
 
 # HOW MANY CONSECUTIVE STARTS MAY FIND THE FRAMING STUCK BEFORE IT IS
@@ -6627,7 +6821,48 @@ def _dispatch_exception(
     A failure log without the machine's own state beside it cannot be read.
     Recording the rest costs one row per event and turns "the loop stalled,
     investigate" into "the door was open".
+
+    THE ONE EXCEPTION TO "EVERY EXCEPTION IS RECORDED" is a byte stream that
+    is not exceptions at all. See note_general_poll_code(): a window holding
+    UNASSIGNED_CODES_BEFORE_FRAMING_FAULT unassigned codes is a misframed
+    link, and on 2026-11-30 sixty such bytes were filed as events and
+    drained to the CMS. Nothing in that window is filed and nothing in it is
+    acted on, because acting on a misread byte is how a gateway resets a
+    handpay or stamps a ticket on the strength of noise.
     """
+    # BEFORE the count, the row, and every action below it. Every code goes
+    # through the window including NONE, because a run of clean idle polls is
+    # what clears the fault.
+    if state is not None and note_general_poll_code(state, int(exception_code)):
+        if not state.framing_fault_reported:
+            state.framing_fault_reported = True
+            seen = " ".join(f"0x{c:02X}" for c in state.recent_poll_codes)
+            retracted, drained = _retract_misframed_events(conn, state)
+            undone = ""
+            if retracted:
+                undone = (
+                    f" RETRACTED {retracted} row(s) already filed from this "
+                    "window, before the pattern was detectable -- on "
+                    "2026-11-30 one of them was 0x81, which decodes as a "
+                    "hopper fault on a cabinet with no hopper.")
+            if drained:
+                undone += (
+                    f" {drained} row(s) from this window had ALREADY been "
+                    "sent to the server and cannot be unsaid from here; the "
+                    "CMS holds events this gateway has since disowned.")
+            detail = (
+                "the general poll is returning UNASSIGNED exception codes "
+                f"({seen}). Table A-1 defines 0x00 and then 0x11 upward, so a "
+                "conforming cabinet cannot send these: this is a misframed "
+                "link, not a stream of events. DISCARDING these polls instead "
+                "of recording them -- they would otherwise reach the server as "
+                "real machine events. Nothing here is acted on either. Check "
+                "the wire: run wire_diagnostics with the SAS cable UNPLUGGED "
+                "first, and every count must read zero." + undone)
+            print(f"[{now}] {detail}")
+            _record_poll_error(conn, now, "general_poll", "FramingFault", detail)
+        return
+
     if exception_code != ExceptionCode.NONE:
         if state is not None:
             # The numerator for the headroom figure below. Counted here
@@ -6650,13 +6885,19 @@ def _dispatch_exception(
             # clear it with.
             if int(exception_code) == ATTENDANT_OUT_OF_SERVICE_EXCEPTION:
                 state.attendant_out_of_service = True
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO machine_events (occurred_at, exception_code, description, "
             "source, rte_fields) VALUES (?, ?, ?, ?, ?)",
             (now, int(exception_code), describe_exception(int(exception_code)), source,
              json.dumps(fields, sort_keys=True) if fields else None),
         )
         _safe_commit(conn, now)
+        # Remembered only so a framing fault detected a byte or two later
+        # can retract it; see _retract_misframed_events().
+        if state is not None and cur.lastrowid is not None:
+            state.recent_event_rows.append(
+                (int(exception_code), int(cur.lastrowid)))
+            del state.recent_event_rows[:-FRAMING_FAULT_WINDOW]
 
     # A meter-reset announcement is noted for maintain_epoch() rather than
     # acted on here: this runs inside the general poll, before the cycle's
@@ -9343,7 +9584,38 @@ def poll_and_log(
                       and not isinstance(failure.original, SASPreempted)
                       and METER_SUPPORT.is_known_good(failure.poll_name))
         refusing = note_refused_poll(state, failure.poll_name, known_good)
-        if refusing:
+        if refusing and multibyte_link_looks_down(state):
+            # EVERY long poll is being refused, not one. That is not a
+            # cabinet state, it is a link that carries single bytes and
+            # nothing longer -- so the gap clock MUST start, exactly as it
+            # would for a dead link, and a recovery must re-read identity.
+            #
+            # This branch exists because its absence cost eight hours on
+            # 2026-11-30: the poller sat through 709 consecutive meter-poll
+            # failures printing "the link is up" because each poll was
+            # judged on its own. See DISTINCT_POLLS_REFUSED_BEFORE_LINK_FAULT.
+            if not state.multibyte_link_reported:
+                state.multibyte_link_reported = True
+                in_streak = sorted(
+                    name for name, count in state.refused_poll_streak.items()
+                    if count >= REFUSED_POLL_STREAK_BEFORE_NOT_A_LINK_FAULT)
+                detail = (
+                    f"{len(in_streak)} DIFFERENT known-good long polls are "
+                    f"all being refused while general polls keep answering "
+                    f"({', '.join(in_streak)}). One poll refused is a cabinet "
+                    "in a lockup; all of them refused is a LINK THAT CANNOT "
+                    "CARRY MULTI-BYTE FRAMES. Treating this as the link "
+                    "going down: the gap clock starts here and a recovery "
+                    "re-reads identity. A bus that passes general polls can "
+                    "still fail every long poll -- check the wire, not the "
+                    "cabinet, and run wire_diagnostics with the SAS cable "
+                    "UNPLUGGED first: every count must read zero.")
+                print(f"[{now}] {detail}")
+                _record_poll_error(conn, now, failure.poll_name,
+                                   "MultiByteFramesNotCarried", detail)
+            if state.gap_started_mono is None:
+                state.gap_started_mono = mono_now
+        elif refusing:
             # SAID ONCE, not fifteen times a minute. The condition can last
             # as long as an attendant takes to arrive.
             if failure.poll_name not in state.refused_poll_reported:
