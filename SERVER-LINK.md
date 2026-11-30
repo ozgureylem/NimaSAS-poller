@@ -116,6 +116,29 @@ Windows Firewall blocks inbound connections by default. In an
 netsh advfirewall firewall add rule name="NimaSAS gateway service" dir=in action=allow protocol=TCP localport=5020 remoteip=192.168.1.60
 ```
 
+**This step is already written down and still cost an evening on
+2026-11-30**, so here is what skipping it looks like from the gateway —
+because nothing about it points at a firewall:
+
+```
+link down: TimeoutError: timed out; retrying in 15s
+```
+
+for ever, with the backoff climbing 1s, 2s, 4s, 8s, 15s, which reads as
+intermittent rather than absolute. There is no authentication error and
+no refused connection, because a blocked port is silence, not a refusal.
+Settle it from the gateway in one line before suspecting anything else
+— it needs no tools and no client:
+
+```
+timeout 3 bash -c 'cat < /dev/null > /dev/tcp/192.168.1.50/5020' && echo OPEN || echo unreachable
+```
+
+`unreachable` while the service window says it is listening means the
+firewall or a subnet mismatch, in that order of likelihood. Compare
+`ip -4 addr show` on the gateway with the laptop's IPv4 address: on the
+same `/24` it is the firewall.
+
 Then:
 
 ```
@@ -140,17 +163,32 @@ cable.
 ## 2. The gateway
 
 Update the checkout, then run the line the laptop printed, **with
-`POLLER_DB.sqlite3` replaced by the database file the poller writes**:
+`/PATH/TO/POLLER.sqlite3` replaced by the database file the poller
+writes**:
 
 ```
-python3 -m gateway.client commission --db POLLER_DB.sqlite3 --client-id LAB-001 --server-host 192.168.1.50 --server-port 5020 --hmac-key ... --server-public-key ...
+cd /PATH/TO/NimaSAS
+python3 -m gateway.client commission --db /PATH/TO/POLLER.sqlite3 --client-id LAB-001 --server-host 192.168.1.50 --server-port 5020 --server-public-key ...
 ```
 
-The server cannot know that path, so it prints a placeholder rather than
-a guess. **The client and the poller must be on the same file.** On two
-different files the client still connects, fills a pool and drains — and
-never sees a ticket-in question, so every ticket is refused after the
-timeout with nothing visibly wrong.
+**There is no `--hmac-key` flag.** The command stops and asks for the
+key, and does not echo it as you type — §10.5 has the technician enter
+the key on the device. A key passed as an argument is readable by every
+user on that box through `ps` and is kept in shell history for ever.
+For automation, `--hmac-key-file` and `--hmac-key-stdin` take it from a
+file or a pipe.
+
+**The `cd` is part of the command.** `python3 -m gateway.client` only
+resolves from the repository directory; run it anywhere else and python
+answers `No module named 'gateway'`, which names neither the directory
+nor the fix.
+
+The server cannot know the database path, so it prints a placeholder
+rather than a guess — and the placeholder is deliberately one that
+cannot work if pasted unedited. **The client and the poller must be on
+the same file.** On two different files the client still connects, fills
+a pool and drains — and never sees a ticket-in question, so every ticket
+is refused after the timeout with nothing visibly wrong.
 
 It writes `<database name>.linkkey.json` beside the database, mode `0600`.
 
