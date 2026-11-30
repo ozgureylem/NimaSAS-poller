@@ -16,6 +16,7 @@ while it is polling, or on a copy anywhere else.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import sys
 from pathlib import Path
@@ -25,9 +26,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from sql_poll_logger import TABLE_C7_EXTENDED_CODES  # noqa: E402
 
+# HOW OLD A CAPTURE MAY BE BEFORE ITS AGE IS SHOUTED RATHER THAN PRINTED.
+#
+# 2026-11-30: this tool was pointed at a gateway's captures/ directory to
+# read a survey taken minutes earlier, and quietly summarised one from
+# FOUR WEEKS BEFORE -- because the survey had written its file relative to
+# the directory it was launched from, and the newest file here was the old
+# baseline. The summary was a perfectly good report of the wrong day, and
+# the operator caught it only because the machine's own clock reading
+# (11012026) was not today's date.
+#
+# A tool that cannot tell you its evidence is stale is the same fault as a
+# link that cannot tell you it is echoing. Two hours, because a survey
+# takes minutes and an argument about one takes longer.
+STALE_AFTER_HOURS = 2.0
+
 IDENTITY_FIELDS = ("asset_number", "serial_number", "sas_version", "game_id",
                    "additional_id", "games_implemented", "denomination_code",
                    "max_bet", "machine_date", "machine_time")
+
+
+def _age_hours(taken: str | None) -> float | None:
+    if not taken:
+        return None
+    try:
+        when = dt.datetime.fromisoformat(taken)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return (dt.datetime.now(dt.timezone.utc) - when).total_seconds() / 3600.0
+
+
+def _age_text(hours: float) -> str:
+    if hours < 1:
+        return f"{hours * 60:.0f} minute(s)"
+    if hours < 48:
+        return f"{hours:.1f} hour(s)"
+    return f"{hours / 24:.1f} day(s)"
 
 
 def newest(directory: Path) -> Path | None:
@@ -48,7 +84,27 @@ def summarise(path: Path) -> int:
     note = data.get("note")
     if note:
         print(f"  note: {note}")
-    print(f"  taken: {data.get('taken_at_utc')}")
+
+    taken = data.get("taken_at_utc")
+    age_hours = _age_hours(taken)
+    if age_hours is None:
+        print(f"  taken: {taken}")
+    elif age_hours >= STALE_AFTER_HOURS:
+        print(f"  *** TAKEN {_age_text(age_hours)} AGO: {taken} ***")
+        print("  *** THIS IS NOT A RECENT SURVEY. If you just ran one, it "
+              "wrote its")
+        print("  *** file somewhere else -- meter_snapshot.py writes to "
+              "captures/")
+        print("  *** RELATIVE TO THE DIRECTORY YOU LAUNCHED IT FROM. Try:")
+        print("  ***     find ~ -path '*captures*' -name '*.json' -newermt "
+              "today")
+    else:
+        print(f"  taken: {taken} ({_age_text(age_hours)} ago)")
+
+    machine_date = (data.get("identity") or {}).get("machine_date")
+    if machine_date:
+        print(f"  the MACHINE's own clock said: {machine_date} "
+              "(MMDDYYYY -- check it against the day you expect)")
     g = data.get("gateway") or {}
     print(f"  gateway: {g.get('port')} @ {g.get('baud')}, address "
           f"{g.get('sas_address')}, commit {g.get('repo_commit')}")
