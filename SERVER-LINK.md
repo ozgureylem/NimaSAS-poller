@@ -240,10 +240,13 @@ arrives under the same `client_id`. The server keeps them apart by
 **machine epoch**: the poller's own record of each cabinet it found
 itself on, with the SAS serial number and asset number it read there.
 
-Nothing needs doing on the gateway when you move it. The poller notices
-the new identity when it re-interrogates the cabinet and opens a new
-machine epoch; the client sends that with its next drain and names the
-current machine in every heartbeat. On the laptop:
+**Moving a gateway now needs it commissioned again (§2.7).** Since
+2026-11-30 a gateway that turns up on a different cabinet has its key
+removed. The poller still notices the new identity when it
+re-interrogates the cabinet and opens a new machine epoch, and that
+epoch is exactly what tells the server; once the gateway has been
+commissioned again, the client sends the epoch with its next drain and
+names the current machine in every heartbeat. On the laptop:
 
 ```
 python -m gateway.service machines
@@ -280,9 +283,9 @@ Three things to know:
   old machine.
 - **The validation pool moves with the gateway.** Numbers issued to
   `LAB-001` print at whichever cabinet it is plugged into. Each ticket
-  records where, and a `machine_changed` alert marks each move. On a floor
-  a move is an unassign-then-assign with a fresh key (§10.5); the lab
-  shortcut is deliberate and is not that.
+  records where, and a `machine_changed` alert marks each move. A move is
+  an unassign-then-assign with a fresh key (§10.5). The lab used to skip
+  that; since 2026-11-30 the server enforces it (§2.7).
 
 ### 2.4 A server restored from a backup
 
@@ -418,6 +421,83 @@ builds the command line itself from fixed parts. Pruning still deletes
 only rows the server has acknowledged and whose retention has passed
 **since that acknowledgement**, so a request cannot remove anything the
 timer would not have removed.
+
+### 2.7 Moving a gateway, and two gateways on one cabinet
+
+**A gateway is bound to the cabinet it was commissioned onto.** The
+first non-blank serial number it reports under its key is that cabinet.
+If it later reports a different one, the server raises
+`machine_changed`, **removes its key** (`key_revoked`) and closes the
+connection. A known gateway on a new machine may be a stolen one that
+nobody has missed yet.
+
+| What happens | Result |
+|---|---|
+| RAM clear; the serial reads blank for a while | nothing: a blank serial is never evidence |
+| The same serial is entered again after a clear | nothing |
+| A **different** serial after a clear | key removed: it cannot be told from a gateway carried elsewhere during the blank |
+| The asset number is changed on the same cabinet | nothing: the serial is what binds |
+| The gateway's database is rebuilt, same cabinet | `gateway_database_changed`, key kept |
+| The gateway reports a new cabinet but calls it a RAM clear | key removed: the server compares serials itself and does not take the gateway's word for the reason |
+
+To move a gateway on purpose, or to swap two, commission each one again
+after it is on its new cabinet:
+
+```
+python -m gateway.service --db <stand-in db> commission LAB-001 --server-host <this server>
+```
+
+and run the line it prints on that gateway. Commissioning forgets the
+old binding, so the gateway is bound to whichever cabinet it reports
+next. Its records, and the tickets it printed at the old cabinet, are
+untouched. Until then it prints tickets from its pool but has no server,
+so ticket-in is refused.
+
+One limit: the server learns of the move from a heartbeat, and those
+come every 15 seconds. A gateway moved and reconnected can be served for
+up to that long before it is expelled.
+
+A dead gateway is replaced by commissioning the **same ID** again. That
+mints a new key, the old one stops working at once, and the new gateway
+is sent a fresh pool on first contact. Tickets the old gateway printed
+but had not yet reported are recovered from the machine: reading the
+cabinet's own ticket history is among the first things a poller does.
+
+Two gateways on one cabinet at the same time is the one thing that is
+never tolerated:
+
+| Alert | Meaning |
+|---|---|
+| `machine_claimed_twice` | two **connected** gateways each report a machine that is **answering**, with the same serial number |
+| `key_revoked` | one per gateway: its key was removed |
+
+A cabinet has one host on its SAS line, so this is never a swap in
+progress: one of the two is not on the machine it names. Both hold a
+valid key, so it is a cloned or stolen gateway or a replayed identity.
+
+**Both keys are removed immediately and both connections are closed.**
+The server cannot tell which of the two is honest, so it keeps neither.
+Nothing either one sends is accepted afterwards. `status` shows
+`!! KEY REMOVED` with the reason on each.
+
+To bring the right one back: find which gateway is physically on that
+cabinet, commission its ID again on the server, and run the printed
+line on that gateway. The other stays without a key. Every record
+either gateway ever sent is kept.
+
+What this costs, knowingly: the gateway on the real cabinet has no
+server until a person commissions it again. It goes on printing tickets
+from its pool; ticket-in, which the server authorises, is refused
+meanwhile. One stolen key can therefore take one honest gateway offline
+with it, once, since the stolen key dies in the same act.
+
+Two things keep an ordinary swap from triggering it. A gateway that has
+been unplugged still *names* its old cabinet, but its machine is no
+longer answering, so it claims nothing. And a cleared cabinet reporting
+a blank or all-zero serial claims nothing either, or every cleared
+cabinet would be "the same machine". Two real cabinets that share a
+serial number **would** trigger it, every time; there is no exception
+list yet.
 
 ## 3. A test, with the prediction written down first
 
