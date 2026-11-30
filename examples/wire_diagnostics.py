@@ -77,6 +77,19 @@ def main() -> int:
         return 2
     except Exception as e:  # noqa: BLE001
         print(f"\nCould not open {args.port}: {e}", file=sys.stderr)
+        # NAME THE FIX, NOT JUST THE FAILURE. 2026-11-30: the operator ran
+        # this with `ttyS0` and got "No such file or directory: 'ttyS0'",
+        # which is true and tells him nothing. Every other tool here takes
+        # the same argument, so the mistake is one anybody makes once.
+        bare = str(args.port)
+        if "/" not in bare and Path(f"/dev/{bare}").exists():
+            print(f"Did you mean /dev/{bare}? This takes the full device "
+                  "path, not the device name.", file=sys.stderr)
+        elif "/" not in bare:
+            print("This takes the full device path, e.g. /dev/ttyS0 or "
+                  "/dev/ttyUSB0 -- not the bare device name. The port your "
+                  "poller uses is the `port` line in its gateway.ini.",
+                  file=sys.stderr)
         return 2
 
     # wake_byte=None so section A is a genuine control. SASTransport sends a
