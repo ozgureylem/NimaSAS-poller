@@ -66,13 +66,46 @@ def _age_text(hours: float) -> str:
     return f"{hours / 24:.1f} day(s)"
 
 
+def is_meter_capture(path: Path) -> bool:
+    """Is this file a meter snapshot at all?
+
+    survey/ holds MIXED content: meter captures, cabinet-NN-screens-*.json
+    label files recorded by hand off a machine's own display, and FINDINGS
+    markdown. Picking the alphabetically-last *.json and summarising it got
+    a screens file reported as "THE CABINET ANSWERED NOTHING" on
+    2026-11-30 -- a confident, alarming, entirely wrong answer about a file
+    that was never a capture.
+    """
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and "meters_raw" in data
+
+
 def newest(directory: Path) -> Path | None:
-    files = sorted(directory.glob("*.json"))
-    return files[-1] if files else None
+    """The newest METER capture, skipping everything that is not one."""
+    for path in sorted(directory.glob("*.json"), reverse=True):
+        if is_meter_capture(path):
+            return path
+    return None
 
 
 def summarise(path: Path) -> int:
     data = json.loads(path.read_text())
+    if "meters_raw" not in data:
+        # Refuse by name rather than reporting zero meters. A screen-label
+        # file has no meters because it is not a meter file, and saying
+        # "answered nothing" about it is a false alarm about a cabinet.
+        print(f"{path.name} is NOT a meter snapshot -- it has no "
+              "'meters_raw'.")
+        keys = ", ".join(sorted(data)[:6]) if isinstance(data, dict) else "?"
+        print(f"  what it does have: {keys}")
+        print("  survey/ mixes meter captures with cabinet-NN-screens-*.json "
+              "label files")
+        print("  and FINDINGS notes. Pass a capture, or let --dir pick the "
+              "newest one.")
+        return 2
     raw = data.get("meters_raw") or {}
     answered = {k: v for k, v in raw.items() if v is not None}
     c7_keys = {f"{code:04X}" for code in TABLE_C7_EXTENDED_CODES}
@@ -92,12 +125,17 @@ def summarise(path: Path) -> int:
     elif age_hours >= STALE_AFTER_HOURS:
         print(f"  *** TAKEN {_age_text(age_hours)} AGO: {taken} ***")
         print("  *** THIS IS NOT A RECENT SURVEY. If you just ran one, it "
-              "wrote its")
-        print("  *** file somewhere else -- meter_snapshot.py writes to "
-              "captures/")
-        print("  *** RELATIVE TO THE DIRECTORY YOU LAUNCHED IT FROM. Try:")
-        print("  ***     find ~ -path '*captures*' -name '*.json' -newermt "
-              "today")
+              "wrote its file")
+        print("  *** SOMEWHERE ELSE. There are two places, and they are not "
+              "the same:")
+        print("  ***   deploy/floor-survey.sh  -> /home/nima-sas/survey "
+              "(its --dir)")
+        print("  ***   meter_snapshot.py by hand -> captures/ RELATIVE TO "
+              "YOUR SHELL'S CWD")
+        print("  *** So searching only for '*captures*' misses every floor "
+              "survey. Try:")
+        print("  ***     sudo find / -xdev -name '*.json' -newermt today "
+              "2>/dev/null | grep -Ei 'survey|capture'")
     else:
         print(f"  taken: {taken} ({_age_text(age_hours)} ago)")
 
@@ -173,7 +211,15 @@ def main(argv=None) -> int:
             return 2
         path = newest(directory)
         if path is None:
-            print(f"No captures in {directory}/.", file=sys.stderr)
+            others = len(list(directory.glob("*.json")))
+            print(f"No meter captures in {directory}/.", file=sys.stderr)
+            if others:
+                print(f"  ({others} .json file(s) there, none of them a "
+                      "meter snapshot -- screen labels and notes live here "
+                      "too)", file=sys.stderr)
+            print("  The floor survey writes to /home/nima-sas/survey by "
+                  "default (deploy/floor-survey.sh), NOT to captures/.",
+                  file=sys.stderr)
             return 2
     return summarise(path)
 
