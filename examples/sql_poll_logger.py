@@ -10389,9 +10389,22 @@ def build_parser() -> argparse.ArgumentParser:
         "interlock.",
     )
     parser.add_argument(
+        "--no-disable-gaming-until-c7-verdict",
+        dest="disable_gaming_until_c7_verdict",
+        action="store_false",
+        help="do NOT lock a cabinet out of play while the Table C-7 "
+             "question is open. The gateway then uses the LP 0x2F fallback "
+             "and waits for a quiet cycle to coincide with a full sweep, "
+             "which on a played cabinet can be days. For measuring what the "
+             "lockout is worth, not for a floor gateway.",
+    )
+    parser.add_argument(
         "--disable-gaming-until-c7-verdict",
+        dest="disable_gaming_until_c7_verdict",
         action="store_true",
-        help="on a NEW EPOCH -- a new cabinet, a RAM clear, a machine "
+        default=True,
+        help="ON BY DEFAULT since 2026-11-30. "
+             "On a NEW EPOCH -- a new cabinet, a RAM clear, a machine "
         "change -- lock the cabinet out of play (LP 0x01) until the Table "
         "C-7 question is answered, then give play back (LP 0x02). The gate "
         "is a DECIDED question, not a positive answer: C-7 verified, C-7 "
@@ -10400,8 +10413,39 @@ def build_parser() -> argparse.ArgumentParser:
         "§7.4.1 a disabled machine still allows CASH-OUT and "
         "change/attendant, and an active one finishes its current game "
         "first, so no player's credits are trapped. Never fires on an "
-        "ordinary comms-restored interrogation. Off by default: remotely "
-        "disabling a gaming machine is opted into, never inherited.",
+        "ordinary comms-restored interrogation. "
+        #
+        # THE DEFAULT FLIPPED ON 2026-11-30, AND THE OLD TEXT SAID THE
+        # OPPOSITE: "Off by default: remotely disabling a gaming machine is
+        # opted into, never inherited."
+        #
+        # Operator: "c7 verdict is important, it must be on all the
+        # gateways and default on" -- said after watching GW-002 run for
+        # half an hour on a cabinet whose C-7 has been proven eleven times,
+        # reaching no verdict at all because the flag was absent from a
+        # freshly written gateway.ini and the quiet cycle never came.
+        #
+        # The old default was a real principle and it is not being
+        # discarded lightly. What changed is that every argument for it has
+        # been answered by measurement:
+        #
+        #   a verified cabinet is now dark for 0.8s, not 47s (§18l);
+        #   §7.4.1 leaves cash-out and change/attendant working throughout;
+        #   the bound is 120s and release_orphaned_lockout() clears a
+        #     lockout left by a process that died holding one;
+        #   the teardown gives play back on SIGTERM;
+        #   and since this morning the gate refuses to fire at all on a
+        #     cabinet that has not answered a long poll, so an LP 0x01 is
+        #     never sent into silence.
+        #
+        # Against that: a gateway WITHOUT the gate reaches no verdict on a
+        # played cabinet, runs the LP 0x2F fallback for ever, and reads the
+        # money through a source nothing has cross-checked. That is the
+        # failure this project exists to remove, and it was the default.
+        "ON by default: a gateway that cannot answer the C-7 question is "
+        "reading money through an unchecked source, which is worse than a "
+        "cabinet that is briefly unplayable. --no-disable-gaming-until-"
+        "c7-verdict turns it off.",
     )
     parser.add_argument(
         "--c7-verdict-timeout-seconds",
