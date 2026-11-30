@@ -110,6 +110,50 @@ grep -n "/home/nimasas\|User=nimasas" deploy/*.service
 | `nimasas-gateway-client.service` | 5 |
 | `nimasas-db-maintain.service` | 6 |
 
+**Or do not edit them at all.** `deploy/install_gateway.py` makes those
+twenty edits itself, for a layout that keeps code, data and
+configuration apart — which is the layout of the master image gateways
+are cloned from:
+
+| | |
+|---|---|
+| code | `/opt/nimasas/releases/<version>/`, with `/opt/nimasas/current` pointing at the active one |
+| database and `gateway.ini` | `/var/lib/nimasas/poller/` |
+| account | the owner of that directory, or whoever ran `sudo` |
+
+Clone anywhere, then install from the clone:
+
+```bash
+git clone --depth 1 https://github.com/ozgureylem/NimaSAS-poller.git ~/nimasas-src
+sudo python3 ~/nimasas-src/deploy/install_gateway.py install
+python3 /opt/nimasas/current/deploy/install_gateway.py status
+```
+
+It copies the clone into a new release folder, switches `current` to it,
+and writes the poller, gateway-client and maintenance units with their
+paths and account already rewritten. It stops, changing nothing, if a
+unit line still names a home directory after rewriting. **It enables and
+starts nothing**: it prints the commissioning lines to run next, and a
+machine with no `gateway.ini` should not be polling. The previous
+release stays on disk.
+
+Before taking an image of a machine for cloning, strip what must differ
+between two gateways. Without `--yes` this only lists what it would
+remove:
+
+```bash
+sudo python3 /opt/nimasas/current/deploy/install_gateway.py seal
+sudo python3 /opt/nimasas/current/deploy/install_gateway.py seal --yes
+sudo poweroff
+```
+
+That removes the database, `gateway.ini`, the SSH host keys, the
+first-boot marker and shell history, empties `/etc/machine-id` and
+disables the three units. Take the image **before the machine boots
+again**: the first boot makes new host keys and a new machine id, and an
+image taken afterwards hands the same ones to every clone. Two gateways
+with one database are one gateway to the server.
+
 **`ExecStartPre` is why an undercount is not a tidiness problem.** It
 begins with `-`, which tells systemd to **ignore its failure**. A wrong
 path there means the real time event pre-clear silently never runs, and

@@ -415,7 +415,14 @@ def open_db(path: str) -> sqlite3.Connection:
             ("gateways", ("machine_json TEXT",
                           "last_queue_depth INTEGER",
                           "last_money_depth INTEGER",
-                          "last_depth_at TEXT"))):
+                          "last_depth_at TEXT")),
+            ("gateways", ("revoked_at TEXT", "revoked_reason TEXT")),
+            # The cabinet this gateway was commissioned onto: the last
+            # non-blank serial it reported since its key was minted.
+            ("gateways", ("bound_serial TEXT",)),
+            # One move, authorised by a person at the server, until this
+            # time. See Service.take_move_authorisation.
+            ("gateways", ("move_allowed_until TEXT",))):
         have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         for column in columns:
             if column.split()[0] not in have:
@@ -424,6 +431,33 @@ def open_db(path: str) -> sqlite3.Connection:
                     _backfill_redeemed_at(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ingest_epoch "
                  "ON ingest (db_instance_id, epoch_id, table_name)")
+    # THE MACHINES ON THIS FLOOR (2026-11-30). Its own table, and written
+    # only by acts a person stands behind: a gateway's first report after
+    # being commissioned, a move authorised with `expect-move`, or
+    # `known-machines --add`. NEVER derived from machine_epochs at run
+    # time: those arrive in event batches from the gateway itself, so a
+    # stolen gateway on a strange cabinet could make the cabinet "known"
+    # simply by reporting it, a few seconds before the heartbeat that
+    # ought to cost it its key.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS known_machines ("
+        "serial_number TEXT PRIMARY KEY, first_known_at TEXT NOT NULL, "
+        "how TEXT NOT NULL, client_id TEXT)")
+    if conn.execute("SELECT 1 FROM known_machines LIMIT 1").fetchone() is None:
+        # Once, for a database that predates the table: every cabinet a
+        # gateway has already been on was put there by the people running
+        # this floor. After this the table is never empty again unless
+        # the floor is.
+        now = utc_now()
+        for serial, client_id in conn.execute(
+                "SELECT serial_number, MIN(client_id) FROM machine_epochs "
+                "WHERE serial_number IS NOT NULL GROUP BY serial_number"
+        ).fetchall():
+            if serial.strip().strip("0"):
+                conn.execute(
+                    "INSERT OR IGNORE INTO known_machines VALUES (?, ?, ?, ?)",
+                    (serial.strip(), now, "already on record", client_id))
+        conn.commit()
     # A stand-in database created before 2026-11-12 has no pool_size.
     if "pool_size" not in {r[1] for r in conn.execute("PRAGMA table_info(gateways)")}:
         conn.execute("ALTER TABLE gateways ADD COLUMN pool_size INTEGER")
@@ -480,6 +514,12 @@ class Service:
             lambda: datetime.datetime.now(datetime.timezone.utc))
         self.no_used_24h_noted: set[str] = set()
         self.missed_rotation_alerted: dict[str, float] = {}
+        # Two gateways, one cabinet: client_id -> (serial, since on
+        # self.clock, since as text); when each gateway's last heartbeat
+        # came; and when each pair was first SUSPECTED of sharing one.
+        self.claims: dict[str, tuple] = {}
+        self.beat_at: dict[str, float] = {}
+        self.suspected: dict[frozenset, float] = {}
         self.replay_alerted: set[tuple] = set()
         # client_id -> rows this server has committed from it in this run,
         # and for the stall check: (that count when it last moved, when
@@ -513,7 +553,25 @@ class Service:
     def key_for(self, client_id: str) -> bytes | None:
         row = self.conn.execute("SELECT hmac_key FROM gateways WHERE client_id = ?",
                                 (client_id,)).fetchone()
-        return bytes.fromhex(row[0]) if row else None
+        # An EMPTY key is a revoked one. It must read as "no key", never as
+        # the zero-length key, which HMAC accepts and anyone can compute.
+        return bytes.fromhex(row[0]) if row and row[0] else None
+
+    def revoke_key(self, client_id: str, reason: str) -> None:
+        """Remove a gateway's key. Nothing it sends is accepted afterwards,
+        and nothing brings it back but `commission`, which mints a new key
+        a person must carry to the gateway. The row, its pool history and
+        everything it ever sent are kept: this ends a credential, it does
+        not rewrite a record."""
+        self.conn.execute(
+            "UPDATE gateways SET hmac_key = '', revoked_at = ?, "
+            "revoked_reason = ? WHERE client_id = ?",
+            (utc_now(), reason, client_id))
+        self.conn.commit()
+        self.claims.pop(client_id, None)
+        self.alert("key_revoked", f"{reason}. This gateway can no longer "
+                   "connect. `commission` it again to give it a new key.",
+                   client_id)
 
     def rx_floor(self, client_id: str) -> int:
         row = self.conn.execute(
@@ -549,7 +607,13 @@ class Service:
             "INSERT INTO gateways (client_id, hmac_key, commissioned_at) "
             "VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET "
             "hmac_key = excluded.hmac_key, tx_seq = 0, rx_seq_floor = 0, "
-            "commissioned_at = excluded.commissioned_at",
+            "commissioned_at = excluded.commissioned_at, "
+            "revoked_at = NULL, revoked_reason = NULL, "
+            # Commissioning is the act that puts a gateway on a cabinet,
+            # so it forgets the last one. Whatever machine the gateway
+            # reports first with the new key is the one it is bound to.
+            "machine_json = NULL, bound_serial = NULL, "
+            "move_allowed_until = NULL",
             (client_id, key, utc_now()))
         self.conn.commit()
         return key
@@ -579,9 +643,10 @@ class Service:
             return None
         return machine.stay_of(list(self.epochs_of(instance).values()), epoch_id)
 
-    def note_machine(self, client_id: str, reported, instance=None) -> None:
+    def note_machine(self, client_id: str, reported, instance=None) -> bool:
         """Record the epoch a heartbeat names, and say what kind of change
-        it is when the epoch is a new one.
+        it is when the epoch is a new one. True if the gateway was
+        EXPELLED for turning up on a different cabinet.
 
         THE POLLER'S `reason` DECIDES, never a comparison of names. A RAM
         clear blanks the typed-in asset and serial, so "asset 246" followed
@@ -590,44 +655,333 @@ class Service:
         announced a move and filed the cabinet's next accounting under a
         different machine.
 
-        A real move is logged and alerted, not refused: carrying one
-        gateway between cabinets is how the lab works. It is alerted
-        because of what travels with it -- the validation pool. Numbers
-        issued to this client_id now print at another cabinet. On a floor
-        §10.5 makes a move an unassign-then-assign with a fresh key, and
-        this is the line that says one happened without that.
+        A MOVE TO A CABINET THAT IS NOT ON THIS FLOOR REMOVES THE KEY.
+        Until 2026-11-30 any move was alerted and allowed, because
+        carrying one gateway between cabinets is how the lab worked. The
+        operator's rule, settled over that day:
+
+          known gateway, known machine    -> the key stays (and if two
+                                             gateways are then on one
+                                             cabinet, note_claim takes
+                                             both keys)
+          known gateway, UNKNOWN machine  -> the key is removed. "This may
+                                             be a stolen (but not yet
+                                             noticed) gateway; attacker
+                                             faking it as a gateway
+                                             connected to a new egm."
+
+        "Known" is the known_machines table, which only a person's act
+        writes to; see open_db for why it is not read from the epochs.
+
+        A MOVE IS DETECTED BY TWO TESTS, either one enough:
+          * the poller says so -- a new epoch on the same database whose
+            reason is not one of SAME_CABINET;
+          * the SERVER sees it -- a non-blank serial that differs from
+            the last non-blank serial this gateway reported under its
+            present key. This one does not depend on the gateway's word
+            for the reason, so a gateway that reports a new cabinet and
+            calls it a RAM clear is judged all the same.
+        A blank serial settles nothing and is never the evidence: a
+        cleared cabinet reports one. Nor is it ever a known machine.
+
+        `commission` forgets the binding, so the first cabinet a gateway
+        reports under a new key is accepted, whatever it is.
         """
         now_on = machine.clean_epoch(reported)
         if now_on is None:
-            return
+            return False
         before = self.machine_of(client_id)
+        serial = (now_on.get("serial_number") or "").strip()
+        serial = serial if serial.strip("0") else ""
+        bound = (self.conn.execute(
+            "SELECT bound_serial FROM gateways WHERE client_id = ?",
+            (client_id,)).fetchone() or [None])[0]
+        reason = now_on.get("reason")
+        same_epoch = (before is not None and before.get("id") == now_on["id"]
+                      and before.get("db_instance_id") == instance)
+        new_database = (before is not None
+                        and before.get("db_instance_id") != instance)
+        was = machine.describe(before) if before else f"serial {bound}"
+        moved = None
+        if serial and bound and serial != bound:
+            moved = f"serial {bound} -> {serial}"
+        elif (before is not None and not same_epoch and not new_database
+              and reason not in machine.SAME_CABINET):
+            moved = (f"epoch {now_on['id']}, {reason}: {was} -> "
+                     f"{machine.describe(now_on)}")
+
+        # KNOWN GATEWAY, KNOWN MACHINE: the key stays. Operator, later on
+        # 2026-11-30: "If the machine is a machine that was already on the
+        # floor, it's safe to keep the key. It is only when a known gateway
+        # connects to an unknown machine." A technician swapping two
+        # gateways between two cabinets of this floor is the ordinary
+        # case; a gateway reporting a cabinet nobody has ever put on this
+        # floor is the stolen one. (Two gateways on ONE known cabinet is
+        # still note_claim's business, and still costs both their keys.)
+        if moved and serial and self.is_known_machine(serial):
+            bound = None
+            self.alert("machine_changed",
+                       f"now on {machine.describe(now_on)}; was on {was}. "
+                       "That cabinet is already on this floor, so the key is "
+                       "KEPT. Its validation pool moved with it.", client_id)
+        elif moved and self.take_move_authorisation(client_id):
+            # A person at the server said this would happen, so a cabinet
+            # nobody has seen is accepted this once, and is on the floor
+            # from now on. Bound to the new cabinet (or to nothing yet, if
+            # it reads blank).
+            bound = None
+            self.alert("machine_move_authorised",
+                       f"now on {machine.describe(now_on)}; was on {was}. "
+                       "That cabinet was NOT on this floor's list; the move "
+                       "was authorised with `expect-move`, which is now used "
+                       "up. Its validation pool moved with it.", client_id)
+            self.know_machine(serial, "expect-move", client_id)
+        elif moved:
+            self.alert("machine_changed",
+                       f"now on {machine.describe(now_on)}; was on {was}. "
+                       "That cabinet is NOT on this floor's list. Its "
+                       "validation pool moved with it. Commission the "
+                       "gateway again, or authorise the move beforehand with "
+                       "`expect-move`.", client_id)
+            self.revoke_key(client_id, "connected to a cabinet that is not "
+                            f"on this floor's list ({moved})")
+            return True
+        elif serial and not bound:
+            # Its first report under this key: commissioning put it there.
+            self.know_machine(serial, "commissioned", client_id)
+        if serial and serial != bound:
+            self.conn.execute("UPDATE gateways SET bound_serial = ? "
+                              "WHERE client_id = ?", (serial, client_id))
+        elif moved:
+            self.conn.execute("UPDATE gateways SET bound_serial = NULL "
+                              "WHERE client_id = ?", (client_id,))
         stored = dict(now_on, db_instance_id=instance)
         self.conn.execute("UPDATE gateways SET machine_json = ? WHERE client_id = ?",
                           (json.dumps(stored, sort_keys=True), client_id))
         self.conn.commit()
         if before is None:
             log(f"{client_id} is on {machine.describe(now_on)}")
-            return
-        same_epoch = (before.get("id") == now_on["id"]
-                      and before.get("db_instance_id") == instance)
-        if same_epoch:
-            return           # a corrected name on the same epoch: just stored
-        reason = now_on.get("reason")
-        if before.get("db_instance_id") != instance:
+        elif same_epoch or moved:
+            pass             # a corrected name, or already said above
+        elif new_database:
             self.alert("gateway_database_changed",
                        f"reports a different database instance. Its epochs "
                        f"count from the start again; now on "
                        f"{machine.describe(now_on)}.", client_id)
-        elif reason in machine.SAME_CABINET:
+        else:
             log(f"{client_id}: new epoch {now_on['id']} ({reason}) on the same "
                 f"cabinet, now reading {machine.describe(now_on)}")
-        else:
-            self.alert("machine_changed",
-                       f"epoch {now_on['id']} ({reason}): now on "
-                       f"{machine.describe(now_on)}; was on "
-                       f"{machine.describe(before)}. Rows from here belong to "
-                       "the new cabinet. Its validation pool moved with it.",
-                       client_id)
+        return False
+
+    # -- the machines on this floor --
+
+    def is_known_machine(self, serial: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM known_machines WHERE serial_number = ?",
+            ((serial or "").strip(),)).fetchone() is not None
+
+    def know_machine(self, serial, how: str, client_id: str | None = None) -> bool:
+        """Put a cabinet on the floor's list. A blank or all-zero serial
+        is not a cabinet and is never listed: a cleared cabinet reports
+        one, and listing it would make every cleared cabinet "known".
+        True if it was added now."""
+        serial = (serial or "").strip()
+        if not serial.strip("0"):
+            return False
+        added = self.conn.execute(
+            "INSERT OR IGNORE INTO known_machines VALUES (?, ?, ?, ?)",
+            (serial, utc_now(), how, client_id)).rowcount == 1
+        self.conn.commit()
+        return added
+
+    def forget_machine(self, serial: str) -> bool:
+        gone = self.conn.execute(
+            "DELETE FROM known_machines WHERE serial_number = ?",
+            ((serial or "").strip(),)).rowcount == 1
+        self.conn.commit()
+        return gone
+
+    # -- a move a person authorised beforehand --
+
+    def expect_move(self, client_id: str, minutes: float) -> str:
+        """Authorise ONE move for this gateway, within `minutes` from now.
+        Returns when it lapses. Overwrites an earlier authorisation."""
+        until = (self.now_fn() + datetime.timedelta(minutes=minutes)).isoformat()
+        self.conn.execute("UPDATE gateways SET move_allowed_until = ? "
+                          "WHERE client_id = ?", (until, client_id))
+        self.conn.commit()
+        return until
+
+    def cancel_move(self, client_id: str) -> None:
+        self.conn.execute("UPDATE gateways SET move_allowed_until = NULL "
+                          "WHERE client_id = ?", (client_id,))
+        self.conn.commit()
+
+    def move_allowed_until(self, client_id: str):
+        """The lapse time of a live authorisation, or None."""
+        row = self.conn.execute(
+            "SELECT move_allowed_until FROM gateways WHERE client_id = ?",
+            (client_id,)).fetchone()
+        until = machine.parse_time(row[0]) if row else None
+        return until if until is not None and until > self.now_fn() else None
+
+    def take_move_authorisation(self, client_id: str) -> bool:
+        """True, ONCE, if a person authorised a move that has not lapsed.
+
+        Used up by the first move it covers. An authorisation that stayed
+        open would turn "this gateway may move once, now" into "this
+        gateway may be anywhere", which is the stolen-gateway case the key
+        removal exists for. A lapsed one is cleared too, so `status` does
+        not go on showing a permission that no longer holds.
+        """
+        allowed = self.move_allowed_until(client_id) is not None
+        self.cancel_move(client_id)
+        return allowed
+
+    # -- two gateways, one cabinet --
+
+    def live_claim(self, client_id: str) -> str | None:
+        """The serial of the cabinet this gateway says it is polling RIGHT
+        NOW, or None.
+
+        "Right now" is the point. A gateway carried away from a cabinet
+        goes on naming it until its poller reads another one, so the name
+        alone is a stale claim, and two technicians swapping gateways
+        would trip any rule built on it. What cannot be stale is the
+        machine answering: `egm_status.online` is a meter row written in
+        the last few cycles. No answer, no claim.
+
+        A blank or all-zero serial is no claim either. A RAM-cleared
+        cabinet reports one, and every cleared cabinet on a floor would
+        otherwise be "the same machine".
+        """
+        row = self.conn.execute(
+            "SELECT machine_json, last_heartbeat FROM gateways "
+            "WHERE client_id = ?", (client_id,)).fetchone()
+        if not row or not row[0] or not row[1]:
+            return None
+        try:
+            on, beat = json.loads(row[0]), json.loads(row[1])
+        except ValueError:
+            return None
+        serial = (on.get("serial_number") or "").strip()
+        if not serial or not serial.strip("0"):
+            return None
+        if (beat.get("egm_status") or {}).get("online") is not True:
+            return None
+        return serial
+
+    def note_claim(self, client_id: str, connected) -> list[str]:
+        """Expel BOTH gateways when two connected ones poll the same cabinet.
+
+        Operator, 2026-11-29: gateways may be swapped between machines and
+        the system must bend to that -- "the only thing we definitely have
+        to be careful is two gateways announcing (one fake) that are on
+        the same egm. This may be an intruder."
+
+        A cabinet has one host on its SAS line. Two gateways whose
+        machines are both ANSWERING, both giving one serial, is therefore
+        not a swap in progress: one of them is not connected to what it
+        says it is. Both hold a valid key or they would not be here at
+        all, so this is a cloned or stolen gateway, or a replayed
+        identity -- or two cabinets that really do share a serial, which
+        is worth knowing for its own sake.
+
+        BOTH KEYS ARE REMOVED, AT ONCE. Operator, the same day: "two
+        different gateways claiming they are on the same machine is
+        immediate HMAC key removal. Both have to be kicked out the
+        network." The server cannot tell which of the two is honest, and
+        that is the argument FOR expelling both rather than against it:
+        guessing leaves an intruder connected half the time. The alert
+        names which claim is older, for whoever goes to look.
+
+        WHAT THAT COSTS, so nobody is surprised by it: the gateway on the
+        real cabinet loses its server until a person commissions it again.
+        It goes on printing tickets from its pool; ticket-in, which the
+        server authorises, is refused meanwhile. And one stolen key can
+        therefore take one honest gateway down with it -- once, since the
+        stolen key dies in the same act.
+
+        Returns every gateway expelled (empty if none), so the caller can
+        close their connections.
+        """
+        now = self.clock()
+        self.beat_at[client_id] = now
+        mine = self.live_claim(client_id)
+        held = self.claims.get(client_id)
+        if mine is None:
+            self.claims.pop(client_id, None)
+            self._forget_suspicions(client_id)
+            return []
+        if held is None or held[0] != mine:
+            self.claims[client_id] = held = (mine, now, utc_now())
+            self._forget_suspicions(client_id)
+        proven = []
+        for other in connected:
+            pair = frozenset((client_id, other))
+            if other == client_id or self.live_claim(other) != mine:
+                self.suspected.pop(pair, None)
+                continue
+            theirs = self.claims.get(other)
+            if theirs is None or theirs[0] != mine:
+                self.claims[other] = theirs = (mine, now, utc_now())
+            # PROOF, NOT A NAME. `online` stays true for two minutes after
+            # a cable is pulled (EGM_ONLINE_WINDOW_S on the gateway), so a
+            # technician who swaps two gateways briskly has, for a moment,
+            # two gateways "online" on one serial. What an unplugged
+            # gateway cannot do is get an ANSWER. So the conflict is only
+            # suspected until BOTH have had a meter reading from that
+            # cabinet since the moment it was first seen -- typically
+            # within one heartbeat or two. An unplugged gateway never
+            # does, its claim lapses, and nothing happens.
+            started = self.suspected.setdefault(pair, now)
+            if not all(self._answered_since(g, started, now)
+                       for g in (client_id, other)):
+                continue
+            proven.append(other)
+            first, second = ((other, client_id) if theirs[1] <= held[1]
+                             else (client_id, other))
+            since = {client_id: held[2], other: theirs[2]}
+            self.alert(
+                "machine_claimed_twice",
+                f"{first} and {second} are both connected and both report a "
+                f"machine that is ANSWERING with serial {mine}. One cabinet "
+                f"has one host: one of these is not on the machine it names. "
+                f"{first} has claimed it since {since[first]}, {second} since "
+                f"{since[second]} (as far back as this server run saw). BOTH "
+                "KEYS ARE REMOVED and both are disconnected. Find which "
+                "gateway is physically on that cabinet and commission THAT "
+                "one again; leave the other without a key.", second)
+        if not proven:
+            return []
+        expelled = [client_id, *proven]
+        for gateway in expelled:
+            self._forget_suspicions(gateway)
+            self.revoke_key(gateway, f"two gateways on one cabinet (serial "
+                            f"{mine}): {' and '.join(expelled)}")
+        return expelled
+
+    def _forget_suspicions(self, client_id: str) -> None:
+        for pair in [p for p in self.suspected if client_id in p]:
+            del self.suspected[pair]
+
+    def _answered_since(self, client_id: str, started: float, now: float) -> bool:
+        """Has this gateway's machine answered it since `started`?
+
+        From its last heartbeat's `meters_age_s`, aged by how long ago
+        that heartbeat came. A gateway that does not report the figure
+        has proved nothing.
+        """
+        row = self.conn.execute("SELECT last_heartbeat FROM gateways "
+                                "WHERE client_id = ?", (client_id,)).fetchone()
+        try:
+            age = (json.loads(row[0]).get("egm_status") or {}).get("meters_age_s")
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if isinstance(age, bool) or not isinstance(age, (int, float)):
+            return False
+        read_at = self.beat_at.get(client_id, now) - age
+        return read_at > started
 
     def _upsert_epochs(self, instance: str, client_id: str, epochs, now: str) -> dict:
         """Store the epochs a batch carries. Returns {epoch_id: epoch} for
@@ -2342,9 +2696,23 @@ class Connection:
             (json.dumps(payload, sort_keys=True), pool.get("pool_epoch"),
              pool.get("active_batch_uuid"), cid))
         svc.conn.commit()
-        svc.note_machine(cid, payload.get("machine"),
-                         payload.get("db_instance_id"))
+        if svc.note_machine(cid, payload.get("machine"),
+                            payload.get("db_instance_id")):
+            # Its key is gone. End the session that was opened with it
+            # and send it nothing more, a pool least of all.
+            self.writer.close()
+            return
         svc.note_sas_link(cid, payload.get("sas_link"))
+        expelled = svc.note_claim(cid, list(self.server.connections))
+        if expelled:
+            # The keys are already gone; this ends the sessions that were
+            # authenticated with them. Nothing further is sent to either,
+            # this heartbeat's pool decision included.
+            for gateway in expelled:
+                connection = self.server.connections.get(gateway)
+                if connection is not None:
+                    connection.writer.close()
+            return
         svc.note_drain(cid, payload.get("queue_depth"),
                        payload.get("money_depth"))
         decision = svc.pool_decision(cid, pool)
@@ -3782,6 +4150,97 @@ def cmd_replace_pool(args) -> int:
     return 0
 
 
+def cmd_known_machines(args) -> int:
+    """The cabinets on this floor: list them, add one, take one off.
+
+    A gateway that moves to a cabinet on this list keeps its key. A
+    gateway that reports a cabinet NOT on it loses its key. So adding a
+    serial here, before a gateway is carried to a new cabinet, is the
+    third way to make that move safe, beside `commission` and
+    `expect-move` -- and the one to use when a cabinet is new to the
+    floor and several gateways may visit it.
+    """
+    conn = open_db(args.db)
+    service = Service(conn, bytes(32))
+    if args.add:
+        if not args.add.strip().strip("0"):
+            print("A blank or all-zero serial is not a cabinet.", file=sys.stderr)
+            return 2
+        added = service.know_machine(args.add, "added by hand")
+        print(f"{args.add.strip()} " + ("is now on the floor's list."
+              if added else "was already on the list."))
+        return 0
+    if args.remove:
+        if not service.forget_machine(args.remove):
+            print(f"{args.remove.strip()} is not on the list.", file=sys.stderr)
+            return 2
+        print(f"{args.remove.strip()} is off the list. A gateway that is ON "
+              "it now is not disturbed; one that MOVES to it loses its key.")
+        return 0
+    rows = conn.execute(
+        "SELECT serial_number, first_known_at, how, client_id "
+        "FROM known_machines ORDER BY first_known_at, serial_number").fetchall()
+    print("MACHINES ON THIS FLOOR (a gateway moving to one of these keeps "
+          "its key)")
+    if not rows:
+        print("  (none yet: the first cabinet a commissioned gateway reports "
+              "is added)")
+    for serial, when, how, cid in rows:
+        on_it = [g for (g,) in conn.execute(
+            "SELECT client_id FROM gateways WHERE bound_serial = ? "
+            "AND hmac_key <> ''", (serial,))]
+        print(f"  serial {serial}  since {when}  ({how}"
+              + (f", by {cid}" if cid else "") + ")"
+              + (f"  <- {', '.join(on_it)} is on it" if on_it else ""))
+    return 0
+
+
+EXPECT_MOVE_MAX_MINUTES = 240.0
+
+
+def cmd_expect_move(args) -> int:
+    """Authorise one move for one gateway, from the server.
+
+    Since 2026-11-30 a gateway that turns up on a different cabinet loses
+    its key. That is right for a stolen gateway and heavy for a technician
+    swapping two for a diagnostic. This is the person at the server saying
+    beforehand: this one is about to move, and it is us.
+    """
+    conn = open_db(args.db)
+    # No pool is signed here, so the signing key is not read: a move can
+    # be authorised from a copy of the database that does not carry it.
+    service = Service(conn, bytes(32))
+    if service.key_for(args.client_id) is None:
+        print(f"{args.client_id} is not commissioned, or its key has been "
+              "removed. `commission` it; a move cannot be authorised for a "
+              "gateway that has no key.", file=sys.stderr)
+        return 2
+    if args.cancel:
+        service.cancel_move(args.client_id)
+        print(f"withdrawn. {args.client_id} loses its key if it turns up on "
+              "another cabinet.")
+        return 0
+    if not 1 <= args.minutes <= EXPECT_MOVE_MAX_MINUTES:
+        print(f"--minutes is from 1 to {EXPECT_MOVE_MAX_MINUTES:g}.",
+              file=sys.stderr)
+        return 2
+    until = service.expect_move(args.client_id, args.minutes)
+    on = service.machine_of(args.client_id)
+    print(f"{args.client_id} may move ONCE in the next {args.minutes:g} "
+          f"minutes (until {until}).")
+    print(f"It is on {machine.describe(on) if on else 'no machine yet'}. "
+          "This is only needed for a cabinet that is NOT on the floor's "
+          "list (`known-machines`): a move to a listed cabinet keeps the "
+          "key anyway and does not use this up. The first unlisted cabinet "
+          "it reports is accepted, listed, and becomes the one it is bound "
+          "to; another unlisted one after that removes its key.")
+    print("Swapping two gateways needs this for BOTH. Nothing is needed on "
+          "the gateway. The move is recorded as a machine_move_authorised "
+          "alert; if the time passes unused, nothing happens and the "
+          "authorisation is gone.")
+    return 0
+
+
 def cmd_maintain(args) -> int:
     """Ask a gateway to prune and reclaim NOW, instead of at its timer.
 
@@ -3985,6 +4444,18 @@ def cmd_status(args) -> int:
                   f"queue_depth={beat.get('queue_depth')} "
                   f"credit_meter={beat.get('credit_meter')}")
             print("    " + describe_sas_link(beat.get("sas_link"), egm))
+        until = service.move_allowed_until(cid)
+        if until is not None:
+            print(f"    ONE MOVE IS EXPECTED until {until.isoformat()}: this "
+                  "gateway may turn up on another cabinet once without "
+                  "losing its key. `expect-move --cancel` withdraws it.")
+        revoked = conn.execute(
+            "SELECT revoked_at, revoked_reason FROM gateways WHERE client_id = ?",
+            (cid,)).fetchone()
+        if revoked and revoked[0]:
+            print(f"    !! KEY REMOVED {revoked[0]}: {revoked[1]}.")
+            print("       It cannot connect. `commission` it again to give "
+                  "it a new key.")
             print("    " + describe_maintenance(beat.get("maintenance")))
         age = service.oldest_live_batch_age_hours(cid)
         print(f"    full issue: {service.pool_size(cid)} number(s); oldest "
@@ -4255,6 +4726,23 @@ def build_parser() -> argparse.ArgumentParser:
                        "a new one (POOL_REPLACE, §7.4)")
     r.add_argument("client_id")
     r.set_defaults(func=cmd_replace_pool)
+
+    k = sub.add_parser("known-machines", help="the cabinets on this floor: a "
+                       "gateway moving to one keeps its key")
+    k.add_argument("--add", metavar="SERIAL",
+                   help="put a cabinet on the list by its SAS serial number")
+    k.add_argument("--remove", metavar="SERIAL", help="take one off the list")
+    k.set_defaults(func=cmd_known_machines)
+
+    x = sub.add_parser("expect-move", help="authorise ONE move of a gateway "
+                       "to another cabinet, so it keeps its key")
+    x.add_argument("client_id")
+    x.add_argument("--minutes", type=float, default=30.0,
+                   help="how long the authorisation lasts if unused "
+                        "(default 30)")
+    x.add_argument("--cancel", action="store_true",
+                   help="withdraw an authorisation that has not been used")
+    x.set_defaults(func=cmd_expect_move)
 
     m = sub.add_parser("maintain", help="ask a gateway to prune acknowledged "
                        "rows and reclaim space now (it reports back as an "
