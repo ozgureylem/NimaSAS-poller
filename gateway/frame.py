@@ -234,6 +234,18 @@ class MessageType:
     # transfer, no machine state change") and that reversal should be a
     # thing somebody typed, per cabinet, not a default.
     AFT_TRANSFER = 0x15       # S->G  push credits to the EGM (§8.3)
+    # Key rotation by exchange, 2026-11-30 (gateway/rotation.py). ROTATE_KEY
+    # above carries the server's public half and NEVER key material. The
+    # 2026-11-10 design gave the acknowledgement 0x15, which AFT_TRANSFER
+    # took two days later; values are wire constants, so it moves, not AFT.
+    ROTATE_ACK = 0x16         # G->S  the gateway's public half
+    ROTATE_CONFIRM = 0x17     # S->G  the first frame under the new key
+    # Releases of the gateway's own code, relayed by the server because a
+    # gateway has no internet (operator, 2026-11-30). gateway/release.py.
+    # The gateway asks for each piece, so it sets the pace and can resume.
+    UPDATE_OFFER = 0x18       # S->G  a signed statement about a release
+    UPDATE_WANT = 0x19        # G->S  version, offset
+    UPDATE_DATA = 0x1A        # S->G  version, offset, one piece
     VALIDATION_QUERY = 0x20   # G->S  ticket-in: number read from escrow (§9)
     VALIDATION_RESPONSE = 0x21  # S->G  ALLOW with amount, or REJECT + reason
     REDEMPTION_RESULT = 0x22  # G->S  completion status read from the machine
@@ -248,12 +260,15 @@ KNOWN_TYPES = frozenset(
 GATEWAY_TO_SERVER = frozenset({
     MessageType.HEARTBEAT, MessageType.EVENT_BATCH,
     MessageType.ON_DEMAND_RESULT, MessageType.ALERT,
-    MessageType.VALIDATION_QUERY, MessageType.REDEMPTION_RESULT})
+    MessageType.VALIDATION_QUERY, MessageType.REDEMPTION_RESULT,
+    MessageType.ROTATE_ACK, MessageType.UPDATE_WANT})
 SERVER_TO_GATEWAY = frozenset({
     MessageType.PULL_INVITE, MessageType.ACK, MessageType.ON_DEMAND_PULL,
     MessageType.ROTATE_KEY, MessageType.REVOKE, MessageType.DISABLE,
     MessageType.ENABLE, MessageType.POOL_REPLACE,
-    MessageType.VALIDATION_RESPONSE, MessageType.AFT_TRANSFER})
+    MessageType.VALIDATION_RESPONSE, MessageType.AFT_TRANSFER,
+    MessageType.ROTATE_CONFIRM, MessageType.UPDATE_OFFER,
+    MessageType.UPDATE_DATA})
 assert GATEWAY_TO_SERVER | SERVER_TO_GATEWAY == KNOWN_TYPES
 assert not (GATEWAY_TO_SERVER & SERVER_TO_GATEWAY)
 
@@ -332,6 +347,11 @@ class Frame:
     seq: int
     payload: dict
     size: int          # total bytes consumed off the wire
+    # Which of the keys `key_for` offered authenticated this frame: 0 for
+    # the first. During a key rotation two keys are valid for a moment, and
+    # which one the other end used is how each side learns it may let go
+    # of the old one.
+    key_index: int = 0
 
 
 def json_depth(body: bytes) -> int:
@@ -369,7 +389,9 @@ def decode(data: bytes, *, key_for: Callable[[str], bytes | None],
     """Verify and parse one frame, in the order §10.1 specifies.
 
     `key_for` returns the pre-shared key for a client_id, or None if it is
-    unknown. `seq_floor` returns the last accepted seq for that client_id;
+    unknown. It may return SEVERAL keys (a tuple or list), tried in order;
+    Frame.key_index says which one matched. Only a key rotation offers
+    more than one. `seq_floor` returns the last accepted seq for that client_id;
     omit it to skip step 5 (useful for a codec test, never in production).
     `expect_direction` is the set of message types legal on this side.
 
@@ -406,9 +428,20 @@ def decode(data: bytes, *, key_for: Callable[[str], bytes | None],
     key = key_for(client_id)
     if key is None:
         raise ClientIdUnknown(client_id)
+    keys = [key] if isinstance(key, (bytes, bytearray)) else [k for k in key if k]
+    if not keys:
+        raise ClientIdUnknown(client_id)
 
     # --- 4. authenticate ---------------------------------------------------
-    if not hmac.compare_digest(_tag(key, data[:total - TAG_BYTES]), tag):
+    # Every offered key is tried, and the comparison of each is constant
+    # time. An empty key is never offered (filtered above): HMAC accepts
+    # one, and anyone can compute a tag with it.
+    key_index = -1
+    for i, candidate in enumerate(keys):
+        if hmac.compare_digest(_tag(candidate, data[:total - TAG_BYTES]), tag) \
+                and key_index < 0:
+            key_index = i
+    if key_index < 0:
         raise AuthenticationFailed(f"bad tag from {client_id}")
 
     # --- 5. replay ---------------------------------------------------------
@@ -434,4 +467,4 @@ def decode(data: bytes, *, key_for: Callable[[str], bytes | None],
         raise PayloadInvalid("payload is not a JSON object")
 
     return Frame(client_id=client_id, message_type=message_type, seq=seq,
-                 payload=payload, size=total)
+                 payload=payload, size=total, key_index=key_index)

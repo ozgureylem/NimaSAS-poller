@@ -55,13 +55,16 @@ if sys.version_info < (3, 10):          # must run before anything 3.10-only
 
 import argparse
 import asyncio
+import base64
 import datetime
 import getpass
+import hashlib
 import json
 import os
 import secrets
 import socket
 import sqlite3
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -69,7 +72,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gateway import ed25519, frame, machine
+from gateway import ed25519, frame, machine, release, rotation
 from gateway.frame import MessageType
 from gateway.pool import (MAX_BATCH_NUMBERS, NUMBER_DIGITS, join_number,
                           sign_batch)
@@ -146,6 +149,11 @@ INVITE_TIMEOUT_S = 30.0
 # or two of each, and a backlog being worked through is delivering, so
 # neither comes near it. Short enough to be told the same morning.
 DRAIN_STALL_S = 300.0
+# A key a person typed is exposed from the moment it is shown. It is good
+# for half an hour, and only for replacing itself.
+PROVISIONAL_KEY_TTL_S = 1800.0
+# How long the server holds a derived key the gateway has not yet used.
+ROTATION_TTL_S = 120.0
 # How often an idle gateway is invited to drain. §12.2 expects a ticket
 # printed at one machine to be known to the server "in under a second" when
 # it is inserted at another; the heartbeat alone (15 s) cannot give that.
@@ -325,6 +333,19 @@ CREATE INDEX IF NOT EXISTS idx_ticket_audit_number
 CREATE INDEX IF NOT EXISTS idx_ticket_audit_at
     ON ticket_audit (at);
 
+-- Releases of the gateway's code that this server can hand to a gateway
+-- (gateway/release.py). The archive itself, the statement about it, and
+-- the signature on that statement.
+CREATE TABLE IF NOT EXISTS releases (
+    version TEXT PRIMARY KEY,
+    added_at TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    source TEXT,
+    data BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS commands (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,
@@ -417,6 +438,14 @@ def open_db(path: str) -> sqlite3.Connection:
                           "last_money_depth INTEGER",
                           "last_depth_at TEXT")),
             ("gateways", ("revoked_at TEXT", "revoked_reason TEXT")),
+            # Key rotation by exchange (gateway/rotation.py). key_state is
+            # 'provisional' while the key a person typed is still the
+            # current one, NULL otherwise. next_key is the derived key,
+            # held beside the current one until the gateway is seen to
+            # use it.
+            ("gateways", ("key_state TEXT", "provisional_until TEXT",
+                          "next_key TEXT", "rotation_id TEXT",
+                          "rotation_started_at TEXT")),
             # The cabinet this gateway was commissioned onto: the last
             # non-blank serial it reported since its key was minted.
             ("gateways", ("bound_serial TEXT",)),
@@ -518,6 +547,9 @@ class Service:
         # self.clock, since as text); when each gateway's last heartbeat
         # came; and when each pair was first SUSPECTED of sharing one.
         self.claims: dict[str, tuple] = {}
+        # Key rotations in flight: client_id -> (rotation_id, the server's
+        # one-time private half, its public half). Memory only, by design.
+        self.rotations: dict[str, tuple] = {}
         self.beat_at: dict[str, float] = {}
         self.suspected: dict[frozenset, float] = {}
         self.replay_alerted: set[tuple] = set()
@@ -594,29 +626,230 @@ class Service:
         self.conn.commit()
         return frame.encode(client_id=client_id, message_type=message_type,
                             seq=seq, payload=payload,
-                            key=self.key_for(client_id))
+                            key=self.send_key(client_id))
 
     # -- commissioning (§10.5) --
 
-    def commission(self, client_id: str) -> str:
+    def commission(self, client_id: str, provisional: bool = False) -> str:
         """Mint a FRESH key and reset both counters, in one statement. The
-        old key -- and any clone of it -- stops working at that instant."""
+        old key -- and any clone of it -- stops working at that instant.
+
+        `provisional` is what the commissioning COMMAND asks for: the key
+        is about to be read by a person and typed at a cabinet, so it is
+        good for one thing, replacing itself, and only for
+        PROVISIONAL_KEY_TTL_S. See gateway/rotation.py.
+        """
         frame.encode_client_id(client_id)
         key = secrets.token_hex(32)
+        self.rotations.pop(client_id, None)
+        until = ((self.now_fn() + datetime.timedelta(
+            seconds=PROVISIONAL_KEY_TTL_S)).isoformat() if provisional else None)
         self.conn.execute(
-            "INSERT INTO gateways (client_id, hmac_key, commissioned_at) "
-            "VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET "
+            "INSERT INTO gateways (client_id, hmac_key, commissioned_at, "
+            "key_state, provisional_until) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(client_id) DO UPDATE SET "
             "hmac_key = excluded.hmac_key, tx_seq = 0, rx_seq_floor = 0, "
             "commissioned_at = excluded.commissioned_at, "
+            "key_state = excluded.key_state, "
+            "provisional_until = excluded.provisional_until, "
+            "next_key = NULL, rotation_id = NULL, rotation_started_at = NULL, "
             "revoked_at = NULL, revoked_reason = NULL, "
             # Commissioning is the act that puts a gateway on a cabinet,
             # so it forgets the last one. Whatever machine the gateway
             # reports first with the new key is the one it is bound to.
             "machine_json = NULL, bound_serial = NULL, "
             "move_allowed_until = NULL",
-            (client_id, key, utc_now()))
+            (client_id, key, utc_now(),
+             "provisional" if provisional else None, until))
         self.conn.commit()
         return key
+
+    # -- releases of the gateway's code (gateway/release.py) --
+
+    def add_release(self, version: str, data: bytes, source: str = "") -> dict:
+        """Sign an archive and keep it. Raises ReleaseError if it is not a
+        release, and ValueError if that version is already held with
+        different bytes: a version names one set of bytes for ever, or
+        "which code is on gateway 12" stops having an answer."""
+        manifest = release.sign(self.seed, version, data)
+        held = self.release_manifest(version)
+        if held is not None:
+            if held["sha256"] != manifest["sha256"]:
+                raise ValueError(
+                    f"release {version} is already held with different "
+                    "contents. Give the new one another name.")
+            return held
+        self.conn.execute(
+            "INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (version, utc_now(), manifest["size"], manifest["sha256"],
+             manifest["signature"], source, data))
+        self.conn.commit()
+        return manifest
+
+    def release_manifest(self, version: str) -> dict | None:
+        row = self.conn.execute(
+            "SELECT version, size, sha256, signature FROM releases "
+            "WHERE version = ?", (version,)).fetchone()
+        return dict(zip(("version", "size", "sha256", "signature"), row)) \
+            if row else None
+
+    def release_piece(self, version, offset, limit: int = 48 * 1024):
+        """One piece of an archive, or None if there is no such piece.
+        SQLite reads the slice; the whole archive is never loaded to
+        serve 48 KiB of it."""
+        if (isinstance(offset, bool) or not isinstance(offset, int)
+                or offset < 0 or not isinstance(version, str)):
+            return None
+        row = self.conn.execute(
+            "SELECT substr(data, ?, ?), size FROM releases WHERE version = ?",
+            (offset + 1, limit, version)).fetchone()
+        if row is None or offset >= row[1]:
+            return None
+        return bytes(row[0])
+
+    # -- key rotation by exchange (gateway/rotation.py) --
+
+    def _key_row(self, client_id: str):
+        return self.conn.execute(
+            "SELECT hmac_key, next_key, key_state, provisional_until, "
+            "rotation_id, rotation_started_at FROM gateways "
+            "WHERE client_id = ?", (client_id,)).fetchone()
+
+    def is_provisional(self, client_id: str) -> bool:
+        row = self._key_row(client_id)
+        return bool(row and row[0] and row[2] == "provisional")
+
+    def keys_for(self, client_id: str):
+        """Every key a frame from this gateway may be authenticated with
+        right now: the derived key first if a rotation is waiting to be
+        confirmed, then the current one. None if it has no usable key.
+
+        A provisional key that was never used inside its time is no key:
+        it has been on a screen for half an hour.
+        """
+        row = self._key_row(client_id)
+        if not row or not row[0]:
+            return None
+        current, pending, state, until = row[0], row[1], row[2], row[3]
+        if state == "provisional" and not pending:
+            limit = machine.parse_time(until)
+            if limit is not None and self.now_fn() > limit:
+                return None
+        keys = [bytes.fromhex(k) for k in (pending, current) if k]
+        return tuple(keys)
+
+    def send_key(self, client_id: str) -> bytes | None:
+        """What the server signs with. The derived key as soon as it
+        exists: seeing a frame under it is how the gateway learns the
+        exchange worked and it may let go of the old one."""
+        row = self._key_row(client_id)
+        if not row or not row[0]:
+            return None
+        return bytes.fromhex(row[1] or row[0])
+
+    def begin_rotation(self, client_id: str) -> dict | None:
+        """The ROTATE_KEY payload, or None if there is nothing to send (no
+        key, or an exchange already completed and waiting to be used).
+
+        Asked twice, it gives the SAME payload: a gateway that answered
+        the first and whose answer was lost must see the same rotation_id
+        and repeat its answer, not derive a second key the server will
+        never learn.
+
+        The private half lives in this process only. A server restarted
+        mid-exchange has lost it, and simply begins another.
+        """
+        row = self._key_row(client_id)
+        if not row or not row[0] or row[1]:
+            return None
+        held = self.rotations.get(client_id)
+        if held is None:
+            private, public = rotation.keypair()
+            held = self.rotations[client_id] = (secrets.token_bytes(
+                rotation.ROTATION_ID_BYTES), private, public)
+        rotation_id, _private, public = held
+        signature = ed25519.sign(self.seed, rotation.signed_message(
+            client_id, rotation_id, public))
+        return {"rotation_id": rotation_id.hex(), "s_pub": public.hex(),
+                "s_sig": signature.hex()}
+
+    def complete_rotation(self, client_id: str, payload) -> tuple[bool, str]:
+        """Take the gateway's public half and derive the new key. From here
+        both keys are accepted from the gateway and the server signs with
+        the new one. (ok, why not)."""
+        row = self._key_row(client_id)
+        if not row or not row[0]:
+            return False, "this gateway has no key"
+        try:
+            rotation_id = bytes.fromhex(payload["rotation_id"])
+            g_pub = bytes.fromhex(payload["g_pub"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False, "malformed ROTATE_ACK"
+        if row[1] and row[4] == rotation_id.hex():
+            return True, "already derived"         # a repeated answer
+        held = self.rotations.get(client_id)
+        if held is None or held[0] != rotation_id:
+            return False, ("answers a rotation this server is not running "
+                           "(restarted mid-exchange, or a stale answer)")
+        _rid, private, public = held
+        try:
+            shared = rotation.shared_secret(private, g_pub)
+            new_key = rotation.derive_key(bytes.fromhex(row[0]), shared,
+                                          client_id, rotation_id, public, g_pub)
+        except ValueError as e:
+            return False, str(e)
+        del self.rotations[client_id]
+        self.conn.execute(
+            "UPDATE gateways SET next_key = ?, rotation_id = ?, "
+            "rotation_started_at = ? WHERE client_id = ?",
+            (new_key.hex(), rotation_id.hex(), self.now_fn().isoformat(),
+             client_id))
+        self.conn.commit()
+        return True, "derived"
+
+    def key_used(self, client_id: str, key_index: int) -> bool:
+        """Called for every authentic frame. When the gateway is first
+        seen using the derived key, the old one is dropped: operator,
+        2026-11-30, "the server should accept both until it sees the
+        gateway use the new one, then drop the old." True if that
+        happened now."""
+        row = self._key_row(client_id)
+        if not row or not row[1] or key_index != 0:
+            return False
+        was_provisional = row[2] == "provisional"
+        self.conn.execute(
+            "UPDATE gateways SET hmac_key = next_key, next_key = NULL, "
+            "key_state = NULL, provisional_until = NULL, "
+            "rotation_started_at = NULL WHERE client_id = ?", (client_id,))
+        self.conn.commit()
+        self.alert("key_rotated",
+                   ("the typed commissioning key has been replaced and no "
+                    "longer works" if was_provisional else
+                    "the key has been replaced and the old one no longer "
+                    "works") + ". The new key was never sent: both ends "
+                   "derived it.", client_id)
+        return True
+
+    def abandon_stale_rotation(self, client_id: str) -> bool:
+        """A derived key the gateway never used. Either its confirmation
+        was lost and the gateway does not hold the key, or it is gone.
+        Go back to the current key alone; the next heartbeat (provisional)
+        or the next `rotate-key` starts a clean exchange."""
+        row = self._key_row(client_id)
+        if not row or not row[1]:
+            return False
+        started = machine.parse_time(row[5])
+        if started is not None and (
+                self.now_fn() - started).total_seconds() < ROTATION_TTL_S:
+            return False
+        self.conn.execute(
+            "UPDATE gateways SET next_key = NULL, rotation_id = NULL, "
+            "rotation_started_at = NULL WHERE client_id = ?", (client_id,))
+        self.conn.commit()
+        self.alert("rotation_abandoned",
+                   f"the gateway did not use the new key within "
+                   f"{ROTATION_TTL_S:.0f}s; still on the previous one", client_id)
+        return True
 
     # -- pool issuance (§7, §11.2) --
 
@@ -1234,8 +1467,13 @@ class Service:
                        "gateway to send them again.", client_id)
         return {"db_instance_id": instance, "after": after}
 
-    def rows_by_machine(self) -> list:
+    def rows_by_machine(self, with_gateway: bool = False) -> list:
         """[(heading, [(table, count), ...])], one heading per cabinet.
+
+        `with_gateway` adds which gateway the rows came through. Hardware,
+        2026-11-30: three gateways had been on asset 246 in turn and
+        `status` printed three identical headings, with nothing to say
+        which block was the gateway commissioned five minutes earlier.
 
         Grouped by STAY, not by name: two unnamed cabinets are two
         headings, and one cabinet across a RAM clear is one. The name in
@@ -1257,6 +1495,14 @@ class Service:
             else:
                 key = (0, instance, stay["first_epoch_id"])
                 heading = machine.describe_stay(stay)
+                if with_gateway:
+                    via = sorted({c for (c,) in self.conn.execute(
+                        "SELECT DISTINCT client_id FROM machine_epochs "
+                        "WHERE db_instance_id = ? AND client_id IS NOT NULL",
+                        (instance,))})
+                    heading += ("  -- through gateway " + ", ".join(via)
+                                if via else "  -- gateway not recorded")
+                    heading += f" (database {str(instance)[:8]})"
             tables = groups.setdefault(key, (heading, {}))[1]
             tables[table] = tables.get(table, 0) + count
         return [(heading, sorted(tables.items()))
@@ -2650,6 +2896,15 @@ class Connection:
         self.invites: dict[str, float] = {}
 
     async def send(self, message_type: int, payload: dict) -> None:
+        # THE LAST GATE, under every other one. While the key a person
+        # typed is still the current key, this gateway is sent the
+        # rotation and nothing else, whoever is asking.
+        if (message_type not in (MessageType.ROTATE_KEY,
+                                 MessageType.ROTATE_CONFIRM)
+                and self.service.is_provisional(self.client_id)):
+            log(f"{self.client_id}: 0x{message_type:02X} not sent -- still on "
+                "the typed commissioning key")
+            return
         self.writer.write(self.service.encode(self.client_id, message_type, payload))
         await self.writer.drain()
 
@@ -2657,6 +2912,12 @@ class Connection:
         """One outstanding invitation per gateway. The server sets the
         pace (§3): a second invite before the first is answered would be
         the server flooding itself."""
+        if self.service.is_provisional(self.client_id):
+            # Nothing is asked of a gateway on a typed key. And an
+            # invitation recorded here but never answerable would block
+            # the real one for half a minute once the key is replaced --
+            # which is exactly what the end-to-end test caught.
+            return
         now = time.monotonic()
         self.invites = {i: at for i, at in self.invites.items()
                         if now - at < INVITE_TIMEOUT_S}
@@ -2726,8 +2987,40 @@ class Connection:
                                              or decision[0] == "replace"):
             await self.invite()
 
+    async def rotate(self) -> None:
+        """Send whichever step of a key rotation is due."""
+        svc, cid = self.service, self.client_id
+        svc.abandon_stale_rotation(cid)
+        offer = svc.begin_rotation(cid)
+        if offer is not None:
+            await self.send(MessageType.ROTATE_KEY, offer)
+        else:
+            # Derived and waiting. This frame is signed with the NEW key,
+            # which is the whole of its message.
+            await self.send(MessageType.ROTATE_CONFIRM, {})
+
     async def on_frame(self, got: frame.Frame) -> None:
         svc, cid, kind = self.service, self.client_id, got.message_type
+        if kind == MessageType.ROTATE_ACK:
+            ok, why = svc.complete_rotation(cid, got.payload)
+            if ok:
+                await self.send(MessageType.ROTATE_CONFIRM, {})
+            else:
+                svc.alert("rotation_failed", why, cid)
+            return
+        if svc.is_provisional(cid):
+            # UNDER A TYPED KEY, ROTATION AND NOTHING ELSE. No pool, no
+            # drain, no ticket answered: this key has been on a screen.
+            # The gateway is given a pool by the first heartbeat it sends
+            # under the key that replaces it, a moment from now.
+            if kind == MessageType.HEARTBEAT:
+                await self.rotate()
+            else:
+                svc.alert("refused_under_provisional_key",
+                          f"message type 0x{kind:02X} ignored: the typed "
+                          "commissioning key is only good for replacing "
+                          "itself", cid)
+            return
         if kind == MessageType.HEARTBEAT:
             await self.on_heartbeat(got.payload)
         elif kind == MessageType.EVENT_BATCH:
@@ -2755,6 +3048,17 @@ class Connection:
                 await target.invite()
         elif kind == MessageType.REDEMPTION_RESULT:
             svc.redemption_result(cid, got.payload)
+        elif kind == MessageType.UPDATE_WANT:
+            version, offset = got.payload.get("version"), got.payload.get("offset")
+            piece = svc.release_piece(version, offset)
+            if piece is None:
+                svc.alert("update_piece_refused",
+                          f"asked for {version!r} at {offset!r}, which this "
+                          "server does not hold", cid)
+            else:
+                await self.send(MessageType.UPDATE_DATA, {
+                    "version": version, "offset": offset,
+                    "data": base64.b64encode(piece).decode("ascii")})
         elif kind == MessageType.ALERT:
             svc.alert(str(got.payload.get("kind")), str(got.payload.get("detail")),
                       cid, origin="gateway")
@@ -2779,7 +3083,7 @@ class Connection:
                 buffer += chunk
                 while True:
                     try:
-                        got = frame.decode(bytes(buffer), key_for=svc.key_for,
+                        got = frame.decode(bytes(buffer), key_for=svc.keys_for,
                                            seq_floor=svc.rx_floor,
                                            expect_direction=frame.GATEWAY_TO_SERVER)
                     except frame.FrameTooShort:
@@ -2820,6 +3124,7 @@ class Connection:
                                   f"from {self.source}")
                         return
                     svc.accept_seq(got.client_id, got.seq, self.source)
+                    svc.key_used(got.client_id, got.key_index)
                     await self.on_frame(got)
         except (ConnectionError, OSError) as e:
             log(f"{self.client_id or self.source}: {type(e).__name__}: {e}")
@@ -3057,10 +3362,39 @@ class Server:
                 "SELECT id, client_id, kind FROM commands "
                 "WHERE state = 'pending' ORDER BY id").fetchall():
             connection = self.connections.get(client_id)
-            if kind not in ("replace_pool", "aft_transfer", "maintain"):
+            if kind not in ("replace_pool", "aft_transfer", "maintain",
+                            "rotate_key", "update"):
                 state, detail = "failed", f"unknown command {kind!r}"
             elif connection is None:
                 continue         # stays pending until that gateway connects
+            elif svc.is_provisional(client_id):
+                continue         # ...and until it is off the typed key
+            elif kind == "update":
+                # "sent" means OFFERED. The gateway checks the signature,
+                # fetches the pieces at its own pace, waits for the
+                # machine to be idle if asked to, and reports by ALERT:
+                # update_staged / _waiting / _done / _failed / _refused.
+                options = json.loads(
+                    svc.conn.execute("SELECT detail FROM commands WHERE id = ?",
+                                     (cmd_id,)).fetchone()[0])
+                manifest = svc.release_manifest(options.get("version"))
+                if manifest is None:
+                    state, detail = "failed", (
+                        f"release {options.get('version')!r} is no longer "
+                        "held by this server")
+                else:
+                    await connection.send(MessageType.UPDATE_OFFER, dict(
+                        manifest, now=bool(options.get("now")),
+                        wait_for_zero_s=int(options.get("wait_for_zero_s", 0))))
+                    state, detail = "sent", json.dumps(options, sort_keys=True)
+            elif kind == "rotate_key":
+                if svc.begin_rotation(client_id) is None:
+                    state, detail = "failed", "a rotation is already waiting"
+                else:
+                    await connection.rotate()
+                    state, detail = "sent", ("ROTATE_KEY sent; a key_rotated "
+                                             "alert follows when both ends "
+                                             "are on the new key")
             elif kind == "maintain":
                 # "sent", not "done": the run takes up to two minutes on
                 # the gateway and its outcome comes back as an ALERT
@@ -3153,7 +3487,7 @@ def cmd_commission(args) -> int:
     conn = open_db(args.db)
     service = Service(conn, load_seed(args.db))
     existed = service.key_for(args.client_id) is not None
-    key = service.commission(args.client_id)
+    key = service.commission(args.client_id, provisional=True)
     if args.pool_size is not None:
         try:
             service.set_pool_size(args.client_id, args.pool_size)
@@ -3188,6 +3522,12 @@ def cmd_commission(args) -> int:
     # screen that gets photographed either.
     print("=" * 66)
     print("The HMAC key below is a SECRET and is shown once.")
+    print(f"It is PROVISIONAL: good for {PROVISIONAL_KEY_TTL_S / 60:.0f} "
+          "minutes, and only for replacing")
+    print("itself. On the gateway's first connection the two ends agree a")
+    print("new key that is never sent and never shown, and this one stops")
+    print("working. (The gateway's client must be recent enough to know how;")
+    print("an older one connects and is given nothing.)")
     print("TYPE it at the prompt on the gateway. Do not paste it into a")
     print("chat, a ticket, a repository, or a command line -- a key in a")
     print("command is kept in shell history and is readable by every user")
@@ -3357,8 +3697,17 @@ def describe_sas_link(link, egm=None) -> str:
         age = egm.get("meters_age_s")
         stale = (f"no meter row for {_duration(age)}" if age is not None
                  else "no meter row at all")
-        return (f"serial link: last reported UP, but {stale} -- the POLLER "
-                "has stopped or hung; this is not a cable fault")
+        # Until 2026-11-30 this said "the POLLER has stopped or hung; this
+        # is not a cable fault". On the night of the 29th it said that of
+        # a gateway whose poller was running and whose line had lost its
+        # earth reference. The server sees one thing -- the port is open
+        # and no meter has been read -- and that has two causes it cannot
+        # tell apart, so it now names both and where to look.
+        return (f"serial link: port reported OPEN, but {stale} -- either "
+                "the poller has stopped or hung, or the line is not "
+                "carrying long polls (cable, signal ground). On the "
+                "gateway: `systemctl status nimasas-poller`, then the "
+                "long-poll section of wire_diagnostics")
     return f"serial link: {state.upper()} for {held}"
 
 
@@ -4154,6 +4503,32 @@ def cmd_push_aft(args) -> int:
     return 0
 
 
+def cmd_rotate_key(args) -> int:
+    """Replace a gateway's key from here, with nothing typed anywhere.
+
+    For a key that is working but should no longer be trusted: it was
+    seen, it reached a chat, or it is simply old. The two ends derive the
+    new one (gateway/rotation.py); it is never sent. A gateway whose key
+    was REMOVED cannot be rotated -- it cannot connect to be asked -- and
+    has to be commissioned.
+    """
+    conn = open_db(args.db)
+    service = Service(conn, bytes(32))
+    if service.key_for(args.client_id) is None:
+        print(f"{args.client_id} is not commissioned, or its key has been "
+              "removed. Rotation needs a working key to authenticate the "
+              "exchange; `commission` it instead.", file=sys.stderr)
+        return 2
+    conn.execute("INSERT INTO commands (created_at, client_id, kind) "
+                 "VALUES (?, ?, 'rotate_key')", (utc_now(), args.client_id))
+    conn.commit()
+    print(f"queued. The running service starts the exchange with "
+          f"{args.client_id} within a second if it is connected, and when "
+          "it next connects if not. A key_rotated alert follows once both "
+          "ends are on the new key; until then the old one still works.")
+    return 0
+
+
 def cmd_replace_pool(args) -> int:
     conn = open_db(args.db)
     if not conn.execute("SELECT 1 FROM gateways WHERE client_id = ?",
@@ -4257,6 +4632,132 @@ def cmd_expect_move(args) -> int:
           "the gateway. The move is recorded as a machine_move_authorised "
           "alert; if the time passes unused, nothing happens and the "
           "authorisation is gone.")
+    return 0
+
+
+def cmd_release(args) -> int:
+    """The releases this server can send to gateways: add, list, remove.
+
+    `add` takes a CHECKOUT of the gateway's code (a folder) and packs it,
+    or an archive already packed by this command elsewhere. Point it at
+    the PUBLIC repository's checkout: everything in the folder is sent,
+    and a gateway should be sent what a gateway runs.
+    """
+    conn = open_db(args.db)
+    if args.action == "list":
+        rows = conn.execute("SELECT version, added_at, size, sha256, source "
+                            "FROM releases ORDER BY added_at").fetchall()
+        print("RELEASES this server can send (`update <gateway> <version>`)")
+        if not rows:
+            print("  (none: `release add <checkout folder>`)")
+        for version, added, size, digest, source in rows:
+            running = [cid for cid, hb in conn.execute(
+                "SELECT client_id, last_heartbeat FROM gateways")
+                if hb and json.loads(hb).get("release") == version]
+            print(f"  {version}  {size / 1024:.0f} KiB  added {added}  "
+                  f"sha256 {digest[:12]}...  from {source or '?'}"
+                  + (f"  <- running on {', '.join(running)}" if running else ""))
+        return 0
+    if not args.target:
+        print(f"`release {args.action}` needs "
+              + ("a folder or an archive." if args.action == "add"
+                 else "a version."), file=sys.stderr)
+        return 2
+    if args.action == "remove":
+        gone = conn.execute("DELETE FROM releases WHERE version = ?",
+                            (args.target,)).rowcount
+        conn.commit()
+        if not gone:
+            print(f"no release {args.target!r}.", file=sys.stderr)
+            return 2
+        print(f"removed {args.target}. Gateways already running it are not "
+              "affected; it can no longer be sent.")
+        return 0
+    service = Service(conn, load_seed(args.db))
+    source = Path(args.target)
+    version = None
+    try:
+        if source.is_dir():
+            probe = release.pack(source, "probe")
+            stamp = datetime.datetime.now().strftime("%Y.%m.%d")
+            version = args.version or (
+                f"{stamp}-{hashlib.sha256(probe).hexdigest()[:7]}")
+            data = release.pack(source, version)
+        elif source.is_file():
+            if not args.version:
+                print("An archive needs --version: the name it was packed "
+                      "under.", file=sys.stderr)
+                return 2
+            version, data = args.version, source.read_bytes()
+        else:
+            print(f"{source} is neither a folder nor a file.", file=sys.stderr)
+            return 2
+        # Unpacked once here, into nothing, BEFORE it is kept: an archive
+        # a gateway would refuse is refused on the server instead.
+        with tempfile.TemporaryDirectory() as scratch:
+            release.unpack(data, Path(scratch) / "check", version)
+        manifest = service.add_release(version, data, str(source))
+    except (release.ReleaseError, ValueError) as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 2
+    print(f"release {manifest['version']} is held and signed: "
+          f"{manifest['size'] / 1024:.0f} KiB, sha256 {manifest['sha256']}")
+    print("Send it to ONE gateway first and watch it, then the rest:")
+    print(f"  python -m gateway.service --db {args.db} update <gateway> "
+          f"{manifest['version']}")
+    return 0
+
+
+UPDATE_WAIT_MAX_MINUTES = 720.0
+
+
+def cmd_update(args) -> int:
+    """Tell a gateway to move to a release this server holds.
+
+    The gateway checks the server's signature before it fetches anything,
+    fetches the pieces over the link it already has, and hands the
+    archive to a root-owned step on the gateway that checks it again,
+    installs it, restarts the poller and the client, and goes back to the
+    previous release by itself if they do not stay up.
+
+    By default it waits for the machine to hold no credits, as
+    maintenance does: installing restarts the poller, and a cashout that
+    lands during a restart can become a handpay. `--now` does not wait.
+    """
+    conn = open_db(args.db)
+    service = Service(conn, bytes(32))
+    if service.key_for(args.client_id) is None:
+        print(f"{args.client_id} is not commissioned, or its key has been "
+              "removed.", file=sys.stderr)
+        return 2
+    if service.release_manifest(args.version) is None:
+        print(f"This server holds no release {args.version!r}. `release "
+              "list` shows what it holds.", file=sys.stderr)
+        return 2
+    if not 0 <= args.wait_for_zero <= UPDATE_WAIT_MAX_MINUTES:
+        print(f"--wait-for-zero is in minutes, 0 to "
+              f"{UPDATE_WAIT_MAX_MINUTES:g}.", file=sys.stderr)
+        return 2
+    options = {"version": args.version, "now": bool(args.now),
+               "wait_for_zero_s": 0 if args.now else int(args.wait_for_zero * 60)}
+    conn.execute("INSERT INTO commands (created_at, client_id, kind, detail) "
+                 "VALUES (?, ?, 'update', ?)",
+                 (utc_now(), args.client_id, json.dumps(options, sort_keys=True)))
+    conn.commit()
+    print(f"queued: {args.client_id} -> release {args.version}, "
+          + ("installed as soon as it has arrived, WHATEVER the machine is "
+             "doing." if args.now else
+             f"installed when the machine holds no credits (it waits up to "
+             f"{args.wait_for_zero:g} min, then gives up and keeps the "
+             "release for the next time you ask)."))
+    print("Alerts to expect, in the `serve` window and in `status`: "
+          "update_staged (it has the release), update_waiting (credits on "
+          "the machine), then update_done with the version it is running, "
+          "or update_failed / update_refused with the reason. `status` "
+          "shows each gateway's running release.")
+    if args.now:
+        print("NOTE: --now restarts the poller at once. A cashout in "
+              "progress at that moment may become a handpay.")
     return 0
 
 
@@ -4459,6 +4960,7 @@ def cmd_status(args) -> int:
                   f"{pool.get('pool_epoch')}, low_water={pool.get('low_water')} "
                   f"(mark {pool.get('low_water_mark', 'not reported')}), "
                   f"used_24h={pool.get('used_24h', 'not reported')}")
+            print(f"    release: {beat.get('release') or 'not reported'}")
             print(f"    egm online={egm.get('online')} sas={egm.get('sas_version')} "
                   f"queue_depth={beat.get('queue_depth')} "
                   f"credit_meter={beat.get('credit_meter')}")
@@ -4468,6 +4970,17 @@ def cmd_status(args) -> int:
             print(f"    ONE MOVE IS EXPECTED until {until.isoformat()}: this "
                   "gateway may turn up on another cabinet once without "
                   "losing its key. `expect-move --cancel` withdraws it.")
+        key_row = service._key_row(cid)
+        if key_row and key_row[0] and key_row[2] == "provisional":
+            usable = service.keys_for(cid) is not None
+            print("    KEY: PROVISIONAL (typed at commissioning), "
+                  + (f"good until {key_row[3]}; replaced on first connection."
+                     if usable else
+                     f"EXPIRED {key_row[3]} without being used. `commission` "
+                     "again for a fresh one."))
+        elif key_row and key_row[1]:
+            print("    KEY: a new one has been derived and is waiting for "
+                  "the gateway to use it; the old one still works.")
         revoked = conn.execute(
             "SELECT revoked_at, revoked_reason FROM gateways WHERE client_id = ?",
             (cid,)).fetchone()
@@ -4497,7 +5010,7 @@ def cmd_status(args) -> int:
             note = ("  <- NOT SENT. Stays pending until that gateway's "
                     "`python3 -m gateway.client run` connects.")
         print(f"  {cmd_id:4d} {created} {cid} {kind} [{state}]{note}")
-        if detail and kind == "maintain":
+        if detail and kind in ("maintain", "update"):
             print(f"       {detail}")
         if detail and kind == "aft_transfer":
             try:
@@ -4550,7 +5063,7 @@ def cmd_status(args) -> int:
         print(f"  {row[0]} {row[1]} ...{(row[2] or '??????')[-6:]} {row[3]} "
               f"0x{row[4]:02X} {row[5]} -> {result}")
     print("INGESTED ROWS, BY MACHINE")
-    for heading, tables in service.rows_by_machine():
+    for heading, tables in service.rows_by_machine(with_gateway=True):
         print(f"  {heading}")
         for table, count in tables:
             print(f"    {table:28s} {count}")
@@ -4741,6 +5254,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="0 = none; otherwise MMDDYYYY or a day count (§8.3)")
     a.set_defaults(func=cmd_push_aft)
 
+    rk = sub.add_parser("rotate-key", help="replace a connected gateway's key "
+                        "by exchange; nothing is typed and the key is "
+                        "never sent")
+    rk.add_argument("client_id")
+    rk.set_defaults(func=cmd_rotate_key)
+
     r = sub.add_parser("replace-pool", help="retire a gateway's pool and issue "
                        "a new one (POOL_REPLACE, §7.4)")
     r.add_argument("client_id")
@@ -4762,6 +5281,29 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--cancel", action="store_true",
                    help="withdraw an authorisation that has not been used")
     x.set_defaults(func=cmd_expect_move)
+
+    rl = sub.add_parser("release", help="the code releases this server can "
+                        "send to gateways: add, list, remove")
+    rl.add_argument("action", choices=["add", "list", "remove"])
+    rl.add_argument("target", nargs="?",
+                    help="add: a checkout folder (or an archive, with "
+                         "--version); remove: a version")
+    rl.add_argument("--version", help="name for the release (default: "
+                    "today's date and the start of its hash)")
+    rl.set_defaults(func=cmd_release)
+
+    up = sub.add_parser("update", help="tell a gateway to install a release "
+                        "this server holds")
+    up.add_argument("client_id")
+    up.add_argument("version")
+    up.add_argument("--now", action="store_true",
+                    help="install as soon as it arrives; do not wait for "
+                         "zero credits")
+    up.add_argument("--wait-for-zero", type=float, default=30.0,
+                    metavar="MINUTES",
+                    help="how long to wait for the machine to hold no "
+                         "credits before giving up (default 30)")
+    up.set_defaults(func=cmd_update)
 
     m = sub.add_parser("maintain", help="ask a gateway to prune acknowledged "
                        "rows and reclaim space now (it reports back as an "

@@ -1,0 +1,16 @@
+# Watches for the gateway client's request to install a release, and
+# starts nimasas-release-apply.service when one appears. The service
+# removes the request whatever the outcome, so one request is one attempt.
+#
+# Enabled by deploy/install_gateway.py, on the master image too: it does
+# nothing until a commissioned client, told by its server, writes a
+# request.
+[Unit]
+Description=NimaSAS: watch for a release the server asked this gateway to install
+
+[Path]
+PathExists=/var/lib/nimasas/poller/updates/request.json
+Unit=nimasas-release-apply.service
+
+[Install]
+WantedBy=multi-user.target
