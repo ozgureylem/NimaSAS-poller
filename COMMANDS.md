@@ -445,6 +445,9 @@ python3 -m gateway.service --db cms.sqlite3 restart LAB-001 both
 # Replace a gateway's key with nothing typed and nothing sent
 python3 -m gateway.service --db cms.sqlite3 rotate-key LAB-001
 
+# Take a gateway out of service: no more alerts about it, key removed
+python3 -m gateway.service --db cms.sqlite3 retire LAB-001 --reason "replaced by LAB-014"
+
 # The release each gateway is running, and the alerts each step raised
 python3 -m gateway.service --db cms.sqlite3 status
 ```

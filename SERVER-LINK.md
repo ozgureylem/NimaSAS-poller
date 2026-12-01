@@ -151,9 +151,10 @@ and says so if it expired unused.
 it connects, is offered the exchange, never answers, and is given
 nothing. Update the gateway before commissioning it.
 
-**Size the pool before the first `serve`.** A full issue — the first pool,
-and every rotation — is 50 numbers unless you say otherwise, and it is set
-per gateway. To change it without recommissioning:
+**Size the initial pool before the first `serve`.** A gateway's first
+pool is 50 numbers unless you say otherwise, and it is set per gateway.
+After that the pool follows what the machine uses (§2.2). To change the
+initial size without recommissioning:
 
 ```
 python -m gateway.service pool-size LAB-001 200
@@ -309,23 +310,37 @@ Three things, from the validation-pool spec change of 2026-11-12
 |---|---|---|
 | first contact | `POOL_REPLACE`: whatever the gateway held is revoked | that gateway's `pool-size` |
 | the heartbeat carries `low_water` | a top-up, on that same beat | `max(15, used_24h)`, at most 500 in one batch |
-| the oldest live numbers reach **35 h** | `POOL_REPLACE` (a rotation) | that gateway's `pool-size` |
+| the oldest live numbers reach **35 h** | `POOL_REPLACE` (a rotation) | `max(15, used_24h)`, the same as a refill |
 
 `used_24h` is the gateway's own count of numbers assigned in the last 24
 hours — printed or not — and travels in the heartbeat. The server cannot
 count it: the pool table is never drained, and the ticket history holds
 only tickets that printed.
 
+**What the machine uses decides the size of its pool.** `pool-size` is
+the *initial* pool only: a gateway's first, and what a manual
+`replace-pool` issues. Every rotation and every refill after that is
+`max(15, used_24h)`. A quiet machine printing five tickets a day settles
+at 15 to 25 numbers; a busy one printing 300 settles at about 375. Until
+2026-12-01 a rotation issued the full initial pool again, so a quiet
+machine was handed fifty numbers every 35 hours to print five tickets.
+
 The rotation is checked every five minutes. A gateway that is offline
 when its pool passes **36 h** raises a `rotation_missed` alert, once an
-hour, until it comes back. The one-hour gap between 35 and 36 is
-deliberate and depends on that five-minute check.
+hour, until it comes back or is retired (§2.10). The one-hour gap
+between 35 and 36 is deliberate and depends on that five-minute check.
 
-**A rotation here retires the whole pool**, which is more than the spec
-change's rule 4 asks for. Rule 4 revokes only the stale numbers and
-replaces half of them; that needs a number-level revoke covered by the
-signature, which is not built. Until it is, a quiet machine's pool goes
-back to its full size every 35 hours instead of settling at 10–25.
+**A number in a pool is not money.** It makes a ticket *recognisable*.
+What makes it *redeemable* is the printed-ticket record read from the
+machine and delivered to the server. A ticket whose number the server
+issued, but for which no such record has arrived, is answered "try
+again" and never "allow", however long the gateway has been offline.
+
+**A rotation here retires the whole unassigned pool**, which is more
+than the spec change's rule 4 asks for. Rule 4 revokes only the stale
+numbers; that needs a number-level revoke covered by the signature,
+which is not built. The consequence is small now that the refill
+follows consumption: a top-up from an hour ago is retired with the rest.
 
 ### 2.3 One gateway, several machines
 
@@ -756,6 +771,36 @@ It needs the same things on the gateway as an update (§2.8): the image
 layout, the watcher, and a release from 2026-12-01 or later. An older
 release answers `update_refused: unreadable request`.
 
+### 2.10 Taking a gateway out of service
+
+A gateway that is offline keeps being reported: `rotation_missed` every
+hour, `SILENT` in `recovery-status`. That is right for a gateway that
+should be there. For one that is gone and staying gone:
+
+```
+python -m gateway.service --db <stand-in db> retire LAB-001 --reason "replaced by LAB-014"
+```
+
+| After `retire` | |
+|---|---|
+| alerts about it | stop |
+| its key | removed; the box cannot rejoin by being plugged in |
+| `recovery-status` | does not wait for it, and names it every time, with any money rows it had not delivered |
+| `status` | lists it apart, under RETIRED GATEWAYS, with the reason |
+| everything it sent | kept |
+| tickets it printed **and reported** | redeemed as before |
+| a number from its pool with no ticket record | still recognised, still refused |
+
+`commission` brings it back and clears the retirement.
+
+**Do not retire a gateway that is still on a machine.** It would go on
+printing tickets from its pool with no way to report them, and each
+would be recognised by number, never given an amount, and have to be
+settled by hand. A gateway seen in the last two minutes is refused
+unless `--force` is given. A retired gateway that is still powered keeps
+trying to connect; the server refuses it and says so once an hour in its
+log, not as an alert.
+
 ## 3. A test, with the prediction written down first
 
 | # | do this | predict this |
@@ -769,7 +814,7 @@ release answers `update_refused: unreadable request`.
 | 7 | Insert an old ticket the stand-in has never heard of | `REJECT 0x80 not in tickets table`, and an alert `ticket_unrecognised` |
 | 8 | `python -m gateway.service add-ticket 00-0000-0000-0000-0001 --amount 25.00`, with that ticket's real number and the amount you want it to be worth; insert it | Allowed for 25.00, whatever is printed on it. This is §12.7, a cashdesk-issued ticket |
 | 9 | Stop `serve`. Insert a ticket | Refused after 2 s, returned. Insert again within 30 s: refused **immediately**. Cashout still works throughout |
-| 10 | Restart `serve`; `python -m gateway.service replace-pool LAB-001` | A new epoch; the 50 unused numbers `revoked`; a ticket printed **before** the replacement still redeems |
+| 10 | Restart `serve`; `python -m gateway.service replace-pool LAB-001` | A new epoch; the 50 unused numbers `revoked`; a ticket printed **and reported** before the replacement still redeems |
 
 Step 6's second half and step 9 are the two worth watching closely. A
 ticket paid twice, or a poller that waits thirty seconds instead of two,

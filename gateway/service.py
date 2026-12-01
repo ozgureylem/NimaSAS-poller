@@ -438,6 +438,10 @@ def open_db(path: str) -> sqlite3.Connection:
                           "last_money_depth INTEGER",
                           "last_depth_at TEXT")),
             ("gateways", ("revoked_at TEXT", "revoked_reason TEXT")),
+            # Taken out of service by a person. Not a fault and not an
+            # alert: the server stops expecting it. Only `commission`
+            # brings it back.
+            ("gateways", ("retired_at TEXT", "retired_reason TEXT")),
             # Key rotation by exchange (gateway/rotation.py). key_state is
             # 'provisional' while the key a person typed is still the
             # current one, NULL otherwise. next_key is the derived key,
@@ -550,6 +554,7 @@ class Service:
         # Key rotations in flight: client_id -> (rotation_id, the server's
         # one-time private half, its public half). Memory only, by design.
         self.rotations: dict[str, tuple] = {}
+        self.retired_knocks: dict[str, float] = {}
         self.beat_at: dict[str, float] = {}
         self.suspected: dict[frozenset, float] = {}
         self.replay_alerted: set[tuple] = set()
@@ -654,6 +659,7 @@ class Service:
             "provisional_until = excluded.provisional_until, "
             "next_key = NULL, rotation_id = NULL, rotation_started_at = NULL, "
             "revoked_at = NULL, revoked_reason = NULL, "
+            "retired_at = NULL, retired_reason = NULL, "
             # Commissioning is the act that puts a gateway on a cabinet,
             # so it forgets the last one. Whatever machine the gateway
             # reports first with the new key is the one it is bound to.
@@ -706,6 +712,64 @@ class Service:
         if row is None or offset >= row[1]:
             return None
         return bytes(row[0])
+
+    # -- taking a gateway out of service --
+
+    def note_retired_knock(self, client_id: str, source: str) -> None:
+        last = self.retired_knocks.get(client_id)
+        if last is None or self.clock() - last >= 3600.0:
+            self.retired_knocks[client_id] = self.clock()
+            log(f"{client_id} is RETIRED and is still trying to connect "
+                f"(from {source}). Refused; said once an hour. Switch it "
+                "off, or `commission` it if it is meant to be in service.")
+
+    def is_retired(self, client_id: str) -> bool:
+        row = self.conn.execute("SELECT retired_at FROM gateways "
+                                "WHERE client_id = ?", (client_id,)).fetchone()
+        return bool(row and row[0])
+
+    def retire(self, client_id: str, reason: str) -> None:
+        """A person says this gateway is out of service.
+
+        The difference from a removed key is what the server EXPECTS
+        afterwards. A gateway whose key was removed is a problem somebody
+        has to deal with, and the server keeps saying so. A retired one is
+        a decision: its hourly "rotation missed" stops, it is left out of
+        "may the floor open?", and it is listed apart. Operator,
+        2026-12-01, after gateway 246 had been unplugged for a day and
+        246-SOAK for two and both were alerting every hour.
+
+        Its key is removed, so the box cannot come back by being plugged
+        in; `commission` is the only way, and it clears this.
+
+        WHAT IS NOT TOUCHED: every record it sent, and its pool history.
+        A ticket it printed AND REPORTED is redeemed exactly as before.
+
+        WHAT A NUMBER IN ITS POOL IS WORTH, said carefully because this
+        was written wrongly at first. Operator, 2026-12-01: "An
+        unacknowledged ticket never can become redeemable. No matter if
+        the ticket was really in the validation pool, unless we have a
+        proof that the ticket was printed on the EGM, its status is
+        unknown." That is what `validate` does and always did: a number
+        this server issued, with no ticket record behind it, is answered
+        "try again" and never "allow". Being in the pool recognises a
+        number; only the printed-ticket record from the machine makes it
+        money. So the numbers a retired gateway never reported are left
+        in the issued list, where they are recognised and refused, and
+        not deleted, where the same ticket would read as a forgery.
+        """
+        self.conn.execute(
+            "UPDATE gateways SET retired_at = ?, retired_reason = ?, "
+            "hmac_key = '', next_key = NULL, key_state = NULL, "
+            "provisional_until = NULL, move_allowed_until = NULL "
+            "WHERE client_id = ?", (utc_now(), reason, client_id))
+        self.conn.commit()
+        self.claims.pop(client_id, None)
+        self.rotations.pop(client_id, None)
+        self.missed_rotation_alerted.pop(client_id, None)
+        self.alert("gateway_retired", f"{reason}. Its key is removed and it "
+                   "is no longer expected; `commission` brings it back.",
+                   client_id)
 
     # -- key rotation by exchange (gateway/rotation.py) --
 
@@ -1530,6 +1594,36 @@ class Service:
         self.conn.commit()
         if not changed:
             raise ValueError(f"{client_id} is not commissioned")
+
+    def rotation_size(self, client_id: str) -> int:
+        """How many numbers a 35-hour rotation issues: rule 5's refill,
+        max(15, used_24h), from this gateway's last heartbeat.
+
+        UNTIL 2026-12-01 A ROTATION ISSUED THE FULL INITIAL POOL, and that
+        was wrong. The spec change's worked examples say so in their
+        second line: "Quiet machine at hour 35: about 5 used, 45
+        unassigned and revoked, pool empty -> rule 5 refill -> max(15, 5)
+        = 15 issued". The operator, pointing at that table: "average
+        ticket consumption decides how many validation numbers are going
+        to be placed on the validation pool."
+
+        A rotation here retires the WHOLE unassigned pool (see
+        rotation_sweep), so the pool is empty when it is refilled, which
+        is exactly the case rule 4 sends to rule 5. A quiet machine got
+        fifty numbers every thirty-five hours to print five tickets; a
+        busy one got fifty when it had used three hundred, and went
+        straight to low-water.
+
+        The initial pool (`pool_size`) is for a gateway's FIRST pool only,
+        which is rule 2.
+        """
+        row = self.conn.execute("SELECT last_heartbeat FROM gateways "
+                                "WHERE client_id = ?", (client_id,)).fetchone()
+        try:
+            pool = (json.loads(row[0]).get("pool_status") or {}) if row and row[0] else {}
+        except (ValueError, AttributeError):
+            pool = {}
+        return self.refill_size(client_id, pool if isinstance(pool, dict) else {})
 
     def refill_size(self, client_id: str, pool: dict) -> int:
         """Rule 5: max(15, used_24h), where used_24h is THE GATEWAY'S count.
@@ -3093,6 +3187,12 @@ class Connection:
                         log(f"{self.source}: unusable stream ({e}); closing")
                         return
                     except frame.ClientIdUnknown as e:
+                        # A RETIRED gateway that is still powered knocks
+                        # every few seconds for ever. That is expected,
+                        # so it is one log line an hour and not an alert.
+                        if svc.is_retired(str(e)):
+                            svc.note_retired_knock(str(e), self.source)
+                            return
                         # §10.6: counted per SOURCE, never per client_id.
                         svc.alert("unknown_client_id",
                                   f"from {self.source}: {e}")
@@ -3190,8 +3290,9 @@ class Server:
         """Rule 6, every ROTATION_SWEEP_S: retire any pool that has reached
         35 hours, and say so when one has passed 36 without it.
 
-        A ROTATION HERE IS A FULL REPLACEMENT (POOL_REPLACE, §7.4) at the
-        gateway's own pool size, and that is a known step short of the spec
+        A ROTATION HERE IS A FULL REPLACEMENT (POOL_REPLACE, §7.4) of the
+        unassigned pool, refilled by consumption (rotation_size: rule 5,
+        max(15, used_24h)), and that is a known step short of the spec
         change's rule 4, which revokes only the numbers that are actually
         stale and replaces half of them. That needs the number-level revoke
         and a signature that covers the revoke list, neither of which
@@ -3205,14 +3306,17 @@ class Server:
         """
         svc = self.service
         for (client_id,) in svc.conn.execute(
-                "SELECT client_id FROM gateways ORDER BY client_id").fetchall():
+                "SELECT client_id FROM gateways WHERE retired_at IS NULL "
+                "ORDER BY client_id").fetchall():
             connection = self.connections.get(client_id)
             if connection is not None and svc.rotation_due(client_id):
                 age = svc.oldest_live_batch_age_hours(client_id)
+                size = svc.rotation_size(client_id)
                 log(f"rotating {client_id}: its oldest numbers are "
-                    f"{age:.1f}h old (rotation at {POOL_ROTATION_HOURS:.0f}h)")
-                batch = svc.mint_batch(client_id, svc.pool_size(client_id),
-                                       "replace")
+                    f"{age:.1f}h old (rotation at {POOL_ROTATION_HOURS:.0f}h); "
+                    f"issuing {size}, which is max({MIN_REFILL}, what it used "
+                    "in the last 24h)")
+                batch = svc.mint_batch(client_id, size, "replace")
                 try:
                     await connection.send_pool("replace", batch)
                 except (ConnectionError, OSError):
@@ -3224,8 +3328,10 @@ class Server:
                        "connected, but its last batch is still unacknowledged")
                 svc.alert("rotation_missed",
                           f"oldest numbers are {age:.1f}h old, past the "
-                          f"{POOL_AGE_ALERT_HOURS:.0f}h alert; {why}. Numbers "
-                          "already printed stay redeemable.", client_id)
+                          f"{POOL_AGE_ALERT_HOURS:.0f}h alert; {why}. Tickets "
+                          "it printed AND reported are redeemable as before; "
+                          "one it printed and has not reported is unknown to "
+                          "this server until its record arrives.", client_id)
 
     async def housekeeping(self) -> None:
         svc, last_expiry = self.service, 0.0
@@ -3643,16 +3749,19 @@ def cmd_pool_size(args) -> int:
             print(str(e), file=sys.stderr)
             return 2
     size = service.pool_size(args.client_id)
-    print(f"{args.client_id}: a full issue is {size} number(s).")
+    print(f"{args.client_id}: its INITIAL pool is {size} number(s).")
+    print("That is its first pool, and what `replace-pool` issues. After "
+          "that the pool follows what the machine uses: every 35-hour "
+          f"rotation and every refill issues max({MIN_REFILL}, numbers used "
+          "in the last 24h), so a quiet machine settles at 15-25 and a busy "
+          "one at about 1.25 times its daily use.")
     if args.size is not None:
         if service.latest_batch(args.client_id) is None:
             print("Nothing has been issued to it yet, so its FIRST pool will "
                   "be this size.")
         else:
-            print("It already holds a pool of the earlier size. This takes "
-                  "effect at the next rotation (35 h after the last full "
-                  "issue), or now with:  python -m gateway.service "
-                  f"replace-pool {args.client_id}")
+            print("It already holds a pool. To issue this size now:  python "
+                  f"-m gateway.service replace-pool {args.client_id}")
     return 0
 
 
@@ -4192,10 +4301,28 @@ def cmd_recovery_status(args) -> int:
     now = datetime.datetime.now(datetime.timezone.utc)
     rows = conn.execute(
         "SELECT client_id, last_heartbeat, last_money_depth, "
-        "last_queue_depth, last_depth_at FROM gateways ORDER BY client_id"
+        "last_queue_depth, last_depth_at FROM gateways "
+        "WHERE retired_at IS NULL ORDER BY client_id"
     ).fetchall()
+    # A RETIRED gateway is not waited for. LAB-PENDING 34: one that will
+    # never report again blocked this answer for ever, and the only way
+    # out was to pretend it had reported. `retire` is the way to say so --
+    # but they are NAMED here, every time, because "it will never report"
+    # is a claim somebody made and the floor is about to open on it.
+    retired = conn.execute(
+        "SELECT client_id, retired_at, retired_reason, last_money_depth "
+        "FROM gateways WHERE retired_at IS NOT NULL ORDER BY client_id"
+    ).fetchall()
+    for client_id, when, why, money in retired:
+        owed = (f" It last reported {money:,} money row(s) NOT delivered: "
+                "those tickets are not in this server's records."
+                if money else "")
+        print(f"  RETIRED  {client_id}: not waited for (retired {when}: "
+              f"{why}).{owed}")
+    if retired:
+        print()
     if not rows:
-        print("no commissioned gateways.")
+        print("no commissioned gateways in service.")
         return 0
 
     clear, waiting, silent, unknown = [], [], [], []
@@ -4509,6 +4636,62 @@ def cmd_push_aft(args) -> int:
           "THE GATEWAY WILL REFUSE IT unless its poller was started with "
           "--allow-server-aft. Watch `status`, and the gateway's "
           "lab_auto_actions rows, for what the machine said.")
+    return 0
+
+
+def cmd_retire(args) -> int:
+    """Take a gateway out of service, on purpose.
+
+    For a gateway that is gone and staying gone: scrapped, replaced, or a
+    test identity that is finished. The server stops expecting it -- no
+    hourly "rotation missed", not waited for by `recovery-status` -- and
+    removes its key, so the box cannot rejoin by being plugged in.
+
+    NOT for a gateway that is still on a machine. One that is retired
+    while it is polling goes on printing tickets from its pool and can no
+    longer report them: each is recognised by number, its amount is never
+    learned, and it has to be settled by hand. So a gateway seen in the
+    last two minutes is refused without --force.
+    """
+    conn = open_db(args.db)
+    service = Service(conn, bytes(32))
+    row = conn.execute(
+        "SELECT last_seen_at, retired_at, last_money_depth FROM gateways "
+        "WHERE client_id = ?", (args.client_id,)).fetchone()
+    if row is None:
+        print(f"{args.client_id} is not a gateway this server knows.",
+              file=sys.stderr)
+        return 2
+    seen, already, money = row
+    if already:
+        print(f"{args.client_id} was already retired {already}.")
+        return 0
+    when = machine.parse_time(seen)
+    recently = (when is not None and (datetime.datetime.now(
+        datetime.timezone.utc) - when).total_seconds() < 120)
+    if recently and not args.force:
+        print(f"{args.client_id} was seen {seen}, less than two minutes "
+              "ago: it is CONNECTED. Retiring a gateway that is still on a "
+              "machine leaves the tickets it prints from now on impossible "
+              "to redeem without a person. Unplug it first, or pass --force "
+              "if that is understood.", file=sys.stderr)
+        return 2
+    service.retire(args.client_id, args.reason)
+    print(f"{args.client_id} is retired: {args.reason}")
+    print("  - its key is removed; it cannot reconnect")
+    print("  - no more alerts about it, and `recovery-status` does not wait "
+          "for it")
+    print("  - everything it sent is kept; tickets it printed AND reported "
+          "are redeemed as before")
+    print("  - a number from its pool with no printed-ticket record behind "
+          "it is still recognised and still REFUSED: a pool number is not "
+          "money until the machine's record of the ticket has arrived")
+    if money:
+        print(f"  - NOTE: it last reported {money:,} money row(s) it had not "
+              "delivered. Those tickets are NOT in this server's records and "
+              "now never will be from this gateway.")
+    print(f"To bring it back:  python -m gateway.service --db {args.db} "
+          f"commission {args.client_id} --server-host <this server>")
     return 0
 
 
@@ -4995,7 +5178,8 @@ def cmd_status(args) -> int:
     print("GATEWAYS")
     for cid, seen, src, hb, epoch in conn.execute(
             "SELECT client_id, last_seen_at, last_source, last_heartbeat, "
-            "reported_epoch FROM gateways ORDER BY client_id"):
+            "reported_epoch FROM gateways WHERE retired_at IS NULL "
+            "ORDER BY client_id"):
         beat = json.loads(hb) if hb else {}
         pool = beat.get("pool_status") or {}
         egm = beat.get("egm_status") or {}
@@ -5040,9 +5224,22 @@ def cmd_status(args) -> int:
                   "it a new key.")
             print("    " + describe_maintenance(beat.get("maintenance")))
         age = service.oldest_live_batch_age_hours(cid)
-        print(f"    full issue: {service.pool_size(cid)} number(s); oldest "
-              "live numbers: " + ("nothing issued yet" if age is None else
-              f"{age:.1f}h old, rotation at {POOL_ROTATION_HOURS:.0f}h"))
+        print("    oldest live numbers: " + (
+            f"nothing issued yet; its first pool will be "
+            f"{service.pool_size(cid)}" if age is None else
+            f"{age:.1f}h old, rotation at {POOL_ROTATION_HOURS:.0f}h will "
+            f"issue {service.rotation_size(cid)} (max({MIN_REFILL}, used in "
+            "24h))"))
+    retired = conn.execute(
+        "SELECT client_id, retired_at, retired_reason, last_seen_at "
+        "FROM gateways WHERE retired_at IS NOT NULL ORDER BY client_id"
+    ).fetchall()
+    if retired:
+        print("RETIRED GATEWAYS (out of service by decision; not expected, "
+              "not alerted; `commission` brings one back)")
+        for cid, when, why, seen in retired:
+            print(f"  {cid}: retired {when} -- {why}; last seen "
+                  f"{seen or 'never'}")
     # QUEUED COMMANDS. push-aft and replace-pool both say "queued" and
     # then nothing ever says whether the thing was sent -- so on
     # 2026-11-13 two AFT pushes sat pending with the gateway's client
@@ -5303,6 +5500,16 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--expiration", type=int, default=0,
                    help="0 = none; otherwise MMDDYYYY or a day count (§8.3)")
     a.set_defaults(func=cmd_push_aft)
+
+    rt = sub.add_parser("retire", help="take a gateway out of service: no "
+                        "more alerts about it, key removed, records kept")
+    rt.add_argument("client_id")
+    rt.add_argument("--reason", required=True,
+                    help="why, in a few words; shown in `status` for as "
+                         "long as it stays retired")
+    rt.add_argument("--force", action="store_true",
+                    help="retire it although it is connected right now")
+    rt.set_defaults(func=cmd_retire)
 
     rk = sub.add_parser("rotate-key", help="replace a connected gateway's key "
                         "by exchange; nothing is typed and the key is "

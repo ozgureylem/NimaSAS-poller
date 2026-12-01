@@ -31,6 +31,39 @@ step. This was checked the blunt way: all 29 tools answered `--help`
 from `/`, in a virtual environment containing `pyserial` and nothing
 else.
 
+**AND THE HARNESS PINOUT IS THE PART THAT COST A DAY.** Measured on an
+EGT cabinet, 2026-11-30/12-01. A DB9 harness wired **2-3-5** -- which is
+RXD, TXD, GND on a standard PC DB9, i.e. the obvious wiring -- polled
+general polls perfectly and failed every multi-byte long poll. One wired
+**4-3-5** polls cleanly.
+
+So this port does **not** use the standard PC assignment: the line the
+cabinet drives arrives on **pin 4**, not pin 2. Pin 5 is signal ground in
+both. Pin 1 (DCD, or a shield) is not needed -- SAS needs TX, RX and
+signal ground and nothing else -- so a 4-3-5-1 bill-validator cable works
+with pin 1 left unconnected.
+
+    use      4 - 3 - 5
+    NOT      2 - 3 - 5
+
+**Why the wrong pinout is so expensive to diagnose.** With RX on a pin
+the cabinet does not drive, the gateway transmits correctly and listens
+to nothing, so what comes back is its own frame picked up as crosstalk
+from the adjacent transmit pin -- bytes that look like a reply, carry the
+CRC this host just computed, and arrive in roughly the number just sent.
+`SASLoopbackError` now names that condition in one line
+(`saspy/transport.py`); before it existed the same evidence read as a
+cable fault, an adapter fault, a cabinet fault and an earthing fault in
+turn.
+
+**Confirm a harness with the sweep, with no monitor attached:**
+
+    python3 examples/wire_diagnostics.py /dev/ttyS0 --address 1
+
+Section C must read 10/10. Sections A and B passing prove nothing on
+their own -- a general poll is one byte and survives a link that cannot
+carry a frame.
+
 **The adapter is the part people get wrong.** SAS marks the first byte
 of every message with a 9th bit, which this code produces as mark/space
 parity (`saspy/serial_port.py`). Plenty of cheap USB-RS232 bridges
