@@ -414,48 +414,12 @@ failures is the bar.
 
 ### Updating and restarting a gateway from the server
 
-No SSH and no `git pull` on the gateway: the server sends a signed
-release over the link the gateway already has. `SERVER-LINK.md` §2.8 and
-§2.9 explain how. Run these on the server, in its own checkout; the
-folder given to `release add` is a clone of THIS repository, kept up to
-date with `git pull`.
+A gateway takes new code, a restart and a new key from its server, over
+the link it already has, with no SSH and no `git pull` on the gateway.
+`LINK-PROTOCOL.md` §2 gives the messages. The commands that send them
+belong to a server, and no server is in this repository.
 
-```bash
-# Pack and sign a clone of this repository. Prints the release's NAME.
-python3 -m gateway.service --db cms.sqlite3 release add /path/to/clone-of-this-repository
-
-# What the server holds, and which gateways run which
-python3 -m gateway.service --db cms.sqlite3 release list
-
-# Send it to ONE gateway. Waits for zero credits, installs, restarts,
-# and goes back to the previous release if the services do not stay up.
-python3 -m gateway.service --db cms.sqlite3 update LAB-001 NAME
-
-# Install at once instead of waiting for zero credits
-python3 -m gateway.service --db cms.sqlite3 update LAB-001 NAME --now
-
-# Go back: name the earlier release. It is still on the gateway.
-python3 -m gateway.service --db cms.sqlite3 update LAB-001 EARLIER-NAME
-
-# Restart the poller, the client, or both, at once
-python3 -m gateway.service --db cms.sqlite3 restart LAB-001
-python3 -m gateway.service --db cms.sqlite3 restart LAB-001 client
-python3 -m gateway.service --db cms.sqlite3 restart LAB-001 both
-
-# Replace a gateway's key with nothing typed and nothing sent
-python3 -m gateway.service --db cms.sqlite3 rotate-key LAB-001
-
-# Take a gateway out of service: no more alerts about it, key removed
-python3 -m gateway.service --db cms.sqlite3 retire LAB-001 --reason "replaced by LAB-014"
-
-# The release each gateway is running, and the alerts each step raised
-python3 -m gateway.service --db cms.sqlite3 status
-```
-
-A gateway must have been installed with `deploy/install_gateway.py` (it
-enables the unit that performs these), and reaches it only while its
-client is connected. On the gateway, when an update fails without saying
-why:
+On the gateway, when an update fails without saying why:
 
 ```bash
 sudo journalctl -u nimasas-release-apply -n 40 --no-pager

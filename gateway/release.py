@@ -50,6 +50,15 @@ SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "tests"}
 SKIP_SUFFIXES = (".pyc", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
                  ".linkkey.json", ".key")
 SKIP_NAMES = {"gateway.ini"}
+# NEVER SENT TO A GATEWAY, whatever folder is packed. The server program
+# is not something a gateway runs, and since 2026-12-01 it is not public
+# either. Skipped here as well as kept out of the folder, because the day
+# somebody packs the wrong folder is the day this line matters.
+SKIP_FILES = {"gateway/service.py"}
+# What marks a folder as the PRIVATE repository. Packing that folder as
+# it stands would send the project's private documents and lab apparatus
+# to every gateway; `build_from_private` is the way to pack it.
+PRIVATE_MARKERS = ("docs/private", "deploy/mirror_to_public.py")
 
 
 class ReleaseError(Exception):
@@ -120,8 +129,15 @@ def check_archive(public_key: bytes, manifest, data: bytes) -> dict:
 
 # --- packing (server) ------------------------------------------------------
 
+def is_private_checkout(source: str | os.PathLike) -> bool:
+    root = Path(source)
+    return any((root / marker).exists() for marker in PRIVATE_MARKERS)
+
+
 def _wanted(relative: Path) -> bool:
     if any(part in SKIP_DIRS for part in relative.parts):
+        return False
+    if relative.as_posix() in SKIP_FILES:
         return False
     name = relative.name
     return name not in SKIP_NAMES and not name.endswith(SKIP_SUFFIXES)
@@ -137,6 +153,13 @@ def pack(source: str | os.PathLike, version: str) -> bytes:
     """
     check_version(version)
     root = Path(source)
+    if is_private_checkout(root):
+        raise ReleaseError(
+            f"{root} is the PRIVATE repository. Packed as it stands it "
+            "would send private documents and lab tools to gateways. Run "
+            "`release add` with NO folder: the server then builds the "
+            "release from this checkout through the same list that decides "
+            "what may be published.")
     files = sorted(p for p in root.rglob("*")
                    if p.is_file() and not p.is_symlink()
                    and _wanted(p.relative_to(root)))
@@ -168,6 +191,49 @@ def pack(source: str | os.PathLike, version: str) -> bytes:
         raise ReleaseError(f"the archive is {len(data)} bytes, over the "
                            f"{MAX_BYTES} limit")
     return data
+
+
+def build_from_private(private_root: str | os.PathLike, workdir: str | os.PathLike,
+                       *, python: str | None = None) -> Path:
+    """Lay out, in `workdir`, exactly what a gateway should be sent, from
+    the PRIVATE checkout the server itself runs from. Returns that folder,
+    ready for `pack`.
+
+    Operator, 2026-12-01: "build packing from the private folder". Until
+    then the laptop kept a second clone of the public repository only so
+    that `release add` had something safe to pack, and the release was as
+    fresh as the last time somebody remembered to pull it.
+
+    WHAT DECIDES THE CONTENTS is deploy/mirror_to_public.py, the same
+    allowlist, exclusions and secrets scan that decide what may be
+    published. It is run as a program, not imported, so nothing about it
+    has to be kept in step here: if the mirror would refuse a file, so
+    does this, and a gateway is never sent something that could not have
+    been made public. `pack` then drops the server program on top.
+    """
+    import subprocess
+    import sys as _sys
+    root = Path(private_root)
+    script = root / "deploy" / "mirror_to_public.py"
+    if not script.is_file():
+        raise ReleaseError(
+            f"{root} has no deploy/mirror_to_public.py, so it is not the "
+            "private checkout and cannot build a release from itself. Give "
+            "`release add` a folder holding the gateway code instead.")
+    out = Path(workdir) / "gateway-release"
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        done = subprocess.run(
+            [python or _sys.executable, str(script), str(out), "--root",
+             str(root)], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ReleaseError(f"could not run the mirror script: {e}") from e
+    if done.returncode != 0 or not (out / "gateway" / "client.py").is_file():
+        tail = "\n".join((done.stdout + done.stderr).strip().splitlines()[-12:])
+        raise ReleaseError(
+            "the mirror script refused to lay out a release, so nothing "
+            f"was packed. It said:\n{tail}")
+    return out
 
 
 # --- unpacking (the root step) ---------------------------------------------

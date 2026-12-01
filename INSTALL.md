@@ -366,7 +366,7 @@ port = 7000
 poller refuses to start without them, by name. `reconnect` belongs in
 `[connection]` and nowhere else — put it under `[machine]` and the
 poller honours it once and tells you to move it. `[server]` is only read
-when the gateway talks to a server; see `SERVER-LINK.md`.
+when the gateway talks to a server; see `LINK-PROTOCOL.md`.
 
 `COMMANDS.md` is the per-task command list from here on.
 
@@ -523,7 +523,7 @@ With `--server-ticket-authority`, every ticket is asked of the server and
 refused with `0x80` if nothing answers. A new gateway has no client id,
 no HMAC key and no server public key, so until it is commissioned **every
 ticket-in is handed back** — which is the designed behaviour, not a
-fault: a server outage must halt ticket-in. See `SERVER-LINK.md`.
+fault: a server outage must halt ticket-in. See `LINK-PROTOCOL.md`.
 
 ### What to watch on the first start
 

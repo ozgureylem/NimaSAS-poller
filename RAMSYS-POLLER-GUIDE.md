@@ -912,14 +912,19 @@ authenticated before its body is parsed (spec §10.3). Run it with
 `python3 -m gateway.client run --db <the poller's database>`, or with
 `deploy/nimasas-gateway-client.service`.
 
-### A8.2 The CMS stand-in (`gateway/service.py`)
+### A8.2 The CMS stand-in (not in this repository)
 
 The smallest honest version of your future gateway service (spec
 §11–12), so the poller and client can be tested end to end before your
 side exists. It speaks the §10 wire contract, signs pool batches, keeps a
 ticket table with the §12.2 state rules and lease ("Redeemed" only on
-positive completion), stores drained rows, and can push AFT. Set-up,
-commands and a step-by-step test are in `SERVER-LINK.md`.
+positive completion), stores drained rows, and can push AFT.
+
+**Since 2026-12-01 the stand-in's program is kept in the private
+repository and is not published here.** Ask the operator if you need a
+copy to test against. What your service has to speak is unchanged and is
+written down in `LINK-PROTOCOL.md` §2, the wire. The stand-in's own
+set-up and commands are in its guide, which comes with the program.
 
 **What it is not:** it isn't the CMS. Its database is one SQLite file, and
 **it mints its own validation numbers at random**, where your service will
@@ -950,7 +955,7 @@ V2.1 already carries the retention windows, the disaster-recovery replay
 and the validation-pool rules; this section lists what it does not, and
 marks what is specified but not yet built. Where the two disagree, this
 section describes the code. Field
-names marked as proposals in `SERVER-LINK.md` §4 are open until agreed
+names marked as proposals in `LINK-PROTOCOL.md` §2 are open until agreed
 with you.
 
 **Messages (spec §10.2).**
@@ -1079,7 +1084,7 @@ and the multi-denomination preamble (LP `0xB0`) are genuine gaps.
 | file | what it is | why it exists |
 |---|---|---|
 | `client.py` | the gateway client (§A8.1) | the second process of spec §4.3 |
-| `service.py` | the CMS stand-in (§A8.2) | so the gateway side can be proved before your service exists |
+| `service.py` | the CMS stand-in (§A8.2). **Private repository since 2026-12-01; not in this one** | so the gateway side can be proved before your service exists |
 | `frame.py` | the wire frame: length, version, client id, type, sequence, JSON, HMAC tag | so the server can route, authenticate and reject a frame **without parsing its body** |
 | `pool.py` | signed batches: canonical byte layout, the epoch acceptance rule, atomic replacement | the three places a pool goes wrong quietly if left to the caller |
 | `ed25519.py` | Ed25519 verification in the standard library only | the 32-bit gateways make a compiled crypto dependency an install problem. It is slow, which is acceptable for a top-up a couple of times an hour and nowhere else |
@@ -1167,7 +1172,7 @@ All read-only and database-only, so they are safe beside a running poller.
 | `INSTALL.md` | installing the poller on a gateway |
 | `MANUAL.md` | the user manual: each main tool's options, and how to build a SQL layer around a poller |
 | `COMMANDS.md` | commands that have worked, and how to re-measure on your own cabinet |
-| `SERVER-LINK.md` | the stand-in server, commissioning a gateway against it, a test sequence, and the wire payloads |
+| `LINK-PROTOCOL.md` | commissioning a gateway against a server, what the gateway does there, and the wire payloads |
 | `POLL_TEST_TOOL_WARNING.md`, `POLL_TEST_TOOL_MANUAL.md` | the bench tool's consequences and erase-before-redeploy checklist, and its use |
 | `legacy/meter_snapshot-…py` + README | the survey tool exactly as it was when the early floor surveys were taken, frozen so those snapshots can still be read against the tool that wrote them. Don't fix bugs in it |
 
