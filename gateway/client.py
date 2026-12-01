@@ -59,6 +59,8 @@ if __package__ in (None, ""):          # `python3 gateway/client.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gateway import ed25519, frame, release, rotation
+
+_UNSET = object()
 from gateway.db import (db_instance_id, ensure_link_schema, get_counter,
                         open_gateway_db, set_counter, utc_now)
 from gateway import machine
@@ -808,6 +810,7 @@ class Link:
         self.conn, self.cfg, self.db_path = conn, cfg, db_path
         self.only_tables = only_tables
         self.maintenance_timer = maintenance_timer
+        self._release_digest = _UNSET
         self.sock: socket.socket | None = None
         self.buffer = bytearray()
         self.buffer_since: float | None = None
@@ -1885,6 +1888,13 @@ class Link:
         # server can see every gateway's without asking. None on a plain
         # checkout, which has no VERSION file.
         beat["release"] = release.running_version(__file__)
+        # And what that release's files actually ARE, as one digest, for
+        # the server's `release audit` to hold against a record kept off
+        # the server. Worked out once: the tree under a running client
+        # does not change (an update restarts it).
+        if self._release_digest is _UNSET:
+            self._release_digest = release.running_digest(__file__)
+        beat["release_digest"] = self._release_digest
         # The highest row id the server has acknowledged, per table. A
         # server that holds less than this has lost rows, and can say so.
         beat["acked"] = acked_high_water(self.conn, self.tables)

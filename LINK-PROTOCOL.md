@@ -148,6 +148,14 @@ proposals, and RamSys should treat them as open until agreed.
              "asset_number": 246, "sas_version": "602"}}
 ```
 
+Two more fields say what code the gateway is running: `release`, the
+name in the `VERSION` file at the top of the installed tree, and
+`release_digest`, one SHA-256 over every file in that tree (sorted
+`name\0sha256\n` lines; Python's compiled files left out). Both are
+`null` on a plain checkout. A server that kept a record of each release
+it made can hold the digest against it. `python3 -m gateway.release
+digest` prints the same digest at the box.
+
 `machine` † is the open machine epoch: the cabinet the gateway is on now.
 It is `null` until the poller has identified one.
 

@@ -425,6 +425,22 @@ On the gateway, when an update fails without saying why:
 sudo journalctl -u nimasas-release-apply -n 40 --no-pager
 ```
 
+What code is installed here, as one digest, and whether it is the
+release it claims to be (the record file comes from whoever made the
+release):
+
+```bash
+cd /opt/nimasas/current
+```
+
+```bash
+python3 -m gateway.release digest
+```
+
+```bash
+python3 -m gateway.release digest --record ~/VERSION.release-record.json
+```
+
 ### The bench tool
 
 ```bash

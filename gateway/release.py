@@ -297,6 +297,99 @@ def unpack(data: bytes, destination: str | os.PathLike, version: str) -> Path:
     return target
 
 
+# --- what a release CONTAINS, as one number (the audit) ---------------------
+#
+# Operator, 2026-12-01: after a suspected compromise of the server, how do
+# we know what code a gateway is running? The server's own list of what it
+# sent is in the database an intruder could have rewritten. So a release
+# is described by a RECORD -- every file's SHA-256 and one digest over all
+# of them -- that is written when the release is made and KEPT OFF THE
+# SERVER. A gateway works out the same digest from the files it is
+# actually running from. Record and gateway agree, or they do not.
+#
+# WHAT THIS CANNOT PROVE. The gateway does its own arithmetic. A gateway
+# whose code was replaced by someone careful reports whatever digest they
+# choose, and compiled files under __pycache__ are not compared at all.
+# Agreement rules out the ordinary cases (a file edited by hand, a
+# half-applied update, a release nobody recorded); it does not make a
+# box that ran an intruder's code as root trustworthy again. That needs
+# the image written afresh.
+
+def content_digest(files: dict) -> str:
+    """One digest for a set of files: {name: sha256 hex} -> hex. The same
+    for the same names and contents, whatever order they were found in."""
+    whole = hashlib.sha256()
+    for name in sorted(files):
+        whole.update(name.encode("utf-8") + b"\0" + files[name].encode("ascii")
+                     + b"\n")
+    return whole.hexdigest()
+
+
+def archive_files(data: bytes, version: str) -> dict:
+    """{name: sha256} for every file in a release archive, named as it
+    will be under /opt/nimasas/releases/<version>."""
+    top = f"nimasas-{check_version(version)}"
+    files: dict = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for member in archive.getmembers():
+                parts = Path(member.name).parts
+                if member.isfile() and len(parts) > 1 and parts[0] == top:
+                    files["/".join(parts[1:])] = hashlib.sha256(
+                        archive.extractfile(member).read()).hexdigest()
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise ReleaseError(f"not a readable archive: {e}") from e
+    return files
+
+
+def tree_files(folder: str | os.PathLike) -> dict:
+    """{name: sha256} for an INSTALLED release folder. Python's compiled
+    files are left out (they are made on the gateway, not sent); anything
+    that is not a plain file is listed with what it is instead of a hash,
+    so a link planted in the tree cannot pass as nothing."""
+    root = Path(folder)
+    files: dict = {}
+    for path in sorted(root.rglob("*")):
+        relative = path.relative_to(root)
+        if "__pycache__" in relative.parts or path.name.endswith(".pyc"):
+            continue
+        if path.is_symlink():
+            files[relative.as_posix()] = "symlink"
+        elif path.is_file():
+            files[relative.as_posix()] = hashlib.sha256(
+                path.read_bytes()).hexdigest()
+    return files
+
+
+def record(version: str, data: bytes) -> dict:
+    """What to keep off the server about one release."""
+    files = archive_files(data, version)
+    return {"version": version, "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "content_digest": content_digest(files), "files": files}
+
+
+def compare_files(expected: dict, found: dict) -> list[str]:
+    """What differs between a record's files and a tree's, in words."""
+    out = [f"CHANGED  {n}" for n in sorted(expected)
+           if n in found and found[n] != expected[n]]
+    out += [f"MISSING  {n}" for n in sorted(expected) if n not in found]
+    out += [f"EXTRA    {n}" for n in sorted(found) if n not in expected]
+    return out
+
+
+def running_digest(module_file: str = __file__) -> str | None:
+    """The content digest of the tree this code is running from, or None
+    for a plain checkout (no VERSION file) or a tree that cannot be read."""
+    if running_version(module_file) is None:
+        return None
+    try:
+        return content_digest(
+            tree_files(Path(module_file).resolve().parent.parent))
+    except OSError:
+        return None
+
+
 def running_version(module_file: str = __file__) -> str | None:
     """The release this code is running from: the VERSION file at the top
     of its tree. None for a plain checkout, which has none."""
@@ -306,3 +399,55 @@ def running_version(module_file: str = __file__) -> str | None:
         return None
     text = text.strip()
     return text if VERSION_RE.match(text) else None
+
+
+def main(argv=None) -> int:
+    """`python3 -m gateway.release digest [folder] [--record FILE]`
+
+    ON A GATEWAY: what code is installed here, as one digest, for
+    comparing with the record kept off the server. With --record, the
+    comparison is made here and every differing file is named.
+    """
+    import argparse
+    import json
+    parser = argparse.ArgumentParser(description=main.__doc__.split("\n\n")[1])
+    parser.add_argument("command", choices=["digest"])
+    parser.add_argument("folder", nargs="?", default="/opt/nimasas/current",
+                        help="an installed release (default: the one running)")
+    parser.add_argument("--record", help="a <version>.release-record.json "
+                        "brought to this gateway from OFF the server")
+    args = parser.parse_args(argv)
+    folder = Path(args.folder)
+    try:
+        version = (folder / "VERSION").read_text().strip()
+        files = tree_files(folder)
+    except OSError as e:
+        print(f"cannot read a release in {folder}: {e}")
+        return 2
+    digest = content_digest(files)
+    print(f"release  {version}")
+    print(f"digest   {digest}   ({len(files)} files)")
+    if not args.record:
+        return 0
+    try:
+        wanted = json.loads(Path(args.record).read_text())
+        expected, named = wanted["files"], wanted["version"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"cannot read the record {args.record}: {e}")
+        return 2
+    if named != version:
+        print(f"DIFFERENT RELEASE: the record is for {named}")
+    differences = compare_files(expected, files)
+    if not differences and named == version:
+        print(f"MATCHES the record for {named}: every file is the one "
+              "that was released.")
+        return 0
+    for line in differences:
+        print(f"  {line}")
+    print(f"DOES NOT MATCH the record: {len(differences)} file(s) differ.")
+    return 1
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
