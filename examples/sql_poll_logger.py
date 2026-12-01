@@ -1004,12 +1004,37 @@ def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
         identity = getattr(state, "identity", None) or {}
         missing = [f for f in ("serial_number", "asset_number",
                                "sas_version") if not identity.get(f)]
-        msg = ("Table C-7 verified, but the verdict CANNOT BE REMEMBERED: "
-               f"the cabinet's identity is incomplete ({', '.join(missing)} "
-               "missing). It will be re-verified on every connection "
-               "until the identity poll answers in full.")
+        # HELD, NOT THROWN AWAY -- and the old wording was false.
+        #
+        # MEASURED 2026-11-30, and it is the ORDINARY case on a floor
+        # install, not an edge one:
+        #
+        #   23:10:34  interrogation 24 (first_connect): 0 games, 5.2s
+        #             -- the poller started before the SAS cable was
+        #             connected, so identity stayed empty
+        #   23:27:48  cable arrives -> comms_restored -> new epoch
+        #   23:28:28  verdict earned, CANNOT BE KEYED, discarded
+        #   23:28:29  the interrogation reads identity in full
+        #
+        # One second later the key existed. The verdict was discarded
+        # anyway, so the cabinet paid 38.7s of lockout and would pay it
+        # again on every reconnection for ever.
+        #
+        # And the message sent the operator to the cabinet for nothing:
+        # "the cabinet's identity is incomplete" is not what happened.
+        # The identity poll had not been ASKED yet this run. A cabinet
+        # that genuinely will not answer it is a different fault with a
+        # different response, and only interrogate() can tell them apart.
+        state.c7_verdict_unstored = (now, detail)
+        msg = ("Table C-7 verified, but the verdict cannot be filed YET: "
+               f"the identity poll has not answered in full this run "
+               f"({', '.join(missing)} not read). HOLDING the verdict; it "
+               "is filed the moment the identity poll answers, which the "
+               "interrogation does next. If this cabinet truly will not "
+               "give its identity, the interrogation says so separately "
+               "and THEN the verdict is earned again on every connection.")
         print(f"[{now}] {msg}", file=sys.stderr)
-        _record_poll_error(conn, now, "c7_verdict", "IdentityIncomplete",
+        _record_poll_error(conn, now, "c7_verdict", "VerdictHeldForIdentity",
                            msg)
         return
     try:
@@ -1030,6 +1055,38 @@ def remember_c7_verdict(conn, state, now: str, detail: str) -> None:
         print(f"[{now}] Table C-7 verified, but the verdict COULD NOT BE "
               f"STORED ({type(exc).__name__}: {exc}). This cabinet will "
               "be re-verified on every connection.", file=sys.stderr)
+
+
+def flush_c7_verdict(conn, state, now: str) -> bool:
+    """File a verdict that was earned before the identity poll answered.
+
+    The bridge for the ordering remember_c7_verdict() documents: on a
+    comms-restored cycle the C-7 verdict is reached BEFORE the
+    interrogation that reads serial, asset and SAS version, so the key
+    does not exist yet. Called right after identity is read, which is the
+    first moment it can succeed.
+
+    Returns whether anything was filed, so the caller can say so. Silent
+    when nothing is held, because the ordinary case is nothing held.
+    """
+    held = getattr(state, "c7_verdict_unstored", None)
+    if not held:
+        return False
+    if _verdict_key(state) is None:
+        # The identity poll answered, but not in full. Keep holding: a
+        # later attempt may complete it (the re-read runs up to 5 times),
+        # and discarding here would be the bug this function exists for.
+        return False
+    earned_at, detail = held
+    state.c7_verdict_unstored = None
+    remember_c7_verdict(conn, state, now,
+                        f"{detail} (verdict earned at {earned_at}, filed "
+                        "once the identity poll answered)")
+    print(f"[{now}] the Table C-7 verdict earned at {earned_at} is now "
+          "FILED against this cabinet's identity: the next connection "
+          "restores it instead of locking the machine out to earn it "
+          "again.")
+    return True
 
 
 def forget_c7_verdict(conn, identity: dict, now: str) -> None:
@@ -2636,6 +2693,9 @@ class PollState:
     # Said once per run, not once per poll: a cabinet in RTE answers every
     # general poll with its address, and LP 0x0E either takes or it does not.
     rte_recovery_attempted: bool = False
+    # A positive C-7 verdict earned before the identity poll answered, as
+    # (earned_at, detail). See remember_c7_verdict() and flush_c7_verdict().
+    c7_verdict_unstored: tuple | None = None
     multibyte_link_reported: bool = False
     interrogation_pending: float | None = None  # gap seconds, once recovered
     # --rte was asked for, and whether the machine has actually been put into
@@ -7101,6 +7161,25 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     # Wrapped, because an interrogation that died trying to UNLOCK a
     # cabinet would leave it locked -- the one outcome worse than locking
     # it for 47s.
+    # FILE A HELD VERDICT FIRST, then offer the early release.
+    #
+    # Order matters and it is the whole point: the hook calls
+    # restore_c7_verdict(), which reads the c7_verdicts table. A verdict
+    # earned minutes ago but unfiled for want of a key is invisible to it.
+    # Filing it here -- the first moment the key exists -- is what turns
+    # "38.7s of lockout on every reconnection for ever" into "38.7s once".
+    #
+    # Wrapped for the same reason as the hook below: a bookkeeping write
+    # must never be the reason a cabinet stays locked out.
+    try:
+        flush_c7_verdict(conn, state, now)
+    except Exception as e:                          # noqa: BLE001
+        print(f"[{now}] could not file the held Table C-7 verdict "
+              f"({type(e).__name__}: {e}); it will be earned again on the "
+              "next connection.", file=sys.stderr)
+        _record_poll_error(conn, now, "c7_verdict", "VerdictFlushFailed",
+                           f"{type(e).__name__}: {e}")
+
     if on_identity_known is not None:
         try:
             on_identity_known(identity)
@@ -9962,12 +10041,26 @@ def poll_and_log(
                       f"play during it is not a lost event")
             state.last_game_start_coin_in = None
             state.last_game_start_at = None
+            # THE HOOK BELONGS ON THIS PATH TOO, and its absence here was
+            # the other half of the 2026-11-30 defect. first_connect has
+            # carried it since the early-release work; comms_restored
+            # never did, so a reconnection could not release play on a
+            # restored verdict and always waited out the full C-7 sweep.
+            def _release_on_restore(_identity, _now=now) -> None:
+                if state.gaming_disabled_at is None:
+                    return
+                if restore_c7_verdict(conn, state, utc_now()):
+                    release_c7_play_lockout(client, conn, state, utc_now(),
+                                            monotonic_fn(),
+                                            c7_verdict_timeout_seconds)
+
             interrogate(client, conn, state, now, reason="comms_restored",
                         gap_seconds=gap,
                         heartbeat=_make_heartbeat(client, conn, now,
                                                   heartbeat_codes, rte=rte,
                                                   state=state),
-                        monotonic_fn=monotonic_fn)
+                        monotonic_fn=monotonic_fn,
+                        on_identity_known=_release_on_restore)
         except SASError as e:
             conn.execute(
                 "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
