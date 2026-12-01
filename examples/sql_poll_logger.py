@@ -11321,12 +11321,23 @@ def main() -> int:
               "unacknowledged row is not -- and --db-size-warning-mb is the "
               "backstop.")
     else:
-        print("  meters_history: written every cycle. It DRAINS to the server "
-              "and db_maintain prunes it 72 hours after the server "
-              "acknowledges each row, so the file levels off instead of "
-              "growing -- about 25 MB of meter history at the lab's measured "
-              "rate. Without a server taking the rows, nothing is "
-              "acknowledged and nothing is pruned: then it is unbounded, and "
+        # THE NUMBER IS NOT A LITERAL, because this is the second time it
+        # went stale. It said 72 hours and 25 MB from before the retention
+        # spec moved meters_history to 720 h on 2026-11-20 (A50) -- and the
+        # 72 h that remains in db_maintain belongs to machine_events, not
+        # here. Found by Fable on 2026-12-01 because the operator pasted
+        # this banner: it is the first thing anyone reads at a restart, and
+        # it stated a window out by a factor of ten against the
+        # --db-size-warning-mb it tells them to rely on.
+        from db_maintain import DEFAULT_RETENTION_HOURS as _RET
+        print(f"  meters_history: written every cycle. It DRAINS to the "
+              f"server and db_maintain prunes it {_RET:.0f} hours "
+              f"({_RET / 24:.0f} days) after the server acknowledges each "
+              "row, so the file levels off instead of growing -- on the "
+              "order of 250 MB of meter history at the lab's measured rate, "
+              "which is why --db-size-warning-mb is set where it is. "
+              "Without a server taking the rows, nothing is acknowledged "
+              "and nothing is pruned: then it is unbounded, and "
               "--db-size-warning-mb is the backstop.")
     print(
         f"  meters: {len(ALL_METER_FIELDS)} columns per row "

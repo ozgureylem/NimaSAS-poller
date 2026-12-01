@@ -41,6 +41,7 @@ thread, one select() loop.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import getpass
 import json
@@ -57,7 +58,7 @@ from pathlib import Path
 if __package__ in (None, ""):          # `python3 gateway/client.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gateway import ed25519, frame
+from gateway import ed25519, frame, release, rotation
 from gateway.db import (db_instance_id, ensure_link_schema, get_counter,
                         open_gateway_db, set_counter, utc_now)
 from gateway import machine
@@ -165,9 +166,18 @@ MAINTAIN_WAIT_LOOK_S = 2.0
 MAINTAIN_WAIT_RETRY_S = 600.0
 MAINTAIN_SCRIPT = Path(__file__).resolve().parent.parent / "examples" / "db_maintain.py"
 
+# A release of this gateway's own code, sent by the server
+# (gateway/release.py). Pieces are asked for one at a time, so a slow or
+# interrupted link costs a resume and not a restart.
+UPDATE_PIECE_MAX = 64 * 1024
+# How often the credit figure is looked at while a fetched release waits
+# for the machine to be idle, and how long the root-owned installer is
+# given to pick up a request before this client says nobody did.
+UPDATE_LOOK_S = 2.0
+UPDATE_PICKUP_S = 120.0
+
 UNSUPPORTED = {
     MessageType.ON_DEMAND_PULL: "ON_DEMAND_PULL (§10.7)",
-    MessageType.ROTATE_KEY: "ROTATE_KEY (§10.5)",
     MessageType.REVOKE: "REVOKE (§10.5)",
     MessageType.DISABLE: "DISABLE (§8.1)",
     MessageType.ENABLE: "ENABLE (§8.1)",
@@ -191,7 +201,14 @@ def load_keyfile(path: Path) -> dict:
                "hmac_key": bytes.fromhex(data["hmac_key"]),
                "server_public_key": bytes.fromhex(data["server_public_key"]),
                "server_host": str(data["server_host"]),
-               "server_port": int(data["server_port"])}
+               "server_port": int(data["server_port"]),
+               # A key rotation that has been answered and not yet
+               # confirmed (gateway/rotation.py). All three or none.
+               "next_key": (bytes.fromhex(data["next_key"])
+                            if data.get("next_key") else None),
+               "rotation_id": data.get("rotation_id") or None,
+               "rotation_g_pub": data.get("rotation_g_pub") or None,
+               "keyfile": path}
     except (OSError, KeyError, TypeError, ValueError) as e:
         raise SystemExit(
             f"cannot use key file {path}: {type(e).__name__}: {e}\n"
@@ -207,6 +224,47 @@ def load_keyfile(path: Path) -> dict:
                          f"{ed25519.PUBLIC_KEY_BYTES} bytes of hex")
     return cfg
 
+
+
+def save_keyfile(cfg: dict) -> None:
+    """Write the key file back, durably, without ever leaving a moment
+    when the gateway has no key on disk.
+
+    A new file, forced to the disk, renamed over the old one: a power cut
+    at any instant leaves either the whole old file or the whole new one.
+    That matters here more than anywhere. A gateway that answered a
+    rotation and lost the derived key to a half-written file would be
+    holding a key the server is about to stop accepting.
+
+    A Link built without a key file (a test, with its key in memory) has
+    nowhere to write and keeps the change in memory only.
+    """
+    path = cfg.get("keyfile")
+    if path is None:
+        return
+    path = Path(path)
+    data = {"client_id": cfg["client_id"], "hmac_key": cfg["hmac_key"].hex(),
+            "server_public_key": cfg["server_public_key"].hex(),
+            "server_host": cfg["server_host"], "server_port": cfg["server_port"]}
+    if cfg.get("next_key"):
+        data.update(next_key=cfg["next_key"].hex(),
+                    rotation_id=cfg["rotation_id"],
+                    rotation_g_pub=cfg["rotation_g_pub"])
+    temporary = path.with_name(path.name + ".new")
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(data, handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    try:
+        directory = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        pass                 # not every filesystem lets a directory be synced
 
 
 def claim_single_instance(db_path: str):
@@ -760,6 +818,22 @@ class Link:
         # still waiting to be told to the server.
         self.maintenance = None
         self.maintenance_report: tuple | None = None
+        # Set when a frame under the derived key has just been seen, so the
+        # next heartbeat goes at once: under a typed key the server gives
+        # nothing, and the pool should not wait fifteen seconds for the
+        # key that earns it.
+        self.key_just_rotated = False
+        # A release being fetched or waiting to be installed:
+        # {"manifest", "now", "wait", "deadline", "next_look", "asked_at",
+        #  "said"}.
+        self.update: dict | None = None
+        # What the root-owned installer left behind for the last request,
+        # still to be told to the server.
+        self.update_report: tuple | None = None
+        # When a restart was handed to the installer, so that silence can
+        # be told from success.
+        self.restart_asked_at: float | None = None
+        self.updates_dir = Path(db_path).resolve().parent / "updates"
         # A request that was deferred and asked to wait for zero credits:
         # {"command", "row_id", "deadline", "next_look", "next_start",
         #  "waited_from", "why"}. In memory only -- a client restart drops
@@ -868,8 +942,7 @@ class Link:
             try:
                 got = frame.decode(
                     bytes(self.buffer),
-                    key_for=lambda cid: (self.cfg["hmac_key"]
-                                         if cid == self.cfg["client_id"] else None),
+                    key_for=self._keys_for,
                     seq_floor=self._rx_floor,
                     expect_direction=frame.SERVER_TO_GATEWAY)
             except frame.FrameTooShort:
@@ -884,7 +957,354 @@ class Link:
             del self.buffer[:got.size]
             set_counter(self.conn, "rx_seq_floor", got.seq)
             self.conn.commit()
+            self._key_seen(got.key_index)
             yield got
+
+    # -- a release of this gateway's code, from the server --
+
+    def on_restart(self, payload: dict) -> None:
+        """The server says: restart these services.
+
+        This process restarts nothing. It cannot: it is unprivileged and
+        sandboxed. It writes two short words into a request that the
+        root-owned step acts on (gateway/update.py), which turns them
+        into unit names from its own fixed table.
+
+        NOT GATED ON CREDITS, unlike an update. The operator, 2026-11-30:
+        a restart is asked for because the poller is not working
+        properly, and what a poller in that state says about credits
+        cannot be relied on.
+
+        If the client is among the services named, this process is about
+        to be stopped. The outcome is then reported by the one that
+        starts in its place.
+        """
+        names = payload.get("services") if isinstance(payload, dict) else None
+        if (not isinstance(names, list) or not names
+                or any(n not in ("poller", "client") for n in names)):
+            self.alert("restart_refused", "a restart names 'poller' and/or "
+                       f"'client', not {names!r}")
+            return
+        request = self.updates_dir / "request.json"
+        if request.exists():
+            self.alert("restart_refused", "the installer is busy with an "
+                       "earlier request; ask again in a moment")
+            return
+        try:
+            self.updates_dir.mkdir(parents=True, exist_ok=True)
+            temporary = request.with_name("request.json.new")
+            temporary.write_text(json.dumps({"action": "restart",
+                                             "services": names}))
+            os.replace(temporary, request)
+        except OSError as e:
+            self.alert("restart_failed", f"cannot write the request: {e}")
+            return
+        self.restart_asked_at = time.monotonic()
+        log(f"restart of {' and '.join(names)} handed to the installer")
+
+    def _archive(self, version: str) -> Path:
+        return self.updates_dir / f"{version}.tar.gz"
+
+    def on_update_offer(self, payload: dict) -> None:
+        """The server says: move to this release.
+
+        THE SIGNATURE IS CHECKED BEFORE A BYTE IS ASKED FOR. The offer is
+        a short signed statement -- this version, this many bytes, this
+        hash -- so a release the server did not sign costs the gateway
+        nothing, not even the download.
+
+        This process cannot install anything, by construction: it has no
+        write access outside its data directory. It fetches the archive
+        there, checks it, and writes a request that a root-owned unit
+        acts on (gateway/update.py), which checks everything again.
+        """
+        try:
+            manifest = release.check_manifest(self.cfg["server_public_key"],
+                                              payload)
+        except release.ReleaseError as e:
+            self.alert("update_refused", str(e))
+            return
+        version = manifest["version"]
+        if version == release.running_version(__file__):
+            self.alert("update_done", f"already running {version}")
+            return
+        wait = payload.get("wait_for_zero_s", 0)
+        if isinstance(wait, bool) or not isinstance(wait, int) or wait < 0:
+            self.alert("update_refused", "wait_for_zero_s must be a whole "
+                       f"number of seconds, got {wait!r}")
+            return
+        try:
+            self.updates_dir.mkdir(parents=True, exist_ok=True)
+            for stale in self.updates_dir.glob("*.part"):
+                if stale.name != f"{version}.tar.gz.part":
+                    stale.unlink()
+        except OSError as e:
+            self.alert("update_failed", f"cannot use {self.updates_dir}: {e}")
+            return
+        self.update = {"manifest": manifest, "now": payload.get("now") is True,
+                       "said": False, "wait": wait,
+                       "deadline": time.monotonic() + wait,
+                       "next_look": 0.0, "asked_at": None}
+        archive = self._archive(version)
+        try:
+            if archive.exists():
+                release.check_archive(self.cfg["server_public_key"], manifest,
+                                      archive.read_bytes())
+                log(f"update: release {version} was already fetched")
+                self._update_fetched()
+                return
+        except (release.ReleaseError, OSError):
+            archive.unlink(missing_ok=True)
+        part = archive.with_name(archive.name + ".part")
+        have = part.stat().st_size if part.exists() else 0
+        if have > manifest["size"]:
+            part.unlink()
+            have = 0
+        log(f"update: fetching release {version} "
+            f"({manifest['size']} bytes, from {have})")
+        self.send(MessageType.UPDATE_WANT, {"version": version, "offset": have})
+
+    def on_update_data(self, payload: dict) -> None:
+        if self.update is None:
+            return                       # a piece of something abandoned
+        manifest = self.update["manifest"]
+        version = manifest["version"]
+        part = self._archive(version).with_name(f"{version}.tar.gz.part")
+        try:
+            have = part.stat().st_size if part.exists() else 0
+            if payload.get("version") != version or payload.get("offset") != have:
+                return                   # not the piece that was asked for
+            piece = base64.b64decode(payload["data"], validate=True)
+            if not 0 < len(piece) <= UPDATE_PIECE_MAX \
+                    or have + len(piece) > manifest["size"]:
+                raise ValueError(f"a piece of {len(piece)} bytes at {have}")
+            with open(part, "ab") as handle:
+                handle.write(piece)
+                handle.flush()
+                os.fsync(handle.fileno())
+            have += len(piece)
+            if have < manifest["size"]:
+                self.send(MessageType.UPDATE_WANT,
+                          {"version": version, "offset": have})
+                return
+            release.check_archive(self.cfg["server_public_key"], manifest,
+                                  part.read_bytes())
+            os.replace(part, self._archive(version))
+        except (KeyError, TypeError, ValueError, OSError,
+                release.ReleaseError) as e:
+            part.unlink(missing_ok=True)
+            self.update = None
+            self.alert("update_failed", f"release {version} could not be "
+                       f"fetched: {type(e).__name__}: {e}. Nothing was "
+                       "installed.")
+            return
+        self._update_fetched()
+
+    def _update_fetched(self) -> None:
+        manifest = self.update["manifest"]
+        (self.updates_dir / f"{manifest['version']}.json").write_text(
+            json.dumps(manifest))
+        self.alert("update_staged",
+                   f"release {manifest['version']} is fetched and verified "
+                   f"({manifest['size']} bytes); "
+                   + ("installing now" if self.update["now"] else
+                      "installing when the machine holds no credits"))
+        self.pump_update()
+
+    def pump_update(self, *, clock=None) -> None:
+        """Called every tick. Hands a fetched release to the installer when
+        the machine is idle (or at once, if told to), notices if nothing
+        picks the request up, and reports the last install's outcome."""
+        clock = clock or time.monotonic
+        self._collect_update_result()
+        if self.update_report is not None and self.sock is not None:
+            if self.alert(*self.update_report, quiet=True):
+                self.update_report = None
+        request = self.updates_dir / "request.json"
+        if self.restart_asked_at is not None:
+            if not request.exists():
+                self.restart_asked_at = None      # taken; its result follows
+            elif clock() - self.restart_asked_at > UPDATE_PICKUP_S:
+                request.unlink(missing_ok=True)
+                self.restart_asked_at = None
+                self.alert("restart_failed",
+                           "the restart was handed to the installer and "
+                           f"nothing picked it up in {UPDATE_PICKUP_S:.0f}s. "
+                           "Is nimasas-release-apply.path enabled on this "
+                           "gateway? Nothing was restarted.")
+        update = self.update
+        if update is None:
+            return
+        now = clock()
+        version = update["manifest"]["version"]
+        if update["asked_at"] is not None:
+            if request.exists() and now - update["asked_at"] > UPDATE_PICKUP_S:
+                request.unlink(missing_ok=True)
+                self.update = None
+                self.alert("update_failed",
+                           f"release {version} was handed to the installer "
+                           f"and nothing picked it up in {UPDATE_PICKUP_S:.0f}s. "
+                           "Is nimasas-release-apply.path enabled on this "
+                           "gateway? (`deploy/install_gateway.py install` "
+                           "enables it.) Nothing was installed.")
+            return
+        if not self._archive(version).exists():
+            return                       # still fetching
+        if not update["now"]:
+            if now < update["next_look"]:
+                return
+            update["next_look"] = now + UPDATE_LOOK_S
+            try:
+                idle = self._credits_read_zero()
+            except sqlite3.Error:
+                return
+            if not idle:
+                if now >= update["deadline"]:
+                    self.update = None
+                    self.alert("update_deferred",
+                               f"release {version} is fetched and was NOT "
+                               f"installed: the machine held credits for the "
+                               f"whole {update['wait'] / 60:.0f} min. It is "
+                               "kept; ask again and nothing is fetched twice.")
+                elif not update["said"]:
+                    update["said"] = True
+                    self.alert("update_waiting",
+                               f"release {version}: the machine holds "
+                               "credits; installing when they read zero, for "
+                               f"up to {update['wait'] / 60:.0f} min")
+                return
+        temporary = request.with_name("request.json.new")
+        temporary.write_text(json.dumps({"version": version}))
+        os.replace(temporary, request)
+        update["asked_at"] = now
+        log(f"update: release {version} handed to the installer; this "
+            "client is about to be restarted by it")
+
+    def _collect_update_result(self) -> None:
+        """The installer's verdict on the last request. It restarts this
+        client as part of installing, so the outcome is usually read by
+        the process that came up afterwards -- which is the point: a
+        client that can read it and say so is running."""
+        result = self.updates_dir / "result.json"
+        try:
+            data = json.loads(result.read_text())
+            result.unlink()
+        except (OSError, ValueError):
+            return
+        outcome = str(data.get("outcome"))
+        if outcome not in ("done", "failed", "refused"):
+            outcome = "failed"
+        if data.get("what") == "restart":
+            self.restart_asked_at = None
+            self.update_report = (f"restart_{outcome}", str(data.get("detail")))
+            log(f"restart {outcome}: {data.get('detail')}")
+            return
+        self.update = None
+        self.update_report = (
+            f"update_{outcome}",
+            f"{data.get('detail')} [this client is running release "
+            f"{release.running_version(__file__) or 'unknown'}]")
+        log(f"update {outcome}: {data.get('detail')}")
+
+    # -- key rotation (gateway/rotation.py) --
+
+    def _keys_for(self, client_id: str):
+        """The derived key first while a rotation waits to be confirmed,
+        then the current one: the server signs with the new key as soon as
+        it has it, and until then with the old."""
+        if client_id != self.cfg["client_id"]:
+            return None
+        if self.cfg.get("next_key"):
+            return (self.cfg["next_key"], self.cfg["hmac_key"])
+        return self.cfg["hmac_key"]
+
+    def _key_seen(self, key_index: int) -> None:
+        """The server has signed a frame with the derived key, so it holds
+        it. From this frame on, that is this gateway's key and the old one
+        is forgotten -- on disk first, then in memory."""
+        if not self.cfg.get("next_key") or key_index != 0:
+            return
+        old = dict(self.cfg)
+        self.cfg.update(hmac_key=self.cfg["next_key"], next_key=None,
+                        rotation_id=None, rotation_g_pub=None)
+        try:
+            save_keyfile(self.cfg)
+        except OSError as e:
+            # Not written, so not adopted: after a restart this gateway
+            # would come back with the old key and both ends must still
+            # agree. The server keeps accepting the old one meanwhile.
+            self.cfg.update(old)
+            self.alert("key_store_failed", f"{type(e).__name__}: {e}")
+            return
+        log("key rotated: now on the key agreed with the server; the "
+            "previous one is forgotten")
+        self.key_just_rotated = True
+
+    def on_rotate_key(self, payload: dict) -> None:
+        """Answer the server's half of a key exchange with ours.
+
+        NOTHING IS BELIEVED UNTIL THE SIGNATURE IS CHECKED. The frame was
+        authenticated with the current key, which is exactly the key this
+        exists to stop trusting: someone who saw it typed can forge the
+        frame. They cannot forge the signature on the public half, which
+        is made with the key that signs validation pools.
+
+        On a bad signature: no answer, the current key kept, an alert.
+
+        THE DERIVED KEY IS ON DISK BEFORE THE ANSWER LEAVES. If the answer
+        went first and the power failed, the server would hold a key this
+        gateway had never stored.
+
+        A REPEATED REQUEST GETS THE SAME ANSWER and derives nothing. The
+        first answer was lost; the server still has the private half that
+        matches it, and a second derivation would be a key it can never
+        reach.
+        """
+        try:
+            rotation_id = bytes.fromhex(payload["rotation_id"])
+            s_pub = bytes.fromhex(payload["s_pub"])
+            s_sig = bytes.fromhex(payload["s_sig"])
+            message = rotation.signed_message(self.cfg["client_id"],
+                                              rotation_id, s_pub)
+        except (KeyError, TypeError, ValueError, AttributeError) as e:
+            self.alert("rotation_refused", f"malformed ROTATE_KEY: {e}")
+            return
+        if (self.cfg.get("next_key")
+                and self.cfg.get("rotation_id") == rotation_id.hex()):
+            self.send(MessageType.ROTATE_ACK,
+                      {"rotation_id": rotation_id.hex(),
+                       "g_pub": self.cfg["rotation_g_pub"]})
+            return
+        if not ed25519.verify(self.cfg["server_public_key"], message, s_sig):
+            self.alert("rotation_signature_failure",
+                       "ROTATE_KEY was authenticated with this gateway's key "
+                       "but its public half is NOT signed by the server. "
+                       "Not answered; the key is unchanged. Somebody who "
+                       "knows this gateway's key is in the path.")
+            return
+        g_priv, g_pub = rotation.keypair()
+        try:
+            shared = rotation.shared_secret(g_priv, s_pub)
+        except ValueError as e:
+            self.alert("rotation_refused", str(e))
+            return
+        new_key = rotation.derive_key(self.cfg["hmac_key"], shared,
+                                      self.cfg["client_id"], rotation_id,
+                                      s_pub, g_pub)
+        del g_priv, shared
+        old = dict(self.cfg)
+        self.cfg.update(next_key=new_key, rotation_id=rotation_id.hex(),
+                        rotation_g_pub=g_pub.hex())
+        try:
+            save_keyfile(self.cfg)
+        except OSError as e:
+            self.cfg.update(old)
+            self.alert("key_store_failed", f"{type(e).__name__}: {e}")
+            return
+        log("key rotation: answered the server's exchange; waiting to see "
+            "it use the new key")
+        self.send(MessageType.ROTATE_ACK, {"rotation_id": rotation_id.hex(),
+                                           "g_pub": g_pub.hex()})
 
     # -- handlers --
 
@@ -1434,6 +1854,16 @@ class Link:
             self.on_validation_response(got.payload)
         elif kind == MessageType.AFT_TRANSFER:
             self.on_aft_transfer(got.payload)
+        elif kind == MessageType.RESTART:
+            self.on_restart(got.payload)
+        elif kind == MessageType.UPDATE_OFFER:
+            self.on_update_offer(got.payload)
+        elif kind == MessageType.UPDATE_DATA:
+            self.on_update_data(got.payload)
+        elif kind == MessageType.ROTATE_KEY:
+            self.on_rotate_key(got.payload)
+        elif kind == MessageType.ROTATE_CONFIRM:
+            pass      # its signature was the message; see _key_seen
         elif kind in UNSUPPORTED:
             self.alert("unsupported_message",
                        f"{UNSUPPORTED[kind]} is not implemented by this "
@@ -1451,6 +1881,10 @@ class Link:
         # An epoch id means nothing without the database it counts in: a
         # re-imaged gateway starts again from epoch 1.
         beat["db_instance_id"] = self.instance
+        # Which release of its own code this gateway is running, so the
+        # server can see every gateway's without asking. None on a plain
+        # checkout, which has no VERSION file.
+        beat["release"] = release.running_version(__file__)
         # The highest row id the server has acknowledged, per table. A
         # server that holds less than this has lost rows, and can say so.
         beat["acked"] = acked_high_water(self.conn, self.tables)
@@ -1569,6 +2003,7 @@ class Link:
                                      now + 1.0)
             self.pump_queries()
             self.pump_maintenance()
+            self.pump_update()
             readable, _, _ = select.select([self.sock], [], [], TICK_S)
             if readable:
                 chunk = self.sock.recv(65536)
@@ -1580,6 +2015,9 @@ class Link:
                 self.buffer += chunk
                 for got in self.frames():
                     self.dispatch(got)
+                if self.key_just_rotated:
+                    self.key_just_rotated = False
+                    self.heartbeat()
                 if not self.buffer:
                     self.buffer_since = None
             if (self.buffer and self.buffer_since is not None

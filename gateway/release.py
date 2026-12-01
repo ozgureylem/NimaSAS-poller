@@ -1,0 +1,242 @@
+"""A release of the gateway's code: how it is packed, named, signed, checked
+and unpacked. Used by all three parties to an update.
+
+    the server      packs a checkout, signs it, hands it out in pieces
+    the client      checks the signature before it downloads a byte, and
+                    the hash when it has them all
+    the root step   checks both AGAIN, then unpacks
+
+Operator, 2026-11-30: gateways have no internet, the server relays every
+update, the signing key is on the server, and "server is the unique
+authority". So the key that signs a release is the pool-signing key the
+gateway already holds the public half of. No new key to distribute, and
+one more thing that key authorises: validation numbers, key rotations,
+and now the code itself. Whoever holds it holds the floor. That was
+already true.
+
+WHAT IS SIGNED is not the archive but a short statement about it: the
+version, its size and its SHA-256. The statement is what travels in the
+offer, so the gateway can refuse a release BEFORE downloading it, and the
+hash ties the bytes to the statement afterwards.
+
+Nothing here opens a socket or touches systemd.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import re
+import tarfile
+from pathlib import Path
+
+from gateway import ed25519
+
+PREFIX = b"NIMASAS-RELEASE-v1\0"
+# The same rule as deploy/install_gateway.py and the image's own updater:
+# a version becomes a folder name under /opt/nimasas/releases.
+VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# A release of this project is under a megabyte. Sixty-four is room for it
+# to grow tenfold several times and still far below anything that could
+# fill a gateway's disk.
+MAX_BYTES = 64 * 1024 * 1024
+# What an archive must contain to be a gateway at all. A release without
+# its own installer cannot install itself, and one without the client
+# cannot be told to do anything ever again.
+REQUIRED = ("deploy/install_gateway.py", "gateway/client.py",
+            "gateway/release.py", "gateway/update.py",
+            "examples/sql_poll_logger.py", "deploy/nimasas-poller.service")
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "tests"}
+SKIP_SUFFIXES = (".pyc", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+                 ".linkkey.json", ".key")
+SKIP_NAMES = {"gateway.ini"}
+
+
+class ReleaseError(Exception):
+    """This release must not be installed; str() says why."""
+
+
+def check_version(version) -> str:
+    if not isinstance(version, str) or not VERSION_RE.match(version) \
+            or version.startswith("."):
+        raise ReleaseError(f"{version!r} is not a release name: letters, "
+                           "digits, dot, dash and underscore, at most 64")
+    return version
+
+
+def statement(version: str, size: int, sha256_hex: str) -> bytes:
+    """The bytes that are signed. Starts with 'N' like a rotation message
+    and unlike a pool batch (which starts with a zero byte); the text
+    after it differs from the rotation's, so no signature made for one
+    purpose can be presented for another."""
+    check_version(version)
+    digest = bytes.fromhex(sha256_hex)
+    if len(digest) != 32:
+        raise ReleaseError("a SHA-256 is 32 bytes")
+    if isinstance(size, bool) or not isinstance(size, int) \
+            or not 0 < size <= MAX_BYTES:
+        raise ReleaseError(f"a release is 1 to {MAX_BYTES} bytes, not {size!r}")
+    name = version.encode("ascii")
+    return (PREFIX + bytes([len(name)]) + name + size.to_bytes(8, "big")
+            + digest)
+
+
+def sign(seed: bytes, version: str, data: bytes) -> dict:
+    """SERVER. The offer's manifest for these bytes."""
+    digest = hashlib.sha256(data).hexdigest()
+    return {"version": version, "size": len(data), "sha256": digest,
+            "signature": ed25519.sign(seed, statement(version, len(data),
+                                                      digest)).hex()}
+
+
+def check_manifest(public_key: bytes, manifest) -> dict:
+    """Is this a statement the server made? Returns it, cleaned. Raises
+    ReleaseError otherwise. Needs no archive: this is the check made
+    before anything is downloaded."""
+    try:
+        version, size = manifest["version"], manifest["size"]
+        digest, signature = manifest["sha256"], bytes.fromhex(manifest["signature"])
+        message = statement(version, size, digest)
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ReleaseError(f"malformed release manifest: {e}") from e
+    if not ed25519.verify(public_key, message, signature):
+        raise ReleaseError(f"release {version} is NOT signed by this "
+                           "gateway's server")
+    return {"version": version, "size": size, "sha256": digest,
+            "signature": manifest["signature"]}
+
+
+def check_archive(public_key: bytes, manifest, data: bytes) -> dict:
+    """The manifest is the server's AND these are the bytes it describes."""
+    clean = check_manifest(public_key, manifest)
+    if len(data) != clean["size"]:
+        raise ReleaseError(f"release {clean['version']} should be "
+                           f"{clean['size']} bytes and is {len(data)}")
+    if hashlib.sha256(data).hexdigest() != clean["sha256"]:
+        raise ReleaseError(f"release {clean['version']} does not match its "
+                           "signed hash")
+    return clean
+
+
+# --- packing (server) ------------------------------------------------------
+
+def _wanted(relative: Path) -> bool:
+    if any(part in SKIP_DIRS for part in relative.parts):
+        return False
+    name = relative.name
+    return name not in SKIP_NAMES and not name.endswith(SKIP_SUFFIXES)
+
+
+def pack(source: str | os.PathLike, version: str) -> bytes:
+    """A checkout as one archive, the same bytes every time for the same
+    files: sorted, no owner, no timestamps. Regular files only.
+
+    Refuses a tree that is not a whole gateway (REQUIRED). Pack the PUBLIC
+    checkout: this takes everything it is pointed at, and a gateway should
+    be sent what a gateway runs.
+    """
+    check_version(version)
+    root = Path(source)
+    files = sorted(p for p in root.rglob("*")
+                   if p.is_file() and not p.is_symlink()
+                   and _wanted(p.relative_to(root)))
+    have = {p.relative_to(root).as_posix() for p in files}
+    missing = [r for r in REQUIRED if r not in have]
+    if missing:
+        raise ReleaseError(f"{root} is not a complete gateway checkout; "
+                           f"missing {', '.join(missing)}")
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=9,
+                      format=tarfile.PAX_FORMAT) as archive:
+        def add(name: str, content: bytes, mode: int) -> None:
+            info = tarfile.TarInfo(f"nimasas-{version}/{name}")
+            info.size, info.mode, info.mtime = len(content), mode, 0
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            archive.addfile(info, io.BytesIO(content))
+        add("VERSION", (version + "\n").encode(), 0o644)
+        for path in files:
+            name = path.relative_to(root).as_posix()
+            if name == "VERSION":
+                continue
+            add(name, path.read_bytes(),
+                0o755 if name.endswith((".sh", ".py")) else 0o644)
+    data = buffer.getvalue()
+    # gzip writes the time into its header; fix it so two packs agree.
+    data = data[:4] + bytes(4) + data[8:]
+    if len(data) > MAX_BYTES:
+        raise ReleaseError(f"the archive is {len(data)} bytes, over the "
+                           f"{MAX_BYTES} limit")
+    return data
+
+
+# --- unpacking (the root step) ---------------------------------------------
+
+def unpack(data: bytes, destination: str | os.PathLike, version: str) -> Path:
+    """Unpack into `destination`, which must not exist, and return it.
+
+    EVERY MEMBER IS CHECKED BEFORE ANY IS WRITTEN, and by this code rather
+    than by tarfile's own filters, which the Python on a gateway may be
+    too old to have. This runs as root on bytes that arrived over a
+    network: only regular files and directories, only under the one
+    top-level folder the version names, no absolute path, no "..", no
+    link of either kind, no device.
+    """
+    check_version(version)
+    target = Path(destination)
+    if target.exists():
+        raise ReleaseError(f"{target} already exists")
+    top = f"nimasas-{version}"
+    plan: list[tuple[str, tarfile.TarInfo]] = []
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise ReleaseError(f"not a readable archive: {e}") from e
+    with archive:
+        try:
+            members = archive.getmembers()
+        except (tarfile.TarError, OSError, EOFError) as e:
+            raise ReleaseError(f"not a readable archive: {e}") from e
+        total = 0
+        for member in members:
+            parts = Path(member.name).parts
+            if (member.name.startswith(("/", "\\")) or ".." in parts
+                    or not parts or parts[0] != top or "\\" in member.name):
+                raise ReleaseError(f"unsafe path in the archive: {member.name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise ReleaseError(f"{member.name!r} is not a plain file or "
+                                   "directory (a link or a device)")
+            total += member.size
+            if total > 8 * MAX_BYTES:
+                raise ReleaseError("the archive unpacks to far more than it "
+                                   "should")
+            if member.isfile() and len(parts) > 1:
+                plan.append(("/".join(parts[1:]), member))
+        names = {name for name, _ in plan}
+        missing = [r for r in REQUIRED if r not in names]
+        if missing:
+            raise ReleaseError("the archive is not a complete gateway; "
+                               f"missing {', '.join(missing)}")
+        stated = next((archive.extractfile(m).read().decode("ascii", "replace")
+                       .strip() for name, m in plan if name == "VERSION"), None)
+        if stated != version:
+            raise ReleaseError(f"the archive says it is {stated!r}, not "
+                               f"{version!r}")
+        target.mkdir(parents=True)
+        for name, member in plan:
+            out = target / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(archive.extractfile(member).read())
+            out.chmod(0o755 if member.mode & 0o100 else 0o644)
+    return target
+
+
+def running_version(module_file: str = __file__) -> str | None:
+    """The release this code is running from: the VERSION file at the top
+    of its tree. None for a plain checkout, which has none."""
+    try:
+        text = (Path(module_file).resolve().parent.parent / "VERSION").read_text()
+    except OSError:
+        return None
+    text = text.strip()
+    return text if VERSION_RE.match(text) else None

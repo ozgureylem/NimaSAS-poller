@@ -25,9 +25,9 @@ before RamSys has built the real one.
   install — SQLite is part of Python). It **mints its own validation
   numbers at random**; the real service uses RamSys's existing scheme
   (§11.2). Numbers it issues are lab numbers.
-- It does not implement `ON_DEMAND_PULL`, `ROTATE_KEY`, `REVOKE`,
-  `DISABLE` or `ENABLE`. The gateway client answers each of those with an
-  `ALERT` saying so.
+- It does not implement `ON_DEMAND_PULL`, `REVOKE`, `DISABLE` or
+  `ENABLE`. The gateway client answers each of those with an `ALERT`
+  saying so. `ROTATE_KEY` is implemented (§1.3a).
 
 Nothing here changes a gateway that is not asked to use it. Without
 `--server-ticket-authority` the poller behaves exactly as before, and the
@@ -93,6 +93,63 @@ secret: paste it into your SSH session to the gateway and nowhere else.
 
 Running `commission` again for the same `client_id` mints a new key,
 kills the old one and resets both sequence counters (§10.3, §10.5).
+
+### 1.3a The typed key is replaced at once, and is never sent
+
+The key `commission` prints is **provisional**. A person reads it and
+types it, so it is treated as exposed from the moment it appears:
+
+- it is good for **30 minutes**, and unused after that it is no key;
+- under it the server gives the gateway **nothing**: no pool, no drain,
+  no ticket answered, until it has been replaced;
+- on the gateway's **first connection** the two ends agree a new key and
+  the typed one stops working. This takes a fraction of a second and
+  needs nobody. The server's `serve` window shows a `key_rotated` alert,
+  and the gateway's pool arrives immediately after it.
+
+The new key is **never sent**. The link is signed, not encrypted, so a
+key sent over it would be readable by anyone listening. Each end makes a
+one-time key pair and sends only the public half; each combines its own
+private half with the other's public half and arrives at the same
+secret, which is mixed with the typed key to give the new one. The
+server signs its public half with the pool-signing key, so someone who
+saw the typed key and sits in the path still cannot substitute their
+own.
+
+| Someone who… | learns the new key? |
+|---|---|
+| listens on the network and does not know the typed key | no |
+| saw the typed key, with no access to the network | no |
+| saw the typed key **and** recorded the whole exchange | no |
+| knows the typed key and sits in the path | no — the signature fails and the gateway does not answer |
+| holds the pool-signing key, the typed key, and the path | yes |
+| controls the server | yes |
+
+Each end keeps the old key until it has seen the other use the new one,
+so a lost message strands nobody: the server repeats its offer, the
+gateway repeats the same answer, and a derived key the gateway never
+uses is given up after two minutes and the exchange begun again. The
+gateway writes the new key to disk before it answers.
+
+A key that is **working but should no longer be trusted** (it was seen,
+or it is old) can be replaced the same way from the server, with nothing
+typed anywhere:
+
+```
+python -m gateway.service rotate-key LAB-001
+```
+
+A key that was **removed** cannot be rotated, because the gateway cannot
+connect to be asked. That gateway is commissioned again, with a typed
+key over SSH.
+
+`status` shows `KEY: PROVISIONAL` while a typed key is still current,
+and says so if it expired unused.
+
+**Both ends must be recent enough.** A gateway client from before
+2026-11-30 does not know the exchange: commissioned by a current server
+it connects, is offered the exchange, never answers, and is given
+nothing. Update the gateway before commissioning it.
 
 **Size the pool before the first `serve`.** A full issue — the first pool,
 and every rotation — is 50 numbers unless you say otherwise, and it is set
@@ -377,12 +434,17 @@ one line per gateway from two signals read together:
 | `serial link: UP for 3.2 h` | polling normally |
 | `RECONNECTING for 95s, attempt 4 of 10` | the poller is alive and cannot open the port: a cable or adapter |
 | `DOWN for 2.0 h` | the poller gave up reopening the port; nothing is polling |
-| `last reported UP, but no meter row for 25 min` | the **poller** has stopped or hung; not a cable |
+| `port reported OPEN, but no meter row for 25 min` | the poller has stopped or hung, **or** the line is not carrying long polls (cable, signal ground). The server cannot tell which |
 
 The last line is the reason both signals are needed. The poller writes its
 link state only when it changes, so a poller that dies leaves "up" behind
-it; what exposes it is the meters going stale. The gateway also sends an
-`ALERT` of kind `sas_link_down`, once per outage, when the poller gives up.
+it; what exposes it is the meters going stale. **So does a line that has
+stopped carrying long polls** while the port stays open: on 2026-11-29 a
+gateway whose serial line had lost its earth reference showed exactly
+this, and the line used to read "not a cable fault". The server sees an
+open port and no meter, and cannot tell a stopped poller from a dead
+line; the status now says both. The gateway also sends an `ALERT` of kind
+`sas_link_down`, once per outage, when the poller gives up.
 
 ### 2.6 Maintenance on the server's say-so
 
@@ -581,6 +643,118 @@ a blank or all-zero serial claims nothing either, or every cleared
 cabinet would be "the same machine". Two real cabinets that share a
 serial number **would** trigger it, every time; there is no exception
 list yet.
+
+### 2.8 Updating a gateway's code from the server
+
+A gateway has no internet access. The server has, so the server is where
+a release comes from, and it sends it over the link the gateway already
+has. Nothing is fetched from anywhere else, and no new port is opened.
+
+**1. Give the server a release.** Point it at a checkout of the
+gateway's code (the public repository), and it packs, names and signs it:
+
+```
+python -m gateway.service --db <stand-in db> release add C:\path\to\NimaSAS-poller
+python -m gateway.service --db <stand-in db> release list
+```
+
+The name is the date and the start of the archive's hash unless you give
+`--version`. A name means one set of bytes for ever; adding different
+contents under a name already held is refused.
+
+**2. Tell one gateway to move to it.**
+
+```
+python -m gateway.service --db <stand-in db> update LAB-001 2026.12.01-ab12cd3
+```
+
+What happens, and the alert each step raises:
+
+| Step | Alert |
+|---|---|
+| the gateway checks the server's signature on the offer, **before it downloads anything** | `update_refused` if it fails |
+| it asks for the release a piece at a time, and resumes where it stopped if the link drops | `update_staged` when it has all of it and the hash matches |
+| it waits for the machine to hold **no credits** (30 minutes unless `--wait-for-zero N`) | `update_waiting`, then `update_deferred` if the machine never empties; the release is kept and not fetched again |
+| a root-owned step on the gateway checks the signature and hash **again**, unpacks the release, lets it install itself, and restarts the poller and the client | |
+| twenty seconds later it asks whether both are still running | `update_done` with the version now running, or `update_failed` after going **back to the previous release** |
+
+`--now` skips the wait. It restarts the poller whatever the machine is
+doing, so a cashout in progress may become a handpay; it is for a
+gateway whose poller is misbehaving anyway.
+
+`status` shows the release each gateway is running, and `release list`
+shows which gateways are on which. **Update one gateway and watch it
+before the rest.**
+
+To go back, name the earlier release: it is still on the gateway's disk
+and is switched to without being sent again.
+
+**Why there are two checks.** The gateway client is an ordinary,
+sandboxed process facing the network; it cannot write outside its data
+directory and cannot install anything. It leaves the archive and a
+one-line request there. The step that can install
+(`nimasas-release-apply.service`, started by its `.path` unit) runs as
+root, takes nothing from the request but the version name, and verifies
+the server's signature itself, against a copy of the server's public key
+it pinned in `/etc/nimasas` the first time. A client that had been taken
+over could ask for an update; it could not get code installed that the
+server did not sign.
+
+**The signing key is the server's pool-signing key**, the one whose
+public half every gateway already holds. Whoever holds it can issue
+validation numbers, replace gateway keys, and now replace gateway code.
+That is one key and one authority, by decision; protect the file
+accordingly.
+
+**What it needs on the gateway.** The image layout and the watcher that
+`deploy/install_gateway.py install` sets up. A gateway installed before
+2026-12-01, or by hand from a checkout, has no watcher: it fetches the
+release, asks, and after two minutes reports `update_failed` saying that
+nothing picked the request up. Run the installer on it once, by hand,
+and every later update can come from the server.
+
+### 2.9 Restarting a gateway's services from the server
+
+```
+python -m gateway.service --db <stand-in db> restart LAB-001
+python -m gateway.service --db <stand-in db> restart LAB-001 client
+python -m gateway.service --db <stand-in db> restart LAB-001 both
+```
+
+With nothing named it restarts the **poller**, which is what usually
+needs it. It happens **at once**, whatever the machine is doing: a
+restart is asked for because the poller is misbehaving, and a poller in
+that state cannot be trusted about credits, so nothing waits on them. A
+cashout in progress at that moment may become a handpay.
+
+About ten seconds later the gateway reports:
+
+| Alert | Meaning |
+|---|---|
+| `restart_done` | restarted, and still running ten seconds on |
+| `restart_failed` | restarted and did not stay up (`journalctl -u <unit>` on the gateway says why), or nothing on the gateway picked the request up |
+| `restart_refused` | the service is not enabled on that gateway, or the installer was busy with an update |
+
+When the client is among the services named, the gateway disconnects
+and reconnects in between, and the report comes from the client that
+started in its place.
+
+**It works the same way an update does.** The client writes a request
+naming `poller` and/or `client`; the root-owned step
+(`nimasas-release-apply`) turns those two words into unit names from its
+own table and restarts them. The request never carries a unit name or a
+command, and the step will not *start* a service that was never enabled.
+
+**What it cannot do** is reach a gateway whose client is not connected:
+the request travels through the client. A gateway that is off the
+network, or whose client has died, is brought back by systemd on the
+gateway itself (both units restart on failure) or by a person. If
+`status` does not show that gateway as seen seconds ago, the command
+waits in the queue until it returns.
+
+It needs the same things on the gateway as an update (§2.8): the image
+layout, the watcher, and a release from 2026-12-01 or later. An older
+release answers `update_refused: unreadable request`.
 
 ## 3. A test, with the prediction written down first
 
@@ -788,6 +962,54 @@ numbers     each: 1-byte length, then ASCII digits, in the order sent
 truncated list is a different message. A number is 18 decimal digits: the
 2-digit validation system ID, then 16. System ID `00` is refused in a pool
 (Table 15.8a makes it a denial).
+
+**`0x10` ROTATE_KEY** (S→G) † —
+`{"rotation_id", "s_pub", "s_sig"}`, all hex: 16 random bytes, the
+server's one-time X25519 public key (RFC 7748, raw, 32 bytes), and an
+Ed25519 signature by the pool-signing key over
+`"NIMASAS-ROTATE-v1\0" ‖ len(client_id) ‖ client_id ‖ rotation_id ‖ s_pub`
+(`len` is one byte). **It never carries key material.** The message
+starts with `N`; a pool signature covers a message starting with a zero
+byte, so one cannot be passed off as the other.
+
+**`0x16` ROTATE_ACK** (G→S) † — `{"rotation_id", "g_pub"}`, sent under
+the current key only after the derived key is on the gateway's disk.
+The 2026-11-10 design numbered this `0x15`, which `AFT_TRANSFER` took.
+
+**`0x17` ROTATE_CONFIRM** (S→G) † — `{}`. Its content is its signature:
+it is the first frame under the new key.
+
+Both ends compute `shared = X25519(own private, other's public)`, refuse
+an all-zero result, and derive
+`new = HKDF-SHA256(salt = current key, ikm = shared, info = the signed
+message ‖ g_pub, length = 32)` (RFC 5869). While a derived key waits,
+each end accepts frames under either key and signs with the old one
+until it has verified a frame from the other under the new one; the
+server begins signing with the new key as soon as it has derived it.
+A repeated `ROTATE_KEY` with the same `rotation_id` is answered with the
+same `ROTATE_ACK` and derives nothing.
+
+**`0x18` UPDATE_OFFER** (S→G) † —
+`{"version", "size", "sha256", "signature", "now", "wait_for_zero_s"}`.
+The signature is Ed25519, by the pool-signing key, over
+`"NIMASAS-RELEASE-v1\0" ‖ len(version) ‖ version ‖ size (8 bytes, big
+endian) ‖ sha256 (32 bytes)`. It covers a statement about the archive,
+not the archive, so it can be checked before anything is fetched.
+
+**`0x19` UPDATE_WANT** (G→S) † — `{"version", "offset"}`. The gateway
+asks for each piece, so it sets the pace.
+
+**`0x1A` UPDATE_DATA** (S→G) † — `{"version", "offset", "data"}`, `data`
+being base64 of at most 48 KiB. A piece for any offset but the one asked
+for is ignored.
+
+**`0x1B` RESTART** (S→G) † — `{"services": [...]}`, each of `"poller"`
+and `"client"`. Never a unit name and never a command.
+
+The archive is a gzip tar of regular files under one folder,
+`nimasas-<version>/`, containing a `VERSION` file that says the same. A
+gateway refuses, before writing anything, an archive with an absolute
+path, a `..`, a link of either kind or a device.
 
 **`0x20` VALIDATION_QUERY** (G→S) † —
 `{"query_id", "validation_number", "parsing_code", "reported_amount_cents", "asked_at"}`

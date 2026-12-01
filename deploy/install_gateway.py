@@ -50,7 +50,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 UNITS = ("nimasas-poller.service", "nimasas-gateway-client.service",
-         "nimasas-db-maintain.service", "nimasas-db-maintain.timer")
+         "nimasas-db-maintain.service", "nimasas-db-maintain.timer",
+         "nimasas-release-apply.service", "nimasas-release-apply.path")
+# Enabled by `install` itself, on a master image too. It is not a service
+# that polls or connects: it watches for one file, which only a
+# commissioned client told by its server ever writes. Without it the
+# server cannot update this gateway (gateway/update.py).
+ALWAYS_ON = ("nimasas-release-apply.path",)
 # What commissioning enables, in the order it should.
 ENABLE = ("nimasas-poller.service", "nimasas-gateway-client.service",
           "nimasas-db-maintain.timer")
@@ -145,8 +151,43 @@ def switch(layout: Layout, version: str) -> None:
     os.replace(new, layout.current)
 
 
+def _activate(layout: Layout, version: str, rendered: dict, reload: bool) -> None:
+    previous = current_version(layout)
+    if previous and previous != version:
+        layout.state.mkdir(parents=True, exist_ok=True)
+        (layout.state / "previous-version").write_text(previous + "\n")
+    switch(layout, version)
+    layout.systemd.mkdir(parents=True, exist_ok=True)
+    for unit, text in rendered.items():
+        (layout.systemd / unit).write_text(text)
+    if reload:
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        subprocess.run(["systemctl", "enable", "--now", *ALWAYS_ON], check=False)
+
+
+def activate(layout: Layout, version: str, *, reload=True, say=print) -> int:
+    """Make a release that is ALREADY on disk the current one: its unit
+    files, then the link. This is what going back to an earlier release
+    is, and what gateway/update.py calls when the server names a release
+    this gateway still holds."""
+    tree = layout.releases / version
+    try:
+        rendered = {u: render_unit((tree / "deploy" / u).read_text(), layout.user)
+                    for u in UNITS}
+    except (OSError, ValueError) as e:
+        say(f"REFUSED: release {version} cannot be activated: {e}")
+        return 2
+    _activate(layout, version, rendered, reload)
+    say(f"release {version} is now current")
+    return 0
+
+
 def install(layout: Layout, repo: Path, version: str, *, chown=True,
             reload=True, say=print) -> int:
+    """CALLED BY OLDER RELEASES. gateway/update.py runs the NEW release's
+    installer from the OLD release's process, so `Layout(root, user)` and
+    this signature are a contract between releases: add keyword arguments
+    with defaults, never change or remove these."""
     if not VERSION_RE.match(version):
         say(f"version {version!r} must be letters, digits, dot, dash or "
             "underscore (the updater's rule).")
@@ -184,20 +225,15 @@ def install(layout: Layout, repo: Path, version: str, *, chown=True,
         os.chown(layout.data, account.pw_uid, account.pw_gid)
 
     previous = current_version(layout)
-    if previous and previous != version:
-        (layout.state / "previous-version").write_text(previous + "\n")
-    switch(layout, version)
-
-    layout.systemd.mkdir(parents=True, exist_ok=True)
-    for unit, text in rendered.items():
-        (layout.systemd / unit).write_text(text)
-    if reload:
-        subprocess.run(["systemctl", "daemon-reload"], check=False)
+    _activate(layout, version, rendered, reload)
 
     say(f"installed release {version} (previous: {previous or 'none'})")
     say(f"  code    {Layout.code_path} -> {target}")
     say(f"  data    {Layout.data_path}  (owner {layout.user})")
-    say(f"  units   {', '.join(UNITS)}  -- written, NOT enabled")
+    say(f"  units   {', '.join(u for u in UNITS if u not in ALWAYS_ON)}  "
+        "-- written, NOT enabled")
+    say(f"          {', '.join(ALWAYS_ON)}  -- enabled: it only watches for "
+        "an update the server asks for")
     say("")
     say("Nothing was started. On a MASTER IMAGE stop here, then `seal`.")
     say("On a gateway being commissioned, as the gateway's user:")

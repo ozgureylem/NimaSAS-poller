@@ -1,0 +1,29 @@
+# Installs a release of the gateway's code that the SERVER sent.
+#
+# The gateway client is unprivileged and sandboxed. It can receive a
+# release over the server link and ask for it to be installed, by writing
+# /var/lib/nimasas/poller/updates/request.json; it cannot install anything.
+# This unit is the part that can. It runs one fixed action as root, takes
+# nothing from the request but a version name, and checks the server's
+# signature on the release again itself before unpacking a byte.
+#
+# Started by nimasas-release-apply.path, never by hand and never by a
+# timer. `python3 -m gateway.update` is run from the release that is
+# CURRENT when it starts, so the old code installs the new and can roll
+# back to itself if the new one does not come up.
+#
+# Paths are the image's layout (deploy/install_gateway.py); this unit is
+# not for a gateway installed any other way.
+[Unit]
+Description=NimaSAS: install a release sent by the server
+ConditionPathExists=/var/lib/nimasas/poller/updates/request.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/nimasas/current
+ExecStart=/usr/bin/python3 -m gateway.update apply
+# Unpack, install, restart, wait 20 s for health, and roll back if needed.
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nimasas-release-apply
