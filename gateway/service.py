@@ -3363,12 +3363,21 @@ class Server:
                 "WHERE state = 'pending' ORDER BY id").fetchall():
             connection = self.connections.get(client_id)
             if kind not in ("replace_pool", "aft_transfer", "maintain",
-                            "rotate_key", "update"):
+                            "rotate_key", "update", "restart"):
                 state, detail = "failed", f"unknown command {kind!r}"
             elif connection is None:
                 continue         # stays pending until that gateway connects
             elif svc.is_provisional(client_id):
                 continue         # ...and until it is off the typed key
+            elif kind == "restart":
+                # "sent", and the outcome follows as an ALERT:
+                # restart_done / _failed / _refused.
+                options = json.loads(
+                    svc.conn.execute("SELECT detail FROM commands WHERE id = ?",
+                                     (cmd_id,)).fetchone()[0])
+                await connection.send(MessageType.RESTART,
+                                      {"services": options["services"]})
+                state, detail = "sent", json.dumps(options, sort_keys=True)
             elif kind == "update":
                 # "sent" means OFFERED. The gateway checks the signature,
                 # fetches the pieces at its own pace, waits for the
@@ -4708,6 +4717,47 @@ def cmd_release(args) -> int:
     return 0
 
 
+def cmd_restart(args) -> int:
+    """Restart a gateway's poller, its client, or both, from here.
+
+    For a gateway that is CONNECTED and misbehaving: a poller that is
+    running and reading nonsense, or stuck. It happens at once, whatever
+    the machine is doing -- a poller in that state cannot be trusted
+    about credits, so nothing waits on them.
+
+    WHAT THIS CANNOT DO: reach a gateway whose client is not connected.
+    The request travels through the client. A gateway that is off the
+    network, or whose client has died, is restarted by systemd on the
+    gateway (both units have Restart=always) or by a person, not from
+    here. `status` shows "last seen"; if that is not seconds ago, this
+    command will sit in the queue until the gateway comes back.
+    """
+    conn = open_db(args.db)
+    service = Service(conn, bytes(32))
+    if service.key_for(args.client_id) is None:
+        print(f"{args.client_id} is not commissioned, or its key has been "
+              "removed.", file=sys.stderr)
+        return 2
+    services = ["poller", "client"] if args.what == "both" else [args.what]
+    conn.execute("INSERT INTO commands (created_at, client_id, kind, detail) "
+                 "VALUES (?, ?, 'restart', ?)",
+                 (utc_now(), args.client_id,
+                  json.dumps({"services": services}, sort_keys=True)))
+    conn.commit()
+    print(f"queued: restart the {' and the '.join(services)} on "
+          f"{args.client_id}, at once.")
+    print("It is sent within a second if that gateway is connected. Expect "
+          "restart_done in the `serve` window and in `status` about ten "
+          "seconds later, or restart_failed / restart_refused with the "
+          "reason."
+          + (" The gateway disconnects and reconnects in between: that is "
+             "the client restarting." if "client" in services else ""))
+    if "poller" in services:
+        print("NOTE: a cashout in progress at the moment the poller "
+              "restarts may become a handpay.")
+    return 0
+
+
 UPDATE_WAIT_MAX_MINUTES = 720.0
 
 
@@ -5010,7 +5060,7 @@ def cmd_status(args) -> int:
             note = ("  <- NOT SENT. Stays pending until that gateway's "
                     "`python3 -m gateway.client run` connects.")
         print(f"  {cmd_id:4d} {created} {cid} {kind} [{state}]{note}")
-        if detail and kind in ("maintain", "update"):
+        if detail and kind in ("maintain", "update", "restart"):
             print(f"       {detail}")
         if detail and kind == "aft_transfer":
             try:
@@ -5291,6 +5341,14 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--version", help="name for the release (default: "
                     "today's date and the start of its hash)")
     rl.set_defaults(func=cmd_release)
+
+    rs = sub.add_parser("restart", help="restart a connected gateway's "
+                        "poller, client, or both, at once")
+    rs.add_argument("client_id")
+    rs.add_argument("what", nargs="?", default="poller",
+                    choices=["poller", "client", "both"],
+                    help="default: poller")
+    rs.set_defaults(func=cmd_restart)
 
     up = sub.add_parser("update", help="tell a gateway to install a release "
                         "this server holds")

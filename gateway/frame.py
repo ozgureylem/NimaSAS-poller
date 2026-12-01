@@ -246,6 +246,9 @@ class MessageType:
     UPDATE_OFFER = 0x18       # S->G  a signed statement about a release
     UPDATE_WANT = 0x19        # G->S  version, offset
     UPDATE_DATA = 0x1A        # S->G  version, offset, one piece
+    # Operator, 2026-11-30: "server should be able to restart the services
+    # (if the gateway can't do it itself)". Names services, runs nothing.
+    RESTART = 0x1B            # S->G  which of the gateway's services
     VALIDATION_QUERY = 0x20   # G->S  ticket-in: number read from escrow (§9)
     VALIDATION_RESPONSE = 0x21  # S->G  ALLOW with amount, or REJECT + reason
     REDEMPTION_RESULT = 0x22  # G->S  completion status read from the machine
@@ -268,7 +271,7 @@ SERVER_TO_GATEWAY = frozenset({
     MessageType.ENABLE, MessageType.POOL_REPLACE,
     MessageType.VALIDATION_RESPONSE, MessageType.AFT_TRANSFER,
     MessageType.ROTATE_CONFIRM, MessageType.UPDATE_OFFER,
-    MessageType.UPDATE_DATA})
+    MessageType.UPDATE_DATA, MessageType.RESTART})
 assert GATEWAY_TO_SERVER | SERVER_TO_GATEWAY == KNOWN_TYPES
 assert not (GATEWAY_TO_SERVER & SERVER_TO_GATEWAY)
 

@@ -53,6 +53,13 @@ if __package__ in (None, ""):
 from gateway import ed25519, release  # noqa: E402
 
 SERVICES = ("nimasas-poller.service", "nimasas-gateway-client.service")
+# What a restart request may name, and nothing else: the request carries
+# these short words, never a unit name, so nothing a client writes can
+# reach `systemctl` as an argument.
+RESTARTABLE = {"poller": "nimasas-poller.service",
+               "client": "nimasas-gateway-client.service"}
+# A restarted service is asked after this long whether it is still up.
+RESTART_WAIT_S = 10.0
 # How long the restarted services are given before they are judged. The
 # poller's own start includes clearing a stuck event mode and reading the
 # cabinet's identity; twenty seconds is past that and short enough that a
@@ -125,6 +132,7 @@ def _switch(opt: Path, version: str) -> None:
 
 def apply(root: str | os.PathLike = "/", *, systemctl=_systemctl,
           sleep=time.sleep, health_wait: float = HEALTH_WAIT_S,
+          restart_wait: float = RESTART_WAIT_S,
           real_system: bool | None = None, say=print) -> int:
     root = Path(root)
     real = (str(root) == "/") if real_system is None else real_system
@@ -135,12 +143,15 @@ def apply(root: str | os.PathLike = "/", *, systemctl=_systemctl,
     units_dir = root / "etc/systemd/system"
     owner = data.stat().st_uid if data.exists() else 0
 
+    what = "update"
+
     def finish(outcome: str, detail: str, version=None, previous=None) -> int:
-        say(f"update {outcome}: {detail}")
+        say(f"{what} {outcome}: {detail}")
         try:
             updates.mkdir(parents=True, exist_ok=True)
             result = updates / "result.json"
             result.write_text(json.dumps({
+                "what": what,
                 "version": version, "outcome": outcome, "detail": detail,
                 "previous": previous,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}))
@@ -157,8 +168,49 @@ def apply(root: str | os.PathLike = "/", *, systemctl=_systemctl,
         return 0 if outcome == "done" else 1
 
     try:
-        version = release.check_version(json.loads(request_path.read_text())["version"])
-    except (OSError, ValueError, KeyError, TypeError, release.ReleaseError) as e:
+        request = json.loads(request_path.read_text())
+        if not isinstance(request, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError) as e:
+        return finish("refused", f"unreadable request: {e}")
+
+    if request.get("action") == "restart":
+        # NO NEW CODE, NO FILES, NO SIGNATURE: this restarts services that
+        # are already installed and already enabled, and does nothing
+        # else. The server asks for it when a poller is running and wrong
+        # (operator, 2026-11-30: forced, at any time, because a
+        # misbehaving poller's credit figure cannot be relied on). It
+        # will not START a service nobody enabled.
+        what = "restart"
+        names = request.get("services")
+        if (not isinstance(names, list) or not names
+                or any(n not in RESTARTABLE for n in names)):
+            return finish("refused", f"a restart names "
+                          f"{' and/or '.join(sorted(RESTARTABLE))}, not {names!r}")
+        chosen = [RESTARTABLE[n] for n in dict.fromkeys(names)]
+        enabled = [s for s in chosen if systemctl("is-enabled", s)[0] == 0]
+        skipped = [s for s in chosen if s not in enabled]
+        if not enabled:
+            return finish("refused", f"{', '.join(chosen)} "
+                          f"{'is' if len(chosen) == 1 else 'are'} not enabled "
+                          "on this gateway, so there is nothing to restart "
+                          "(it has not been commissioned)")
+        for service in enabled:
+            systemctl("restart", service)
+        sleep(restart_wait)
+        down = [s for s in enabled if systemctl("is-active", s)[0] != 0]
+        note = (f"; {', '.join(skipped)} not enabled, left alone"
+                if skipped else "")
+        if down:
+            return finish("failed", f"restarted {', '.join(enabled)} and "
+                          f"{', '.join(down)} did not stay up{note}. "
+                          "`journalctl -u <unit>` on the gateway says why")
+        return finish("done", f"restarted {', '.join(enabled)}; still "
+                      f"running {restart_wait:.0f}s later{note}")
+
+    try:
+        version = release.check_version(request["version"])
+    except (KeyError, TypeError, release.ReleaseError) as e:
         return finish("refused", f"unreadable request: {e}")
     previous = _current(opt)
     if previous == version:

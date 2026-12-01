@@ -830,6 +830,9 @@ class Link:
         # What the root-owned installer left behind for the last request,
         # still to be told to the server.
         self.update_report: tuple | None = None
+        # When a restart was handed to the installer, so that silence can
+        # be told from success.
+        self.restart_asked_at: float | None = None
         self.updates_dir = Path(db_path).resolve().parent / "updates"
         # A request that was deferred and asked to wait for zero credits:
         # {"command", "row_id", "deadline", "next_look", "next_start",
@@ -959,6 +962,46 @@ class Link:
 
     # -- a release of this gateway's code, from the server --
 
+    def on_restart(self, payload: dict) -> None:
+        """The server says: restart these services.
+
+        This process restarts nothing. It cannot: it is unprivileged and
+        sandboxed. It writes two short words into a request that the
+        root-owned step acts on (gateway/update.py), which turns them
+        into unit names from its own fixed table.
+
+        NOT GATED ON CREDITS, unlike an update. The operator, 2026-11-30:
+        a restart is asked for because the poller is not working
+        properly, and what a poller in that state says about credits
+        cannot be relied on.
+
+        If the client is among the services named, this process is about
+        to be stopped. The outcome is then reported by the one that
+        starts in its place.
+        """
+        names = payload.get("services") if isinstance(payload, dict) else None
+        if (not isinstance(names, list) or not names
+                or any(n not in ("poller", "client") for n in names)):
+            self.alert("restart_refused", "a restart names 'poller' and/or "
+                       f"'client', not {names!r}")
+            return
+        request = self.updates_dir / "request.json"
+        if request.exists():
+            self.alert("restart_refused", "the installer is busy with an "
+                       "earlier request; ask again in a moment")
+            return
+        try:
+            self.updates_dir.mkdir(parents=True, exist_ok=True)
+            temporary = request.with_name("request.json.new")
+            temporary.write_text(json.dumps({"action": "restart",
+                                             "services": names}))
+            os.replace(temporary, request)
+        except OSError as e:
+            self.alert("restart_failed", f"cannot write the request: {e}")
+            return
+        self.restart_asked_at = time.monotonic()
+        log(f"restart of {' and '.join(names)} handed to the installer")
+
     def _archive(self, version: str) -> Path:
         return self.updates_dir / f"{version}.tar.gz"
 
@@ -1077,12 +1120,23 @@ class Link:
         if self.update_report is not None and self.sock is not None:
             if self.alert(*self.update_report, quiet=True):
                 self.update_report = None
+        request = self.updates_dir / "request.json"
+        if self.restart_asked_at is not None:
+            if not request.exists():
+                self.restart_asked_at = None      # taken; its result follows
+            elif clock() - self.restart_asked_at > UPDATE_PICKUP_S:
+                request.unlink(missing_ok=True)
+                self.restart_asked_at = None
+                self.alert("restart_failed",
+                           "the restart was handed to the installer and "
+                           f"nothing picked it up in {UPDATE_PICKUP_S:.0f}s. "
+                           "Is nimasas-release-apply.path enabled on this "
+                           "gateway? Nothing was restarted.")
         update = self.update
         if update is None:
             return
         now = clock()
         version = update["manifest"]["version"]
-        request = self.updates_dir / "request.json"
         if update["asked_at"] is not None:
             if request.exists() and now - update["asked_at"] > UPDATE_PICKUP_S:
                 request.unlink(missing_ok=True)
@@ -1140,6 +1194,11 @@ class Link:
         outcome = str(data.get("outcome"))
         if outcome not in ("done", "failed", "refused"):
             outcome = "failed"
+        if data.get("what") == "restart":
+            self.restart_asked_at = None
+            self.update_report = (f"restart_{outcome}", str(data.get("detail")))
+            log(f"restart {outcome}: {data.get('detail')}")
+            return
         self.update = None
         self.update_report = (
             f"update_{outcome}",
@@ -1795,6 +1854,8 @@ class Link:
             self.on_validation_response(got.payload)
         elif kind == MessageType.AFT_TRANSFER:
             self.on_aft_transfer(got.payload)
+        elif kind == MessageType.RESTART:
+            self.on_restart(got.payload)
         elif kind == MessageType.UPDATE_OFFER:
             self.on_update_offer(got.payload)
         elif kind == MessageType.UPDATE_DATA:

@@ -713,6 +713,49 @@ release, asks, and after two minutes reports `update_failed` saying that
 nothing picked the request up. Run the installer on it once, by hand,
 and every later update can come from the server.
 
+### 2.9 Restarting a gateway's services from the server
+
+```
+python -m gateway.service --db <stand-in db> restart LAB-001
+python -m gateway.service --db <stand-in db> restart LAB-001 client
+python -m gateway.service --db <stand-in db> restart LAB-001 both
+```
+
+With nothing named it restarts the **poller**, which is what usually
+needs it. It happens **at once**, whatever the machine is doing: a
+restart is asked for because the poller is misbehaving, and a poller in
+that state cannot be trusted about credits, so nothing waits on them. A
+cashout in progress at that moment may become a handpay.
+
+About ten seconds later the gateway reports:
+
+| Alert | Meaning |
+|---|---|
+| `restart_done` | restarted, and still running ten seconds on |
+| `restart_failed` | restarted and did not stay up (`journalctl -u <unit>` on the gateway says why), or nothing on the gateway picked the request up |
+| `restart_refused` | the service is not enabled on that gateway, or the installer was busy with an update |
+
+When the client is among the services named, the gateway disconnects
+and reconnects in between, and the report comes from the client that
+started in its place.
+
+**It works the same way an update does.** The client writes a request
+naming `poller` and/or `client`; the root-owned step
+(`nimasas-release-apply`) turns those two words into unit names from its
+own table and restarts them. The request never carries a unit name or a
+command, and the step will not *start* a service that was never enabled.
+
+**What it cannot do** is reach a gateway whose client is not connected:
+the request travels through the client. A gateway that is off the
+network, or whose client has died, is brought back by systemd on the
+gateway itself (both units restart on failure) or by a person. If
+`status` does not show that gateway as seen seconds ago, the command
+waits in the queue until it returns.
+
+It needs the same things on the gateway as an update (§2.8): the image
+layout, the watcher, and a release from 2026-12-01 or later. An older
+release answers `update_refused: unreadable request`.
+
 ## 3. A test, with the prediction written down first
 
 | # | do this | predict this |
@@ -959,6 +1002,9 @@ asks for each piece, so it sets the pace.
 **`0x1A` UPDATE_DATA** (S→G) † — `{"version", "offset", "data"}`, `data`
 being base64 of at most 48 KiB. A piece for any offset but the one asked
 for is ignored.
+
+**`0x1B` RESTART** (S→G) † — `{"services": [...]}`, each of `"poller"`
+and `"client"`. Never a unit name and never a command.
 
 The archive is a gzip tar of regular files under one folder,
 `nimasas-<version>/`, containing a `VERSION` file that says the same. A
