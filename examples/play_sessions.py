@@ -283,7 +283,16 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     -- rte_total_overmax_credits carries the summed EXCESS, which is what
     -- a reviewer needs to size the error.
     rte_total_overmax_games INTEGER,
+    -- The excess in GAME credits, raw.
     rte_total_overmax_credits INTEGER,
+    -- The same excess in MONEY, converted at the moment of the bet with
+    -- that game's own denomination -- because the factor changes per game
+    -- on a multi-denom cabinet, so converting a summed credit figure
+    -- afterwards is not possible. Requested by Fable 2026-12-02: loyalty
+    -- is computed in money, and only the EXCESS is left out of the points
+    -- (operator: "Only the excess"), so a 12-credit bet against a
+    -- 10-credit maximum still earns on 10.
+    rte_total_overmax_cents INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -384,7 +393,16 @@ CREATE TABLE IF NOT EXISTS money_events (
     -- rte_total_overmax_credits carries the summed EXCESS, which is what
     -- a reviewer needs to size the error.
     rte_total_overmax_games INTEGER,
+    -- The excess in GAME credits, raw.
     rte_total_overmax_credits INTEGER,
+    -- The same excess in MONEY, converted at the moment of the bet with
+    -- that game's own denomination -- because the factor changes per game
+    -- on a multi-denom cabinet, so converting a summed credit figure
+    -- afterwards is not possible. Requested by Fable 2026-12-02: loyalty
+    -- is computed in money, and only the EXCESS is left out of the points
+    -- (operator: "Only the excess"), so a 12-credit bet against a
+    -- 10-credit maximum still earns on 10.
+    rte_total_overmax_cents INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -442,7 +460,16 @@ CREATE TABLE IF NOT EXISTS segment_state (
     rte_total_win_cents INTEGER,
     rte_total_wins_unconverted INTEGER,
     rte_total_overmax_games INTEGER,
+    -- The excess in GAME credits, raw.
     rte_total_overmax_credits INTEGER,
+    -- The same excess in MONEY, converted at the moment of the bet with
+    -- that game's own denomination -- because the factor changes per game
+    -- on a multi-denom cabinet, so converting a summed credit figure
+    -- afterwards is not possible. Requested by Fable 2026-12-02: loyalty
+    -- is computed in money, and only the EXCESS is left out of the points
+    -- (operator: "Only the excess"), so a 12-credit bet against a
+    -- 10-credit maximum still earns on 10.
+    rte_total_overmax_cents INTEGER,
     -- The max bet the over-max check compares against, and where it came
     -- from. Written by the poller's cycle, the only place that knows BOTH
     -- the selected game (a meter) and the configuration (an interrogation
@@ -512,7 +539,9 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
             "COALESCE(rte_total_wins_unconverted, 0), "
             "rte_total_overmax_games = COALESCE(rte_total_overmax_games, 0), "
             "rte_total_overmax_credits = "
-            "COALESCE(rte_total_overmax_credits, 0) "
+            "COALESCE(rte_total_overmax_credits, 0), "
+            "rte_total_overmax_cents = "
+            "COALESCE(rte_total_overmax_cents, 0) "
             "WHERE id = 1")
     conn.commit()
 
@@ -1224,7 +1253,7 @@ GAME_END = 0x7F     # 12.5.4
 _RTE_TOTALS = ("rte_total_games", "rte_total_wager_cents",
                "rte_total_win_credits", "rte_total_win_cents",
                "rte_total_wins_unconverted", "rte_total_overmax_games",
-               "rte_total_overmax_credits")
+               "rte_total_overmax_credits", "rte_total_overmax_cents")
 
 
 def read_rte_totals(conn: sqlite3.Connection) -> dict:
@@ -1323,6 +1352,19 @@ def note_rte_event(conn: sqlite3.Connection, code: int,
                 sets.append("rte_total_overmax_credits = "
                             "rte_total_overmax_credits + ?")
                 binds.append(over)
+                # And in MONEY, converted HERE with this game's own
+                # factor. It cannot be done later: on a multi-denom
+                # cabinet a summed credit figure has no single rate.
+                # `wager` and `credits` are this event's own two fields,
+                # so the factor is exact rather than looked up -- and
+                # when they do not divide evenly the excess stays in
+                # credits only, because a money figure from a
+                # disagreement is worse than none.
+                if (isinstance(wager, int) and isinstance(credits, int)
+                        and credits > 0 and wager % credits == 0):
+                    sets.append("rte_total_overmax_cents = "
+                                "rte_total_overmax_cents + ?")
+                    binds.append(over * (wager // credits))
             conn.execute(
                 f"UPDATE segment_state SET {', '.join(sets)}, "
                 f"updated_at = ? WHERE id = 1 AND rte_total_games IS NOT NULL",
