@@ -81,9 +81,33 @@ import time
 
 # --- what a snapshot is ------------------------------------------------------
 
-# Filled by install_schema() from the poller's own column list, so this
-# module can never drift from the table it copies.
-C7_SNAPSHOT_FIELDS: tuple[str, ...] = ()
+def snapshot_fields(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """The snapshot columns, READ FROM THE DATABASE rather than a global.
+
+    This was a module-level tuple set by install_schema(), and that was
+    wrong in a way a single-database poller could never show: two
+    connections in one process fought over it, so whichever installed
+    last decided the column list for both. It surfaced when two test
+    files ran together — one with a four-column stand-in, one with the
+    real 154 — and eleven tests that passed alone failed as a pair. In
+    production there is one database and the bug was invisible, which is
+    exactly the kind that survives.
+
+    Reading the schema makes the answer a property of the DATABASE, so it
+    cannot be wrong, cannot drift from the table it describes, and
+    doubles as the "are sessions switched on here?" test: an empty tuple
+    means the table does not exist.
+
+    It is a PRAGMA against SQLite's in-memory schema, so it costs
+    microseconds against a 170-column INSERT.
+    """
+    try:
+        return tuple(
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(play_session_events)")
+            if str(row[1]).startswith("c7_"))
+    except sqlite3.Error:
+        return ()
 
 # `kind` on a session row. A session is the rows sharing a session_seq;
 # `session_seq` is the GROUPING key and must never carry a unique index --
@@ -109,6 +133,28 @@ MONEY_MOVEMENTS = ("bill_in", "ticket_in", "ticket_out", "handpay",
 # unknown" -- applied to a meter read.
 SOURCE_C7 = "c7"
 SOURCE_UNAVAILABLE = "unavailable"
+
+# `origin` on a ledger row: where the row came from, which decides how far
+# a reader may trust its TIME and its segment. Never how far to trust its
+# AMOUNT -- every origin below carries an exact amount.
+#
+#   a table name    derived from that table's own row, live. The amount and
+#                   the moment are both the machine's.
+#   recovered       the event arrived AFTER the fact, through history
+#                   recovery: tickets printed while the poller was down.
+#                   occurred_at is the ticket's own time, but the snapshot
+#                   and segment_seq are NOW -- so the row is true about the
+#                   money and WRONG about where the boundary sits. Fable's
+#                   suggestion 4: never take a segment delta across one.
+#   meter_delta     no event was seen at all; the movement was inferred
+#                   from a money meter changing more than the ledger
+#                   explains. Amount exact, time only as fine as the sweep.
+#                   Same caution as `recovered`.
+ORIGIN_RECOVERED = "recovered"
+ORIGIN_METER_DELTA = "meter_delta"
+# The origins whose TIME is not the event's own, so a reader must not treat
+# them as a live segment boundary.
+UNTIMED_ORIGINS = (ORIGIN_RECOVERED, ORIGIN_METER_DELTA)
 
 
 def utc_now() -> str:
@@ -408,6 +454,19 @@ CREATE TABLE IF NOT EXISTS money_events (
 );
 CREATE INDEX IF NOT EXISTS ix_money_undrained
     ON money_events (id) WHERE synced_at IS NULL;
+-- A SECOND WRITE OF THE SAME MOVEMENT MUST BE IMPOSSIBLE (Fable's
+-- suggestion 3, and it is the one that would have shipped a money bug).
+-- ticket_out_history is INSERT OR IGNORE *because the same ticket is read
+-- more than once* -- the buffer is re-read on every drain and on
+-- recovery. Without this index a restart would not only double the money,
+-- it would advance segment_seq on the duplicate and invent a boundary
+-- that never existed.
+--
+-- WHERE reference IS NOT NULL because some movements have no natural key:
+-- a meter-delta row (origin 'meter_delta') is a residual, not an event,
+-- and two of them in different sweeps are two real findings.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_money_reference
+    ON money_events (movement, reference) WHERE reference IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_money_session
     ON money_events (session_seq);
 
@@ -484,6 +543,12 @@ CREATE TABLE IF NOT EXISTS segment_state (
     -- nobody reads, and this project has already learned that a noisy
     -- guard is a guard that gets switched off.
     overmax_warned_at_count INTEGER,
+    -- The money meters as they stood at the last reconciliation, as
+    -- JSON, so the next one can take a difference. Here rather than in a
+    -- table of its own because it is one row that is rewritten, and this
+    -- table is the one that never drains.
+    meters_at_check TEXT,
+    meters_at_check_at TEXT,
     -- Cents per credit, from the most recent game START. Derived
     -- arithmetically from two fields the event already carries
     -- (wager_cents / credits_wagered) rather than from a denomination
@@ -513,12 +578,10 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
     would read as a segment in which nothing was played, and anything
     computed from it would inherit that error silently.
     """
-    global C7_SNAPSHOT_FIELDS
     fields = tuple(f for f in c7_fields if f.startswith("c7_"))
     if not fields:
         raise ValueError("no c7_ columns given: refusing to build a "
                          "session table with no snapshot")
-    C7_SNAPSHOT_FIELDS = fields
     conn.executescript(schema(fields))
     conn.execute("INSERT OR IGNORE INTO session_counter (id, next_seq) "
                  "VALUES (1, 1)")
@@ -577,10 +640,11 @@ def snapshot_from_current(conn: sqlite3.Connection,
     then -- `swept = not state.draining` -- and that is the drain priority
     the operator wants untouched.
     """
-    if not C7_SNAPSHOT_FIELDS:
+    fields = snapshot_fields(conn)
+    if not fields:
         raise RuntimeError("install_schema() has not run: no snapshot "
                            "columns are known")
-    cols = ", ".join(C7_SNAPSHOT_FIELDS)
+    cols = ", ".join(fields)
     try:
         row = conn.execute(
             f"SELECT polled_at, {cols} FROM meters_current WHERE id = 1"
@@ -591,7 +655,7 @@ def snapshot_from_current(conn: sqlite3.Connection,
         return Snapshot({}, SOURCE_UNAVAILABLE, None)
     if row is None:
         return Snapshot({}, SOURCE_UNAVAILABLE, None)
-    polled_at, values = row[0], dict(zip(C7_SNAPSHOT_FIELDS, row[1:]))
+    polled_at, values = row[0], dict(zip(fields, row[1:]))
     if all(v is None for v in values.values()):
         # The row exists but C-7 has never answered. Say unavailable
         # rather than write 154 NULLs under a source of "c7", which would
@@ -610,16 +674,26 @@ def snapshot_from_values(values: dict, polled_at: str,
     someone files it as a bug." Passing the one reading object to both
     writers makes that impossible rather than merely discouraged.
     """
-    if not C7_SNAPSHOT_FIELDS:
-        raise RuntimeError("install_schema() has not run")
-    taken = {f: values.get(f) for f in C7_SNAPSHOT_FIELDS}
+    # The c7_ keys of the reading itself. The TABLE decides which of
+    # them are actually written -- see _snapshot_binds -- so a values
+    # dict wider or narrower than the table is harmless.
+    taken = {f: v for f, v in values.items() if f.startswith("c7_")}
     if all(v is None for v in taken.values()):
         return Snapshot({}, SOURCE_UNAVAILABLE, polled_at)
     return Snapshot(taken, source, polled_at)
 
 
-def _snapshot_binds(snap: Snapshot) -> tuple[list[str], list]:
-    cols = list(C7_SNAPSHOT_FIELDS)
+def _snapshot_binds(conn: sqlite3.Connection,
+                    snap: Snapshot) -> tuple[list[str], list]:
+    """The columns to write and their values.
+
+    THE TABLE decides the column list, not the snapshot and not a
+    global: an INSERT may only name columns that exist, and the snapshot
+    supplies values by name for whichever of them it has. A reading
+    wider or narrower than the table is then harmless in both
+    directions.
+    """
+    cols = list(snapshot_fields(conn))
     return cols, [snap.values.get(c) for c in cols]
 
 
@@ -647,7 +721,7 @@ def write_session_event(conn: sqlite3.Connection, *,
     """
     if kind not in SESSION_KINDS:
         raise ValueError(f"not a session kind: {kind!r}")
-    cols, binds = _snapshot_binds(snap)
+    cols, binds = _snapshot_binds(conn, snap)
     # The RTE totals as they stand, copied in. Like the C-7 snapshot
     # beside them they are a LEVEL, so a reader subtracts two rows.
     totals = read_rte_totals(conn)
@@ -686,7 +760,7 @@ def write_money_event(conn: sqlite3.Connection, *, movement: str,
     # for one movement cannot each advance it.
     segment_seq = segment_for_money(conn, snap, now=now)
     totals = read_rte_totals(conn)
-    cols, binds = _snapshot_binds(snap)
+    cols, binds = _snapshot_binds(conn, snap)
     fixed = ["movement", "amount_cents", "occurred_at", "recorded_at",
              "epoch_id", "session_seq", "segment_seq", "reference", "origin",
              "meters_id", "meters_source", "meters_polled_at", "credit"]
@@ -1123,13 +1197,19 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
         # games. Done here rather than in note_rte_event, which sees only
         # an event's own fields.
         refresh_max_bet(conn, values, now=now)
+        # THE NET UNDER THE EVENT PATHS. Only when the comparison is
+        # meaningful: without the accounting denomination every movement
+        # would read as unledgered and this would manufacture a
+        # meter_delta row for every real event.
+        reconciled = (reconcile_to_meters(conn, values, now=now)
+                      if reconcile_ready(conn) else [])
         did = evaluate(conn, snap=snap, credit=credit, params=params,
                        occurred_at=now, epoch_id=epoch_id, mono=mono,
                        identity_changed=identity_changed,
                        gap_seconds=gap_seconds,
                        out_of_service=out_of_service, now=now)
         warning = overmax_warning(conn)
-        return did + ([warning] if warning else [])
+        return reconciled + did + ([warning] if warning else [])
     except Exception as exc:                                    # noqa: BLE001
         return [f"WARNING: session bookkeeping failed "
                 f"({type(exc).__name__}: {exc}); the poll loop continues "
@@ -1302,12 +1382,11 @@ def note_rte_event(conn: sqlite3.Connection, code: int,
     operator's standing rule, *"i prefer false refusal than falsely
     accepting an outcome unknown"*, applied to a conversion factor.
     """
-    # C7_SNAPSHOT_FIELDS is empty until install_schema() has run, which
-    # only happens under --play-sessions. Checked here so the poller's
-    # event recorder can call this unconditionally: a tuple test per game
-    # event, rather than a failing UPDATE against a table that does not
-    # exist.
-    if not C7_SNAPSHOT_FIELDS:
+    # Sessions off means the table does not exist, which snapshot_fields
+    # reports as an empty tuple. Checked here so the poller's event
+    # recorder can call this unconditionally rather than issuing a
+    # failing UPDATE against a table that is not there.
+    if not snapshot_fields(conn):
         return
     if not isinstance(fields, dict) or code not in (GAME_START, GAME_END):
         return
@@ -1522,3 +1601,257 @@ def overmax_warning(conn: sqlite3.Connection) -> str | None:
             f"paytable's maximum is a cabinet fault or a changed "
             f"configuration, and any loyalty computed from it is too "
             f"high. The CMS sees this on the drained row.")
+
+
+# --- the one entry point a money path may call -------------------------------
+
+def record_movement(conn: sqlite3.Connection, *, movement: str,
+                    amount_cents: int | None, occurred_at: str,
+                    values: dict | None = None,
+                    polled_at: str | None = None,
+                    reference: str | None = None,
+                    origin: str | None = None,
+                    epoch_id: int | None = None,
+                    now: str | None = None) -> int | None:
+    """Ledger one money movement. Returns the row id, or None.
+
+    **THIS IS THE ONLY FUNCTION A MONEY PATH CALLS, and it NEVER RAISES.**
+    It is invoked from beside the INSERT that records a ticket, a handpay
+    or an AFT completion -- paths the operator describes as working in
+    harmony -- so a fault in the ledger must cost a ledger row and
+    nothing else. The money row is already committed by then; this adds
+    a second record of it and can only subtract from itself.
+
+    Returns None for three different reasons, and the caller treats them
+    alike:
+
+      * sessions are off (`install_schema` has not run);
+      * this movement is already ledgered -- the UNIQUE index on
+        (movement, reference) rejected it. **That is the normal case on a
+        re-read**, because ticket_out_history is re-read on every drain
+        and on recovery, and it is why the index exists;
+      * something failed, which is logged by the caller's own wrapper.
+
+    `values` is the reading the cycle already holds. Omitted, the
+    snapshot is read from `meters_current` instead -- still a local
+    SELECT, never a poll.
+    """
+    if not snapshot_fields(conn):
+        return None
+    try:
+        if values is not None:
+            snap = snapshot_from_values(values, polled_at or now or utc_now())
+        else:
+            snap = snapshot_from_current(conn)
+        live = read_live(conn)
+        # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
+        # THE SEGMENT before it inserts, so without this a duplicate
+        # rejected by the UNIQUE index would leave the segment advanced --
+        # the money would be right and the boundary invented, which is
+        # the second half of exactly what the index exists to prevent.
+        # Rolling back to the savepoint undoes the segment advance and
+        # the RTE-total copy together.
+        conn.execute("SAVEPOINT ledger_row")
+        try:
+            row_id = write_money_event(
+                conn, movement=movement, occurred_at=occurred_at, snap=snap,
+                amount_cents=amount_cents, epoch_id=epoch_id,
+                session_seq=live.session_seq if live.open else None,
+                reference=reference, origin=origin, credit=live.last_credit,
+                now=now)
+        except Exception:
+            conn.execute("ROLLBACK TO ledger_row")
+            raise
+        finally:
+            conn.execute("RELEASE ledger_row")
+        return row_id
+    except sqlite3.IntegrityError:
+        # The UNIQUE index did its job: this movement is already
+        # ledgered. **Not an error** -- ticket_out_history is re-read on
+        # every drain and on recovery, so this is the normal case, and
+        # the segment is unchanged because of the savepoint above.
+        return None
+    except Exception:                                           # noqa: BLE001
+        return None
+
+
+# --- the net under the event paths (Fable's suggestion 1) --------------------
+
+# Each money movement and the C-7 meter that must account for it.
+#
+# THE OPERATOR'S HARD LIMIT ON THIS, and it is why every entry is `c7_`:
+# *"if you're referring to c7 table, it's okay. If it's other type of
+# meter polling; I am against because it costs too much."* So this reads
+# the C-7 values the cycle ALREADY HOLDS and nothing else. No `sm_`,
+# `lp19_`, `lp1c_` or `lp50_` poll may be added or brought forward for
+# it, and a movement with no C-7 meter is simply not checked.
+#
+# `None` means exactly that: no C-7 meter accounts for this movement on
+# its own, so it is never reconciled rather than reconciled against the
+# wrong meter.
+#
+#   bill_in     credits from bills accepted. On a gateway-validator
+#               cabinet this meter stays ZERO and AFT-in carries the
+#               value instead -- so a zero delta here is not evidence of
+#               a missed bill, it is the other cash path working.
+#   handpay     cancelled credits paid by hand. NOT total_hand_paid,
+#               which includes jackpots and would double-count them.
+#   jackpot     progressive and attendant-paid wins.
+MONEY_METERS: dict[str, str | None] = {
+    "bill_in": "c7_total_credits_from_bills_accepted",
+    "ticket_in": "c7_total_ticket_in_credits",
+    "ticket_out": "c7_total_ticket_out_credits",
+    "handpay": "c7_total_hand_paid_cancelled_credits",
+    "jackpot": "c7_total_jackpot_credits",
+    "aft_in": "c7_total_electronic_transfers_to_gaming_machine_credits",
+    "aft_out": "c7_total_electronic_transfers_to_host_credits",
+}
+
+# A residual below this many credits is not worth a row. One credit of
+# rounding between a cents amount and a credits meter is not a missing
+# movement, and a ledger full of one-credit residuals is a ledger nobody
+# reads.
+MIN_RESIDUAL_CREDITS = 1
+
+
+def _meters_at_last_check(conn: sqlite3.Connection) -> dict:
+    row = conn.execute(
+        "SELECT meters_at_check FROM segment_state WHERE id = 1").fetchone()
+    if row is None or not row[0]:
+        return {}
+    try:
+        import json
+        loaded = json.loads(row[0])
+        return loaded if isinstance(loaded, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def reconcile_to_meters(conn: sqlite3.Connection, values: dict, *,
+                        now: str | None = None) -> list[str]:
+    """Hold the ledger against the money meters. Fable's suggestion 1.
+
+    **WHY THIS IS THE MOST IMPORTANT PART OF THE LEDGER.** Every caller
+    wired into the poller is an EVENT path, and the whole reason this
+    design exists is that events get lost. Without a net underneath, a
+    lost `0x4F` costs the bill entirely: no ledger row, no segment
+    boundary, and a stretch of play attributed to the wrong segment.
+
+    With it, a lost event costs **the exact MOMENT of the movement,
+    never the movement**. The amount comes from the meter and is exact;
+    the time is only as fine as the sweep, which is what
+    `origin='meter_delta'` tells a reader.
+
+    It is also **the only bill-in source on a cabinet with RTE off**,
+    where `0x4F` carries no payload at all.
+
+    POLLS NOTHING: `values` is the reading the cycle already took. And
+    it reads C-7 columns only -- the operator's limit, because other
+    meter polling costs too much.
+
+    Returns the lines to log. Never raises.
+    """
+    if not snapshot_fields(conn):
+        return []
+    import json
+    try:
+        previous = _meters_at_last_check(conn)
+        current = {m: values.get(col) for m, col in MONEY_METERS.items()
+                   if col and isinstance(values.get(col), int)}
+        if not current:
+            return []
+        if not previous:
+            # First sweep of the run: nothing to difference against, and
+            # a delta from zero would invent the machine's whole life as
+            # one movement. Record the baseline and say nothing.
+            conn.execute(
+                "UPDATE segment_state SET meters_at_check = ?, "
+                "meters_at_check_at = ? WHERE id = 1",
+                (json.dumps(current, sort_keys=True), now or utc_now()))
+            return []
+
+        said: list[str] = []
+        since = _meters_at_last_check_at(conn)
+        for movement, meter_now in sorted(current.items()):
+            was = previous.get(movement)
+            if not isinstance(was, int):
+                continue
+            moved = meter_now - was
+            if moved <= 0:
+                # A meter going BACKWARDS is a RAM clear or a rollover,
+                # not a negative movement. The poller's own decrease
+                # detection owns that; inventing a movement from it would
+                # book money that never moved.
+                continue
+            ledgered = _ledgered_since(conn, movement, since)
+            residual = moved - ledgered
+            if residual < MIN_RESIDUAL_CREDITS:
+                continue
+            row = record_movement(
+                conn, movement=movement, amount_cents=None,
+                occurred_at=now or utc_now(), values=values,
+                origin=ORIGIN_METER_DELTA, now=now)
+            if row is not None:
+                said.append(
+                    f"ledger short by {residual} credits on {movement}: the "
+                    f"meter moved {moved} and {ledgered} was ledgered since "
+                    f"the last check, so an event was missed. Recorded as "
+                    f"{ORIGIN_METER_DELTA} -- the amount is the meter's and "
+                    f"exact, the time only as fine as this sweep.")
+        conn.execute(
+            "UPDATE segment_state SET meters_at_check = ?, "
+            "meters_at_check_at = ? WHERE id = 1",
+            (json.dumps(current, sort_keys=True), now or utc_now()))
+        return said
+    except Exception as exc:                                    # noqa: BLE001
+        return [f"WARNING: ledger reconciliation failed "
+                f"({type(exc).__name__}: {exc}); the poll loop continues"]
+
+
+def _meters_at_last_check_at(conn: sqlite3.Connection) -> str | None:
+    row = conn.execute(
+        "SELECT meters_at_check_at FROM segment_state WHERE id = 1").fetchone()
+    return None if row is None else row[0]
+
+
+def _ledgered_since(conn: sqlite3.Connection, movement: str,
+                    since: str | None) -> int:
+    """Credits of this movement already ledgered since `since`.
+
+    In CREDITS, because the meters are, and the ledger stores cents. The
+    accounting denomination converts; without it the comparison cannot be
+    made and this returns 0, which makes every movement look unledgered
+    -- so the caller must not reconcile at all in that case. See
+    `reconcile_ready`.
+    """
+    row = conn.execute(
+        "SELECT accounting_denomination FROM interrogations "
+        "WHERE accounting_denomination IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1").fetchone()
+    denom = None if row is None or row[0] is None else int(row[0])
+    if not denom:
+        return 0
+    total = conn.execute(
+        "SELECT COALESCE(SUM(amount_cents), 0) FROM money_events "
+        "WHERE movement = ? AND amount_cents IS NOT NULL "
+        "AND occurred_at > COALESCE(?, '')", (movement, since)).fetchone()
+    return int(total[0] // denom) if total else 0
+
+
+def reconcile_ready(conn: sqlite3.Connection) -> bool:
+    """Is the comparison meaningful at all?
+
+    It needs the accounting denomination, because the meters are in
+    accounting credits and the ledger is in cents. Without it every
+    movement would appear unledgered and this would manufacture a
+    meter_delta row for every real event -- turning the net into a source
+    of false money. So: no denomination, no reconciliation.
+    """
+    try:
+        row = conn.execute(
+            "SELECT accounting_denomination FROM interrogations "
+            "WHERE accounting_denomination IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row and row[0])

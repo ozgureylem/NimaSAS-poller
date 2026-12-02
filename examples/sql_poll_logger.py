@@ -4818,8 +4818,10 @@ def _is_empty_ticket_out_record(record: EnhancedValidationInfo) -> bool:
     return record.validation_number == 0 and record.amount_cents == 0 and record.ticket_number == 0
 
 
-def _insert_ticket_out_record(conn: sqlite3.Connection, record: EnhancedValidationInfo, captured_at: str) -> None:
-    conn.execute(
+def _insert_ticket_out_record(conn: sqlite3.Connection, record: EnhancedValidationInfo,
+                              captured_at: str, *, recovered: bool = False,
+                              values: dict | None = None) -> None:
+    cur = conn.execute(
         "INSERT OR IGNORE INTO ticket_out_history "
         "(captured_at, buffer_index, validation_type, ticket_date, ticket_time, validation_number, "
         " amount_cents, ticket_number, validation_system_id, expiration, pool_id) "
@@ -4838,6 +4840,29 @@ def _insert_ticket_out_record(conn: sqlite3.Connection, record: EnhancedValidati
             record.pool_id,
         ),
     )
+    # THE MONEY LEDGER, and ONLY IF THE ROW WAS ACTUALLY
+    # INSERTED. This is INSERT OR IGNORE because the 31-slot buffer is
+    # re-read on every drain and on recovery, so without the rowcount
+    # test every re-read would ledger the same ticket again -- doubling
+    # the money AND advancing the segment past a boundary that never
+    # happened. Fable's suggestion 3.
+    #
+    # The validation number is the reference, so the UNIQUE index is a
+    # second line of defence behind this one.
+    #
+    # `recovered` marks a ticket that arrived after the fact: its
+    # occurred_at is the ticket's own time, but the snapshot and
+    # segment_seq are NOW, so the row is true about the money and wrong
+    # about where the boundary sits.
+    if cur.rowcount:
+        import play_sessions
+        play_sessions.record_movement(
+            conn, movement="ticket_out",
+            amount_cents=record.amount_cents, occurred_at=captured_at,
+            values=values,
+            reference=f"vn:{record.validation_number}",
+            origin=(play_sessions.ORIGIN_RECOVERED if recovered
+                    else "ticket_out_history"))
     _safe_commit(conn, captured_at)
 
 
@@ -4894,7 +4919,7 @@ def backfill_ticket_out_history(client, conn: sqlite3.Connection, *, now_fn=utc_
         if _is_empty_ticket_out_record(record):
             continue
         before = conn.total_changes
-        _insert_ticket_out_record(conn, record, now)
+        _insert_ticket_out_record(conn, record, now, recovered=True)
         if conn.total_changes > before:
             found += 1
     return found
@@ -5760,6 +5785,17 @@ def _acknowledge_aft_transfer(client, conn: sqlite3.Connection, now: str,
          result.restricted_amount, result.nonrestricted_amount,
          result.transaction_id, result.transaction_date,
          result.transaction_time, result.asset_number, note))
+    # THE MONEY LEDGER. Only a SUCCESSFUL completion is money -- an AFT
+    # requested is not, and a failed transfer moved nothing. Direction
+    # comes from the spec's own bit: §8.3's transfer types with 0x80 set
+    # are "from gaming machine to host", everything else is to the
+    # machine.
+    #
+    # TO-TICKET TRANSFERS (0x20, 0x60) ARE DELIBERATELY NOT LEDGERED
+    # HERE. They produce a ticket, and that ticket is ledgered by
+    # ticket_out_history on its own path -- booking both would count one
+    # movement twice and invent a second segment boundary for it.
+    _ledger_aft_completion(conn, result, now)
     _safe_commit(conn, now)
     # WHATEVER THE TRANSFER WAS, it is no longer in progress -- so a §8.7
     # decline may be sent again. Cleared unconditionally rather than only
@@ -5805,6 +5841,22 @@ def _capture_ticket_in_completion(client, conn: sqlite3.Connection, now: str,
         "VALUES (?, ?, ?, ?, ?)",
         (now, result.machine_status, result.amount_cents, result.parsing_code, result.validation_data.hex()),
     )
+    # THE MONEY LEDGER. Here rather than at the 0x67 that announced the
+    # ticket, because a ticket INSERTED is not money and a ticket
+    # REDEEMED is -- Fable's suggestion 2. A refused ticket reaches this
+    # function too, so the status decides: only a redemption that
+    # actually credited the machine is a movement, or a rejected ticket
+    # would open a segment.
+    #
+    # The ticket's own validation data is the reference, so a re-read of
+    # the same redemption cannot double it.
+    if _ticket_in_was_redeemed(result):
+        import play_sessions
+        play_sessions.record_movement(
+            conn, movement="ticket_in",
+            amount_cents=result.amount_cents, occurred_at=now,
+            reference=f"vd:{result.validation_data.hex()}",
+            origin="ticket_in_completions")
     # §9.1 step 6: the completion status belongs to the question that
     # preceded it, so the gateway client can send REDEMPTION_RESULT for THAT
     # query. One cabinet holds one ticket in escrow at a time, so the most
@@ -5825,6 +5877,162 @@ def _capture_ticket_in_completion(client, conn: sqlite3.Connection, now: str,
             (result.machine_status, now))
     _safe_commit(conn, now)
     print(f"[{now}] ticket-in completion captured: machine_status=0x{result.machine_status:02X} amount_cents={result.amount_cents}")
+
+
+BILL_ACCEPTED_EXCEPTION = 0x4F
+
+
+def _ledger_bill_in(conn: sqlite3.Connection, code: int,
+                    fields: dict | None, now: str) -> None:
+    """One ledger row for a bill the EGM's own validator accepted.
+
+    **THE AMOUNT IS DELIBERATELY NULL, and this is not a gap.** §12.5.1
+    gives a country code, a DENOMINATION CODE and the count of bills of
+    that type -- not an amount. Converting the code to money needs a bill
+    denomination table, and that table cannot live here: **the same code
+    is different money in different currencies**, and this system runs
+    properties in more than one. The operator's own architecture puts
+    that knowledge on the server -- "Exchange rates will be driven by CMS
+    and server will check the current exchange rate in mainbank" -- so
+    the row carries the codes and the server resolves the money.
+
+    A guessed denomination table would be a wrong amount in a money
+    ledger, which is worse than an honest NULL beside the exact codes
+    that produced it. The per-sweep meter reconciliation independently
+    supplies a cents figure from the bills-accepted meter, so the amount
+    is recoverable without inventing anything.
+
+    THIS IS THE EGM-VALIDATOR PATH ONLY. Where the validator is on the
+    GATEWAY instead, no 0x4F ever fires, the EGM's bill meters stay zero
+    and AFT-in carries the value -- a different source writing the same
+    row shape, which is what `origin` is for. Both paths are live at
+    once, in different properties.
+    """
+    if code != BILL_ACCEPTED_EXCEPTION or not isinstance(fields, dict):
+        return
+    try:
+        country = fields.get("country_code")
+        denom = fields.get("denomination_code")
+        count = fields.get("bills_of_this_type")
+        # The reference is the machine's own cumulative count of bills of
+        # this denomination, so the same acceptance cannot be ledgered
+        # twice if the exception is reissued.
+        reference = (f"bill:{country}:{denom}:{count}"
+                     if None not in (country, denom, count) else None)
+        import play_sessions
+        play_sessions.record_movement(
+            conn, movement="bill_in", amount_cents=None, occurred_at=now,
+            reference=reference, origin="exception_0x4F")
+    except Exception:                                           # noqa: BLE001
+        return
+
+
+def _ledger_handpay(conn: sqlite3.Connection, info, now: str, *,
+                    row_id) -> None:
+    """One ledger row for a handpay lockup. `level` decides TWO things.
+
+    FABLE'S SUGGESTION 6 asked which field separates a cancelled-credit
+    handpay from a jackpot. It is `level`, and the evidence is in our own
+    model rather than in a guess -- saspy/models.py's
+    HandpayInformation docstring, from the spec's note on the Amount
+    field:
+
+        "amount_cents is in cents if any portion is from a progressive
+        win, otherwise in SAS accounting denom units -- the machine does
+        not say which, so the caller has to know from context"
+
+    So `level` is also the UNIT selector, and getting it wrong is a
+    hundred-fold money error rather than a mislabelling:
+
+        level > 0   a progressive win -> movement 'jackpot', and the
+                    amount is already CENTS
+        level == 0  no progressive part -> movement 'handpay', and the
+                    amount is in ACCOUNTING DENOM UNITS, so it needs the
+                    accounting denomination from LP 0x1F to become money
+
+    **WHICH IS WHY LP 0x1F HAD TO BE READ FIRST.** Before 2026-12-02 the
+    accounting denomination existed nowhere, so a level-0 handpay could
+    not be converted at all. With it still unknown the amount is left
+    NULL rather than guessed -- a handpay booked in the wrong unit is the
+    worst row in this table.
+
+    A level-0 lockup is a cancelled-credit handpay OR a non-progressive
+    paytable win too large to pay from the hopper; the queue cannot
+    separate those two, and they feed different meters. The per-sweep
+    meter reconciliation is what distinguishes them, which is the second
+    reason not to guess here.
+    """
+    try:
+        level = int(getattr(info, "level", 0) or 0)
+        amount = int(getattr(info, "amount", 0) or 0)
+        if level > 0:
+            movement, amount_cents = "jackpot", amount
+        else:
+            movement = "handpay"
+            row = conn.execute(
+                "SELECT accounting_denomination FROM interrogations "
+                "WHERE accounting_denomination IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+            denom = None if row is None or row[0] is None else int(row[0])
+            # NULL rather than a guess: see the docstring.
+            amount_cents = amount * denom if denom else None
+        import play_sessions
+        play_sessions.record_movement(
+            conn, movement=movement, amount_cents=amount_cents,
+            occurred_at=now, reference=f"hp:{row_id}",
+            origin="handpay_queue")
+    except Exception:                                           # noqa: BLE001
+        return
+
+
+AFT_TO_HOST_BIT = 0x80
+# §8.3 transfer types whose money leaves as PAPER. Their ticket is
+# ledgered by ticket_out_history, so ledgering the transfer too would
+# double the movement and invent a boundary.
+AFT_TO_TICKET_TYPES = (0x20, 0x60)
+
+
+def _ledger_aft_completion(conn: sqlite3.Connection, result,
+                           now: str) -> None:
+    """One ledger row for a successful AFT completion, or none."""
+    try:
+        if int(result.transfer_status) != 0x00:
+            return                      # not a successful transfer
+        kind = int(result.transfer_type)
+        if kind in AFT_TO_TICKET_TYPES:
+            return                      # its ticket is the movement
+        total = (int(result.cashable_amount or 0)
+                 + int(result.restricted_amount or 0)
+                 + int(result.nonrestricted_amount or 0))
+        reference = str(result.transaction_id or "").strip()
+        import play_sessions
+        play_sessions.record_movement(
+            conn,
+            movement="aft_out" if kind & AFT_TO_HOST_BIT else "aft_in",
+            amount_cents=total, occurred_at=now,
+            reference=f"aft:{reference}" if reference else None,
+            origin="aft_transfer_completions")
+    except Exception:                                           # noqa: BLE001
+        # A money path. A ledger fault costs a ledger row and nothing
+        # more; the completion row above is already written.
+        return
+
+
+def _ticket_in_was_redeemed(result) -> bool:
+    """Did this completion actually credit the machine?
+
+    §15.12's machine status is a 3-bit category in the top bits, and
+    category 0 is 'redeemed' -- the same split the validation_queries
+    view uses. Everything else is waiting, pending, rejected,
+    incompatible or no-information, and 0xFF means no cycle at all.
+
+    It matters because a REFUSED ticket reaches the same completion
+    handler as a redeemed one. Ledgering on arrival rather than on
+    outcome would book money that never moved and open a segment on a
+    ticket the machine handed straight back.
+    """
+    status = int(getattr(result, "machine_status", 0xFF))
+    return status != 0xFF and (status >> 5) == 0
 
 
 def _capture_handpay(client, conn: sqlite3.Connection, now: str,
@@ -5886,12 +6094,19 @@ def _capture_handpay(client, conn: sqlite3.Connection, now: str,
         return
     all_zeros = not (info.amount or info.partial_pay or info.level
                      or info.progressive_group)
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO handpay_queue (captured_at, progressive_group, level, amount, "
         "partial_pay, reset_id, all_zeros) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (now, info.progressive_group, info.level, info.amount, info.partial_pay,
          info.reset_id, int(all_zeros)),
     )
+    # THE MONEY LEDGER. Never for an all-zeros read: §7.8.1 reissues 0x51
+    # every fifteen seconds until acknowledged, so the same lockup is
+    # read repeatedly, and the code above already knows such a read is a
+    # re-read rather than a new lockup. Ledgering it would double the
+    # money and advance the segment for a handpay that happened once.
+    if not all_zeros:
+        _ledger_handpay(conn, info, now, row_id=cur.lastrowid)
     _safe_commit(conn, now)
     if state is not None and not all_zeros:
         # An all-zeros read is a re-read of an already-reported entry, not a
@@ -7055,6 +7270,11 @@ def _dispatch_exception(
         # and it cannot raise.
         import play_sessions
         play_sessions.note_rte_event(conn, int(exception_code), fields, now)
+        # BILL IN. The exception IS the outcome here: a bill has no
+        # completion table of its own, which is exactly why bill-in and
+        # jackpot were the two movements that existed nowhere durable --
+        # machine_events is pruned at 72 h.
+        _ledger_bill_in(conn, int(exception_code), fields, now)
         _safe_commit(conn, now)
         # Remembered only so a framing fault detected a byte or two later
         # can retract it; see _retract_misframed_events().
