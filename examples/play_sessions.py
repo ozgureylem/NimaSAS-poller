@@ -771,6 +771,28 @@ def _snapshot_binds(conn: sqlite3.Connection,
 
 # --- writing rows ------------------------------------------------------------
 
+def _card_present(kind: str, card_number: str | None) -> int:
+    """Is a card in the reader AS OF THIS ROW? Derived from the kind, not
+    from whether a card is named.
+
+    THE ONE ROW WHERE THOSE DIFFER IS `card_out`, and it was wrong until
+    2026-12-02: that row NAMES the card so the record says which card
+    left, and `1 if card_number else 0` therefore made it say the card was
+    still in. It is the field a reader would check to answer *"was a card
+    in at the cashout?"*, which is the operator's own anti-trick question:
+
+      *"Most people try to trick us by removing their cards before the
+      cashout thinking that their winning won't reflect on their customer
+      statistics."*
+
+    Derived from the kind rather than passed in, so no caller can forget
+    it: a `card_out` row observes a removal by definition.
+    """
+    if kind == "card_out":
+        return 0
+    return 1 if card_number else 0
+
+
 def write_session_event(conn: sqlite3.Connection, *,
                         session_seq: int | None,
                         kind: str, occurred_at: str, snap: Snapshot,
@@ -809,7 +831,8 @@ def write_session_event(conn: sqlite3.Connection, *,
         f"VALUES ({marks})",
         [session_seq, segment_seq, kind, occurred_at, now or utc_now(),
          epoch_id, snap.meters_id, snap.source, snap.polled_at, credit,
-         card_number, 1 if card_number else 0, card_in_at, card_out_at,
+         card_number, _card_present(kind, card_number), card_in_at,
+         card_out_at,
          rule, params_version, spans_gap_seconds, epochs_spanned]
         + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
