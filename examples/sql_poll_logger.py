@@ -5886,21 +5886,38 @@ def _ledger_bill_in(conn: sqlite3.Connection, code: int,
                     fields: dict | None, now: str) -> None:
     """One ledger row for a bill the EGM's own validator accepted.
 
-    **THE AMOUNT IS DELIBERATELY NULL, and this is not a gap.** §12.5.1
-    gives a country code, a DENOMINATION CODE and the count of bills of
-    that type -- not an amount. Converting the code to money needs a bill
-    denomination table, and that table cannot live here: **the same code
-    is different money in different currencies**, and this system runs
-    properties in more than one. The operator's own architecture puts
-    that knowledge on the server -- "Exchange rates will be driven by CMS
-    and server will check the current exchange rate in mainbank" -- so
-    the row carries the codes and the server resolves the money.
+    **THE AMOUNT IS NULL FOR NOW, AND THAT IS A GAP RATHER THAN A
+    DESIGN.** An earlier version of this docstring argued the amount was
+    unknowable because "the same code is different money in different
+    currencies". The operator corrected it, 2026-12-02, and he is right:
 
-    A guessed denomination table would be a wrong amount in a money
-    ledger, which is worse than an honest NULL beside the exact codes
-    that produced it. The per-sweep meter reconciliation independently
-    supplies a cents figure from the bills-accepted meter, so the amount
-    is recoverable without inventing anything.
+      * the DENOMINATION CODE is distinct per face value, so the value
+        IS knowable -- 1, 2, 5, 10, 20, 50, 100 are proven on his
+        cabinets and higher ones exist;
+      * C-7 carries a per-denomination counter for each of them (0x40
+        upward, 24 of them, all present in this poller's meter set), so
+        the machine itself reports the breakdown;
+      * **a machine has ONE accounting currency and it cannot change
+        without a RAM clear**, so the currency is a per-machine constant
+        the server attaches. It was never a per-bill unknown.
+
+    What is genuinely missing is the mapping from §12.5.1's code to a
+    face value, which this repository has never established on hardware.
+    It is not guessed here, because a wrong amount in a money ledger is
+    worse than a NULL beside the exact codes that produced it -- but it
+    is a measurement waiting to be taken, not a property of the problem.
+
+    **AND IT CAN BE DERIVED WITH NO TABLE AT ALL, which is the proposal
+    for the lab run:** this event carries `bills_of_this_type`, the
+    machine's own cumulative count for that denomination. Insert one bill
+    and the C-7 per-denomination counter that moves to match identifies
+    the face value empirically, on that cabinet, in its own currency.
+    The operator has asked for a live experiment to settle the
+    accounting-denomination / credits / amount relationships, and this is
+    one of them.
+
+    Meanwhile the per-sweep reconciliation supplies a cents figure from
+    the aggregate bills-accepted meter, so the money is not lost.
 
     THIS IS THE EGM-VALIDATOR PATH ONLY. Where the validator is on the
     GATEWAY instead, no 0x4F ever fires, the EGM's bill meters stay zero
@@ -5986,9 +6003,18 @@ def _ledger_handpay(conn: sqlite3.Connection, info, now: str, *,
 
 
 AFT_TO_HOST_BIT = 0x80
-# §8.3 transfer types whose money leaves as PAPER. Their ticket is
-# ledgered by ticket_out_history, so ledgering the transfer too would
-# double the movement and invent a boundary.
+# §8.3 defines transfer types whose funds go to a printed ticket. THE
+# OPERATOR SAYS THESE DO NOT OCCUR on his floors (2026-12-02): *"AFT-to-
+# ticket transfers don't exist. Aft is transferred in or out."* The case
+# that looks like one is an AFT in followed by a cashout with no game
+# played, and that is two real movements rather than one.
+#
+# So they are NOT skipped -- an earlier version dropped them silently to
+# avoid double-counting a ticket, which would mean a money movement
+# vanishing without trace if one ever did arrive. They are ledgered by
+# direction like everything else AND warned about loudly, because the
+# right response to "this cannot happen" appearing in a money path is to
+# find out, not to discard it.
 AFT_TO_TICKET_TYPES = (0x20, 0x60)
 
 
@@ -6000,7 +6026,13 @@ def _ledger_aft_completion(conn: sqlite3.Connection, result,
             return                      # not a successful transfer
         kind = int(result.transfer_type)
         if kind in AFT_TO_TICKET_TYPES:
-            return                      # its ticket is the movement
+            print(f"[{now}] *** AFT TO TICKET (transfer type 0x{kind:02X}) "
+                  f"and the operator's position is that these do not occur. "
+                  f"It is being ledgered by direction like any other "
+                  f"transfer, and its funds may ALSO appear as a "
+                  f"ticket_out -- check for a double count before trusting "
+                  f"either. Transaction {result.transaction_id!r}.",
+                  file=sys.stderr)
         total = (int(result.cashable_amount or 0)
                  + int(result.restricted_amount or 0)
                  + int(result.nonrestricted_amount or 0))

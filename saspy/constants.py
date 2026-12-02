@@ -81,7 +81,7 @@ class LongPoll(enum.IntEnum):
     SEND_METERS_11_THROUGH_15 = 0x19  # Table 7.2b — the real "meters 11-15" (see SEND_METERS_GROUP_1C below)
 
     HANDPAY_INFORMATION = 0x1B  # Table 7.8
-    TOTAL_BILL_METERS = 0x1E  # Table 7.1d-style aggregate, 6 x 4-byte BCD ($1/$5/$10/$20/$50/$100)
+    TOTAL_BILL_METERS = 0x1E  # Table 7.1d-style aggregate, 6 x 4-byte BCD, denominations 1/5/10/20/50/100
 
     SEND_TRUE_COIN_IN = 0x2A
     SEND_TRUE_COIN_OUT = 0x2B
@@ -299,63 +299,87 @@ class MeterCode(enum.IntEnum):
     TOTAL_VALUE_OF_BILLS_CURRENTLY_IN_STACKER_CREDITS = 0x3F  # Total value of bills currently in stacker credits
 
     # --- Bill-acceptor meters by denomination (Table C-7, 0x3E-0x7F) ---
-    TOTAL_NUMBER_OF_1_00_BILLS_ACCEPTED = 0x40  # Total number of $1.00 bills accepted
-    TOTAL_NUMBER_OF_2_00_BILLS_ACCEPTED = 0x41  # Total number of $2.00 bills accepted
-    TOTAL_NUMBER_OF_5_00_BILLS_ACCEPTED = 0x42  # Total number of $5.00 bills accepted
-    TOTAL_NUMBER_OF_10_00_BILLS_ACCEPTED = 0x43  # Total number of $10.00 bills accepted
-    TOTAL_NUMBER_OF_20_00_BILLS_ACCEPTED = 0x44  # Total number of $20.00 bills accepted
-    TOTAL_NUMBER_OF_25_00_BILLS_ACCEPTED = 0x45  # Total number of $25.00 bills accepted
-    TOTAL_NUMBER_OF_50_00_BILLS_ACCEPTED = 0x46  # Total number of $50.00 bills accepted
-    TOTAL_NUMBER_OF_100_00_BILLS_ACCEPTED = 0x47  # Total number of $100.00 bills accepted
-    TOTAL_NUMBER_OF_200_00_BILLS_ACCEPTED = 0x48  # Total number of $200.00 bills accepted
-    TOTAL_NUMBER_OF_250_00_BILLS_ACCEPTED = 0x49  # Total number of $250.00 bills accepted
-    TOTAL_NUMBER_OF_500_00_BILLS_ACCEPTED = 0x4A  # Total number of $500.00 bills accepted
-    TOTAL_NUMBER_OF_1_000_00_BILLS_ACCEPTED = 0x4B  # Total number of $1,000.00 bills accepted
-    TOTAL_NUMBER_OF_2_000_00_BILLS_ACCEPTED = 0x4C  # Total number of $2,000.00 bills accepted
-    TOTAL_NUMBER_OF_2_500_00_BILLS_ACCEPTED = 0x4D  # Total number of $2,500.00 bills accepted
-    TOTAL_NUMBER_OF_5_000_00_BILLS_ACCEPTED = 0x4E  # Total number of $5,000.00 bills accepted
-    TOTAL_NUMBER_OF_10_000_00_BILLS_ACCEPTED = 0x4F  # Total number of $10,000.00 bills accepted
-    TOTAL_NUMBER_OF_20_000_00_BILLS_ACCEPTED = 0x50  # Total number of $20,000.00 bills accepted
-    TOTAL_NUMBER_OF_25_000_00_BILLS_ACCEPTED = 0x51  # Total number of $25,000.00 bills accepted
-    TOTAL_NUMBER_OF_50_000_00_BILLS_ACCEPTED = 0x52  # Total number of $50,000.00 bills accepted
-    TOTAL_NUMBER_OF_100_000_00_BILLS_ACCEPTED = 0x53  # Total number of $100,000.00 bills accepted
-    TOTAL_NUMBER_OF_200_000_00_BILLS_ACCEPTED = 0x54  # Total number of $200,000.00 bills accepted
-    TOTAL_NUMBER_OF_250_000_00_BILLS_ACCEPTED = 0x55  # Total number of $250,000.00 bills accepted
-    TOTAL_NUMBER_OF_500_000_00_BILLS_ACCEPTED = 0x56  # Total number of $500,000.00 bills accepted
-    TOTAL_NUMBER_OF_1_000_000_00_BILLS_ACCEPTED = 0x57  # Total number of $1,000,000.00 bills accepted
+    #
+    # THESE METERS CARRY NO CURRENCY, and the SAS spec's own currency
+    # wording for them is actively misleading. Each one counts bills of a
+    # DENOMINATION, indexed by face value, in whatever currency the
+    # machine is configured for -- a machine has exactly one accounting
+    # currency and it cannot change without a RAM clear, so the currency
+    # is a property of the cabinet and never of the meter.
+    #
+    # The currency symbol was removed from all four families here on
+    # 2026-12-02 because it caused a real reasoning error: a 25,000
+    # meter read with a dollar sign in front of it looks like a
+    # denomination that does not exist, and this side concluded such
+    # meters were implausible. They are ordinary once the symbol is
+    # gone -- 25,000 is an unremarkable note in plenty of currencies,
+    # rupees and yen among them. (The wording that prompted this is kept
+    # in the project's own notes rather than here, because this file is
+    # checked for being symbol-free and quoting one would be a hole in
+    # that check.)
+    #
+    # So: the face VALUE is the index and is knowable from the meter; the
+    # CURRENCY is the machine's and is attached by whatever reports on
+    # it. Do not reintroduce a currency symbol in a name, a comment or a
+    # description -- the descriptions here are printed to operators who
+    # are not in a dollar country.
+    TOTAL_NUMBER_OF_1_00_BILLS_ACCEPTED = 0x40  # Total number of denomination-1 bills accepted
+    TOTAL_NUMBER_OF_2_00_BILLS_ACCEPTED = 0x41  # Total number of denomination-2 bills accepted
+    TOTAL_NUMBER_OF_5_00_BILLS_ACCEPTED = 0x42  # Total number of denomination-5 bills accepted
+    TOTAL_NUMBER_OF_10_00_BILLS_ACCEPTED = 0x43  # Total number of denomination-10 bills accepted
+    TOTAL_NUMBER_OF_20_00_BILLS_ACCEPTED = 0x44  # Total number of denomination-20 bills accepted
+    TOTAL_NUMBER_OF_25_00_BILLS_ACCEPTED = 0x45  # Total number of denomination-25 bills accepted
+    TOTAL_NUMBER_OF_50_00_BILLS_ACCEPTED = 0x46  # Total number of denomination-50 bills accepted
+    TOTAL_NUMBER_OF_100_00_BILLS_ACCEPTED = 0x47  # Total number of denomination-100 bills accepted
+    TOTAL_NUMBER_OF_200_00_BILLS_ACCEPTED = 0x48  # Total number of denomination-200 bills accepted
+    TOTAL_NUMBER_OF_250_00_BILLS_ACCEPTED = 0x49  # Total number of denomination-250 bills accepted
+    TOTAL_NUMBER_OF_500_00_BILLS_ACCEPTED = 0x4A  # Total number of denomination-500 bills accepted
+    TOTAL_NUMBER_OF_1_000_00_BILLS_ACCEPTED = 0x4B  # Total number of denomination-1,000 bills accepted
+    TOTAL_NUMBER_OF_2_000_00_BILLS_ACCEPTED = 0x4C  # Total number of denomination-2,000 bills accepted
+    TOTAL_NUMBER_OF_2_500_00_BILLS_ACCEPTED = 0x4D  # Total number of denomination-2,500 bills accepted
+    TOTAL_NUMBER_OF_5_000_00_BILLS_ACCEPTED = 0x4E  # Total number of denomination-5,000 bills accepted
+    TOTAL_NUMBER_OF_10_000_00_BILLS_ACCEPTED = 0x4F  # Total number of denomination-10,000 bills accepted
+    TOTAL_NUMBER_OF_20_000_00_BILLS_ACCEPTED = 0x50  # Total number of denomination-20,000 bills accepted
+    TOTAL_NUMBER_OF_25_000_00_BILLS_ACCEPTED = 0x51  # Total number of denomination-25,000 bills accepted
+    TOTAL_NUMBER_OF_50_000_00_BILLS_ACCEPTED = 0x52  # Total number of denomination-50,000 bills accepted
+    TOTAL_NUMBER_OF_100_000_00_BILLS_ACCEPTED = 0x53  # Total number of denomination-100,000 bills accepted
+    TOTAL_NUMBER_OF_200_000_00_BILLS_ACCEPTED = 0x54  # Total number of denomination-200,000 bills accepted
+    TOTAL_NUMBER_OF_250_000_00_BILLS_ACCEPTED = 0x55  # Total number of denomination-250,000 bills accepted
+    TOTAL_NUMBER_OF_500_000_00_BILLS_ACCEPTED = 0x56  # Total number of denomination-500,000 bills accepted
+    TOTAL_NUMBER_OF_1_000_000_00_BILLS_ACCEPTED = 0x57  # Total number of denomination-1,000,000 bills accepted
     TOTAL_CREDITS_FROM_BILLS_TO_DROP = 0x58  # Total credits from bills to drop
-    TOTAL_NUMBER_OF_1_00_BILLS_TO_DROP = 0x59  # Total number of $1.00 bills to drop
-    TOTAL_NUMBER_OF_2_00_BILLS_TO_DROP = 0x5A  # Total number of $2.00 bills to drop
-    TOTAL_NUMBER_OF_5_00_BILLS_TO_DROP = 0x5B  # Total number of $5.00 bills to drop
-    TOTAL_NUMBER_OF_10_00_BILLS_TO_DROP = 0x5C  # Total number of $10.00 bills to drop
-    TOTAL_NUMBER_OF_20_00_BILLS_TO_DROP = 0x5D  # Total number of $20.00 bills to drop
-    TOTAL_NUMBER_OF_50_00_BILLS_TO_DROP = 0x5E  # Total number of $50.00 bills to drop
-    TOTAL_NUMBER_OF_100_00_BILLS_TO_DROP = 0x5F  # Total number of $100.00 bills to drop
-    TOTAL_NUMBER_OF_200_00_BILLS_TO_DROP = 0x60  # Total number of $200.00 bills to drop
-    TOTAL_NUMBER_OF_500_00_BILLS_TO_DROP = 0x61  # Total number of $500.00 bills to drop
-    TOTAL_NUMBER_OF_1000_00_BILLS_TO_DROP = 0x62  # Total number of $1000.00 bills to drop
+    TOTAL_NUMBER_OF_1_00_BILLS_TO_DROP = 0x59  # Total number of denomination-1 bills to drop
+    TOTAL_NUMBER_OF_2_00_BILLS_TO_DROP = 0x5A  # Total number of denomination-2 bills to drop
+    TOTAL_NUMBER_OF_5_00_BILLS_TO_DROP = 0x5B  # Total number of denomination-5 bills to drop
+    TOTAL_NUMBER_OF_10_00_BILLS_TO_DROP = 0x5C  # Total number of denomination-10 bills to drop
+    TOTAL_NUMBER_OF_20_00_BILLS_TO_DROP = 0x5D  # Total number of denomination-20 bills to drop
+    TOTAL_NUMBER_OF_50_00_BILLS_TO_DROP = 0x5E  # Total number of denomination-50 bills to drop
+    TOTAL_NUMBER_OF_100_00_BILLS_TO_DROP = 0x5F  # Total number of denomination-100 bills to drop
+    TOTAL_NUMBER_OF_200_00_BILLS_TO_DROP = 0x60  # Total number of denomination-200 bills to drop
+    TOTAL_NUMBER_OF_500_00_BILLS_TO_DROP = 0x61  # Total number of denomination-500 bills to drop
+    TOTAL_NUMBER_OF_1000_00_BILLS_TO_DROP = 0x62  # Total number of denomination-1000 bills to drop
     TOTAL_CREDITS_FROM_BILLS_DIVERTED_TO_HOPPER = 0x63  # Total credits from bills diverted to hopper
-    TOTAL_NUMBER_OF_1_00_BILLS_DIVERTED_TO_HOPPER = 0x64  # Total number of $1.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_2_00_BILLS_DIVERTED_TO_HOPPER = 0x65  # Total number of $2.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_5_00_BILLS_DIVERTED_TO_HOPPER = 0x66  # Total number of $5.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_10_00_BILLS_DIVERTED_TO_HOPPER = 0x67  # Total number of $10.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_20_00_BILLS_DIVERTED_TO_HOPPER = 0x68  # Total number of $20.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_50_00_BILLS_DIVERTED_TO_HOPPER = 0x69  # Total number of $50.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_100_00_BILLS_DIVERTED_TO_HOPPER = 0x6A  # Total number of $100.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_200_00_BILLS_DIVERTED_TO_HOPPER = 0x6B  # Total number of $200.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_500_00_BILLS_DIVERTED_TO_HOPPER = 0x6C  # Total number of $500.00 bills diverted to hopper
-    TOTAL_NUMBER_OF_1000_00_BILLS_DIVERTED_TO_HOPPER = 0x6D  # Total number of $1000.00 bills diverted to hopper
+    TOTAL_NUMBER_OF_1_00_BILLS_DIVERTED_TO_HOPPER = 0x64  # Total number of denomination-1 bills diverted to hopper
+    TOTAL_NUMBER_OF_2_00_BILLS_DIVERTED_TO_HOPPER = 0x65  # Total number of denomination-2 bills diverted to hopper
+    TOTAL_NUMBER_OF_5_00_BILLS_DIVERTED_TO_HOPPER = 0x66  # Total number of denomination-5 bills diverted to hopper
+    TOTAL_NUMBER_OF_10_00_BILLS_DIVERTED_TO_HOPPER = 0x67  # Total number of denomination-10 bills diverted to hopper
+    TOTAL_NUMBER_OF_20_00_BILLS_DIVERTED_TO_HOPPER = 0x68  # Total number of denomination-20 bills diverted to hopper
+    TOTAL_NUMBER_OF_50_00_BILLS_DIVERTED_TO_HOPPER = 0x69  # Total number of denomination-50 bills diverted to hopper
+    TOTAL_NUMBER_OF_100_00_BILLS_DIVERTED_TO_HOPPER = 0x6A  # Total number of denomination-100 bills diverted to hopper
+    TOTAL_NUMBER_OF_200_00_BILLS_DIVERTED_TO_HOPPER = 0x6B  # Total number of denomination-200 bills diverted to hopper
+    TOTAL_NUMBER_OF_500_00_BILLS_DIVERTED_TO_HOPPER = 0x6C  # Total number of denomination-500 bills diverted to hopper
+    TOTAL_NUMBER_OF_1000_00_BILLS_DIVERTED_TO_HOPPER = 0x6D  # Total number of denomination-1000 bills diverted to hopper
     TOTAL_CREDITS_FROM_BILLS_DISPENSED_FROM_HOPPER = 0x6E  # Total credits from bills dispensed from hopper
-    TOTAL_NUMBER_OF_1_00_BILLS_DISPENSED_FROM_HOPPER = 0x6F  # Total number of $1.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_2_00_BILLS_DISPENSED_FROM_HOPPER = 0x70  # Total number of $2.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_5_00_BILLS_DISPENSED_FROM_HOPPER = 0x71  # Total number of $5.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_10_00_BILLS_DISPENSED_FROM_HOPPER = 0x72  # Total number of $10.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_20_00_BILLS_DISPENSED_FROM_HOPPER = 0x73  # Total number of $20.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_50_00_BILLS_DISPENSED_FROM_HOPPER = 0x74  # Total number of $50.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_100_00_BILLS_DISPENSED_FROM_HOPPER = 0x75  # Total number of $100.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_200_00_BILLS_DISPENSED_FROM_HOPPER = 0x76  # Total number of $200.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_500_00_BILLS_DISPENSED_FROM_HOPPER = 0x77  # Total number of $500.00 bills dispensed from hopper
-    TOTAL_NUMBER_OF_1000_00_BILLS_DISPENSED_FROM_HOPPER = 0x78  # Total number of $1000.00 bills dispensed from hopper
+    TOTAL_NUMBER_OF_1_00_BILLS_DISPENSED_FROM_HOPPER = 0x6F  # Total number of denomination-1 bills dispensed from hopper
+    TOTAL_NUMBER_OF_2_00_BILLS_DISPENSED_FROM_HOPPER = 0x70  # Total number of denomination-2 bills dispensed from hopper
+    TOTAL_NUMBER_OF_5_00_BILLS_DISPENSED_FROM_HOPPER = 0x71  # Total number of denomination-5 bills dispensed from hopper
+    TOTAL_NUMBER_OF_10_00_BILLS_DISPENSED_FROM_HOPPER = 0x72  # Total number of denomination-10 bills dispensed from hopper
+    TOTAL_NUMBER_OF_20_00_BILLS_DISPENSED_FROM_HOPPER = 0x73  # Total number of denomination-20 bills dispensed from hopper
+    TOTAL_NUMBER_OF_50_00_BILLS_DISPENSED_FROM_HOPPER = 0x74  # Total number of denomination-50 bills dispensed from hopper
+    TOTAL_NUMBER_OF_100_00_BILLS_DISPENSED_FROM_HOPPER = 0x75  # Total number of denomination-100 bills dispensed from hopper
+    TOTAL_NUMBER_OF_200_00_BILLS_DISPENSED_FROM_HOPPER = 0x76  # Total number of denomination-200 bills dispensed from hopper
+    TOTAL_NUMBER_OF_500_00_BILLS_DISPENSED_FROM_HOPPER = 0x77  # Total number of denomination-500 bills dispensed from hopper
+    TOTAL_NUMBER_OF_1000_00_BILLS_DISPENSED_FROM_HOPPER = 0x78  # Total number of denomination-1000 bills dispensed from hopper
     WEIGHTED_AVERAGE_THEORETICAL_PAYBACK_PERCENTAGE = 0x7F  # Weighted average theoretical payback percentage
 
     # --- Validation-specific meters (Table C-7, 0x80-0x93) ---
@@ -762,16 +786,16 @@ GENERAL_POLL_EXCEPTIONS: dict[int, str] = {
     0x44: "reel 4 tilt",
     0x45: "reel 5 tilt",
     0x46: "reel mechanism disconnected",
-    0x47: "$1.00 bill accepted (non-RTE only)",
-    0x48: "$5.00 bill accepted (non-RTE only)",
-    0x49: "$10.00 bill accepted (non-RTE only)",
-    0x4A: "$20.00 bill accepted (non-RTE only)",
-    0x4B: "$50.00 bill accepted (non-RTE only)",
-    0x4C: "$100.00 bill accepted (non-RTE only)",
-    0x4D: "$2.00 bill accepted (non-RTE only)",
-    0x4E: "$500.00 bill accepted (non-RTE only)",
+    0x47: "bill accepted: denomination 1 (non-RTE only)",
+    0x48: "bill accepted: denomination 5 (non-RTE only)",
+    0x49: "bill accepted: denomination 10 (non-RTE only)",
+    0x4A: "bill accepted: denomination 20 (non-RTE only)",
+    0x4B: "bill accepted: denomination 50 (non-RTE only)",
+    0x4C: "bill accepted: denomination 100 (non-RTE only)",
+    0x4D: "bill accepted: denomination 2 (non-RTE only)",
+    0x4E: "bill accepted: denomination 500 (non-RTE only)",
     0x4F: "bill accepted",
-    0x50: "$200.00 bill accepted (non-RTE only)",
+    0x50: "bill accepted: denomination 200 (non-RTE only)",
     0x51: "handpay is pending (progressive, non-progressive or cancelled credits)",
     0x52: "handpay was reset (jackpot reset switch activated)",
     0x53: "no progressive information has been received for 5 seconds",
@@ -1087,63 +1111,63 @@ METER_NAMES: dict[int, str] = {
     0x003F:
         "Total value of bills currently in the stacker (credits) (Issue "
         "exception 7B when this meter is reset)",
-    0x0040: "Total number of $1.00 bills accepted",
-    0x0041: "Total number of $2.00 bills accepted",
-    0x0042: "Total number of $5.00 bills accepted",
-    0x0043: "Total number of $10.00 bills accepted",
-    0x0044: "Total number of $20.00 bills accepted",
-    0x0045: "Total number of $25.00 bills accepted",
-    0x0046: "Total number of $50.00 bills accepted",
-    0x0047: "Total number of $100.00 bills accepted",
-    0x0048: "Total number of $200.00 bills accepted",
-    0x0049: "Total number of $250.00 bills accepted",
-    0x004A: "Total number of $500.00 bills accepted",
-    0x004B: "Total number of $1,000.00 bills accepted",
-    0x004C: "Total number of $2,000.00 bills accepted",
-    0x004D: "Total number of $2,500.00 bills accepted",
-    0x004E: "Total number of $5,000.00 bills accepted",
-    0x004F: "Total number of $10,000.00 bills accepted",
-    0x0050: "Total number of $20,000.00 bills accepted",
-    0x0051: "Total number of $25,000.00 bills accepted",
-    0x0052: "Total number of $50,000.00 bills accepted",
-    0x0053: "Total number of $100,000.00 bills accepted",
-    0x0054: "Total number of $200,000.00 bills accepted",
-    0x0055: "Total number of $250,000.00 bills accepted",
-    0x0056: "Total number of $500,000.00 bills accepted",
-    0x0057: "Total number of $1,000,000.00 bills accepted",
+    0x0040: "Total number of denomination-1 bills accepted",
+    0x0041: "Total number of denomination-2 bills accepted",
+    0x0042: "Total number of denomination-5 bills accepted",
+    0x0043: "Total number of denomination-10 bills accepted",
+    0x0044: "Total number of denomination-20 bills accepted",
+    0x0045: "Total number of denomination-25 bills accepted",
+    0x0046: "Total number of denomination-50 bills accepted",
+    0x0047: "Total number of denomination-100 bills accepted",
+    0x0048: "Total number of denomination-200 bills accepted",
+    0x0049: "Total number of denomination-250 bills accepted",
+    0x004A: "Total number of denomination-500 bills accepted",
+    0x004B: "Total number of denomination-1,000 bills accepted",
+    0x004C: "Total number of denomination-2,000 bills accepted",
+    0x004D: "Total number of denomination-2,500 bills accepted",
+    0x004E: "Total number of denomination-5,000 bills accepted",
+    0x004F: "Total number of denomination-10,000 bills accepted",
+    0x0050: "Total number of denomination-20,000 bills accepted",
+    0x0051: "Total number of denomination-25,000 bills accepted",
+    0x0052: "Total number of denomination-50,000 bills accepted",
+    0x0053: "Total number of denomination-100,000 bills accepted",
+    0x0054: "Total number of denomination-200,000 bills accepted",
+    0x0055: "Total number of denomination-250,000 bills accepted",
+    0x0056: "Total number of denomination-500,000 bills accepted",
+    0x0057: "Total number of denomination-1,000,000 bills accepted",
     0x0058: "Total credits from bills to drop",
-    0x0059: "Total number of $1.00 bills to drop",
-    0x005A: "Total number of $2.00 bills to drop",
-    0x005B: "Total number of $5.00 bills to drop",
-    0x005C: "Total number of $10.00 bills to drop",
-    0x005D: "Total number of $20.00 bills to drop",
-    0x005E: "Total number of $50.00 bills to drop",
-    0x005F: "Total number of $100.00 bills to drop",
-    0x0060: "Total number of $200.00 bills to drop",
-    0x0061: "Total number of $500.00 bills to drop",
-    0x0062: "Total number of $1000.00 bills to drop",
+    0x0059: "Total number of denomination-1 bills to drop",
+    0x005A: "Total number of denomination-2 bills to drop",
+    0x005B: "Total number of denomination-5 bills to drop",
+    0x005C: "Total number of denomination-10 bills to drop",
+    0x005D: "Total number of denomination-20 bills to drop",
+    0x005E: "Total number of denomination-50 bills to drop",
+    0x005F: "Total number of denomination-100 bills to drop",
+    0x0060: "Total number of denomination-200 bills to drop",
+    0x0061: "Total number of denomination-500 bills to drop",
+    0x0062: "Total number of denomination-1000 bills to drop",
     0x0063: "Total credits from bills diverted to hopper",
-    0x0064: "Total number of $1.00 bills diverted to hopper",
-    0x0065: "Total number of $2.00 bills diverted to hopper",
-    0x0066: "Total number of $5.00 bills diverted to hopper",
-    0x0067: "Total number of $10.00 bills diverted to hopper",
-    0x0068: "Total number of $20.00 bills diverted to hopper",
-    0x0069: "Total number of $50.00 bills diverted to hopper",
-    0x006A: "Total number of $100.00 bills diverted to hopper",
-    0x006B: "Total number of $200.00 bills diverted to hopper",
-    0x006C: "Total number of $500.00 bills diverted to hopper",
-    0x006D: "Total number of $1000.00 bills diverted to hopper",
+    0x0064: "Total number of denomination-1 bills diverted to hopper",
+    0x0065: "Total number of denomination-2 bills diverted to hopper",
+    0x0066: "Total number of denomination-5 bills diverted to hopper",
+    0x0067: "Total number of denomination-10 bills diverted to hopper",
+    0x0068: "Total number of denomination-20 bills diverted to hopper",
+    0x0069: "Total number of denomination-50 bills diverted to hopper",
+    0x006A: "Total number of denomination-100 bills diverted to hopper",
+    0x006B: "Total number of denomination-200 bills diverted to hopper",
+    0x006C: "Total number of denomination-500 bills diverted to hopper",
+    0x006D: "Total number of denomination-1000 bills diverted to hopper",
     0x006E: "Total credits from bills dispensed from hopper",
-    0x006F: "Total number of $1.00 bills dispensed from hopper",
-    0x0070: "Total number of $2.00 bills dispensed from hopper",
-    0x0071: "Total number of $5.00 bills dispensed from hopper",
-    0x0072: "Total number of $10.00 bills dispensed from hopper",
-    0x0073: "Total number of $20.00 bills dispensed from hopper",
-    0x0074: "Total number of $50.00 bills dispensed from hopper",
-    0x0075: "Total number of $100.00 bills dispensed from hopper",
-    0x0076: "Total number of $200.00 bills dispensed from hopper",
-    0x0077: "Total number of $500.00 bills dispensed from hopper",
-    0x0078: "Total number of $1000.00 bills dispensed from hopper",
+    0x006F: "Total number of denomination-1 bills dispensed from hopper",
+    0x0070: "Total number of denomination-2 bills dispensed from hopper",
+    0x0071: "Total number of denomination-5 bills dispensed from hopper",
+    0x0072: "Total number of denomination-10 bills dispensed from hopper",
+    0x0073: "Total number of denomination-20 bills dispensed from hopper",
+    0x0074: "Total number of denomination-50 bills dispensed from hopper",
+    0x0075: "Total number of denomination-100 bills dispensed from hopper",
+    0x0076: "Total number of denomination-200 bills dispensed from hopper",
+    0x0077: "Total number of denomination-500 bills dispensed from hopper",
+    0x0078: "Total number of denomination-1000 bills dispensed from hopper",
     0x007F:
         "Weighted average theoretical payback percentage in hundredths of a "
         "percent (see note below)",
