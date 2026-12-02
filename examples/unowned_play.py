@@ -19,8 +19,9 @@ estimate.
 
     S-01     credit reached zero. Leftover is ZERO. No slack at all.
     S-02     Timer_Out, chosen because credit was at or BELOW
-             Threshold_Out. Leftover <= that threshold, so his argument
-             holds exactly here.
+             Threshold_Out -- **49 cents, his figure of 2026-12-02**. So
+             an S-02 close leaves at most 49c and his argument holds
+             exactly here.
     S-02-high  Timer_Out_High, chosen because credit was ABOVE
              Threshold_Out. **The leftover is by definition larger than
              the threshold** -- the long timer exists precisely because
@@ -40,6 +41,18 @@ written whether or not a session exists. What is exposed is exactly what
 he named: a CUSTOMER-level consolidation, where the leftover at open is
 money the customer played without funding and the leftover at close is
 money they funded without playing.
+
+AND THE CARVE-OUT RECOVERS PART OF THE REST, which is why the uncovered
+bucket is not the same thing as the unclaimed one. Operator, 2026-12-02:
+a session opened by money in whose card matches the previous session's
+owner **claims that leftover**. So a carded player who comes back is
+reunited with their own credit however large it was, and what stays
+unclaimed is the leftover of UNKNOWN sessions plus carded players who
+never return. This tool measures the leftover; whether it was later
+claimed is decided on the server from the previous close row's card and
+the next open row's card, both of which are on drained rows. **So read
+the uncovered column as an upper bound on the unclaimed, never as the
+unclaimed itself.**
 
 AND A THIRD TERM HE DID NOT NAME, which is unbounded by any threshold:
 the play that happens BETWEEN sessions. Somebody sits down at leftover
@@ -209,6 +222,11 @@ def report(boundaries: list[dict], threshold: int | None,
     lines.append(f"leftover under a rule it does NOT cover:     "
                  f"{uncovered_total:>12,d} credits"
                  f"{_money(uncovered_total, denom)}")
+    lines.append("  that uncovered figure is an UPPER BOUND on what stays "
+                 "unclaimed: a carded player returning to their own "
+                 "machine claims their leftover, however large, and the "
+                 "server decides that from the cards on the close and open "
+                 "rows.")
     if uncovered_total > covered_total:
         lines.append("  -> the UNCOVERED half is the larger one. The "
                      "threshold argument does not carry this cabinet on its "

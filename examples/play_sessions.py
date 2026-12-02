@@ -538,6 +538,21 @@ CREATE TABLE IF NOT EXISTS activity_state (
     -- `record_movement` is called from the money paths, which hold no
     -- SessionParams of their own.
     params_version INTEGER,
+    -- THE CARD PHYSICALLY IN THE READER, session or no session, with the
+    -- moment it went in. Here rather than on `session_state` for the same
+    -- reason as the baseline: that row is blanked at every close, and a
+    -- card does not come out of the reader because a timer expired.
+    --
+    -- WHY IT IS NEEDED AT ALL, operator 2026-12-02: *"customer removes
+    -- their card leave the machine below low threshold, that customer
+    -- might come back and reinsert their card. This action will not
+    -- trigger a session yet, only if card is in and there's money in and
+    -- card is same as the previous session, then the leftover credits are
+    -- claimed."* The card goes in BEFORE the money, so without this the
+    -- session the money opens carries card_number NULL -- measured, and
+    -- the carve-out could never have fired.
+    card_number TEXT,
+    card_in_at TEXT,
     updated_at TEXT
 );
 
@@ -634,6 +649,16 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
     conn.execute("INSERT OR IGNORE INTO activity_state "
                  "(id, last_games_played, params_version) "
                  "VALUES (1, NULL, NULL)")
+    # A MIGRATION, because `activity_state` already exists on any gateway
+    # that ran yesterday's build and CREATE TABLE IF NOT EXISTS will not
+    # widen it. Same lesson as the `interrogations` migration: the gateway
+    # that has been running longest is the one a missing column breaks.
+    have = {row[1] for row in conn.execute(
+        "PRAGMA table_info(activity_state)")}
+    for column in ("card_number", "card_in_at"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE activity_state ADD COLUMN "
+                         f"{column} TEXT")
     if rte_enabled:
         # Arm them, and only from NULL: a restart must not reset totals
         # that have been accumulating. The undrained state table is what
@@ -840,8 +865,22 @@ class SessionParams:
     # Threshold_Out, because a player who left real money on a machine is
     # more likely to come back to it than one who left small change.
     timer_out_high_s: float = 900.0
-    # Threshold_Out: the credit level that chooses between the two above.
-    threshold_out_credits: int = 0
+    # Threshold_Out: the level that chooses between the two timers above.
+    #
+    # IN CENTS, NOT CREDITS, and the change was forced by his own number.
+    # Operator, 2026-12-02: *"Our low threshold will be 49cents."* That is
+    # MONEY. Held as credits it is not portable: 49 credits on a 25c
+    # cabinet is 12.25 in that cabinet's currency, so almost every
+    # abandoned machine would take the SHORT timer with real money sitting
+    # on it -- a 25-fold error in the direction that splits a returning
+    # customer's play. His standing instruction is that the system has to
+    # be universal, and a money threshold is; a credit threshold is only
+    # correct on a one-cent cabinet.
+    #
+    # The comparison needs the accounting denomination (LP 0x1F) to
+    # convert the credit reading. `_timer_choice` says what it does
+    # without it.
+    threshold_out_cents: int = 49
     # S-12, the parked-machine backstop. Kept SEPARATE rather than folded
     # into the two above because the spec numbers them separately and
     # their intended precedence is not stated anywhere this side can
@@ -936,6 +975,7 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
                  params: SessionParams, rule: str,
                  epoch_id: int | None = None,
                  card_number: str | None = None,
+                 card_in_at: str | None = None,
                  mono: float | None = None,
                  now: str | None = None) -> Live:
     """Open a session and write its `open` row. Returns the live state."""
@@ -944,15 +984,21 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
         return live
     mono = time.monotonic() if mono is None else mono
     seq = _take_seq(conn)
+    # The card went in when it went in. `card_in_at` is passed when the
+    # caller knows that moment -- a money-in open reads it from the
+    # standing card, because the customer reinserted the card BEFORE
+    # putting money in and dating it "now" would misstate the fact the
+    # leftover-claim rule is decided on.
+    went_in = (card_in_at or occurred_at) if card_number else None
     event_id = write_session_event(
         conn, session_seq=seq, kind="open", occurred_at=occurred_at,
         snap=snap, segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
         credit=credit, card_number=card_number,
-        card_in_at=occurred_at if card_number else None, rule=rule,
+        card_in_at=went_in, rule=rule,
         params_version=params.version, now=now)
     live = Live(session_seq=seq, opened_at=occurred_at,
                 open_event_id=event_id, card_number=card_number,
-                card_in_at=occurred_at if card_number else None,
+                card_in_at=went_in,
                 last_credit=credit, last_activity_mono=mono,
                 zero_credit_since_mono=None, opened_mono=mono,
                 gap_seconds=0.0,
@@ -1005,20 +1051,26 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
     coming back inside one session.
     """
     live = read_live(conn)
+    # PHYSICAL PRESENCE FIRST, and outside the session question entirely.
+    # The card is in the reader or it is not; sessions open and close
+    # underneath that fact.
+    write_standing_card(conn, card_number=card_number if inserted else None,
+                        card_in_at=occurred_at if inserted else None,
+                        now=now)
     if not live.open:
-        # S-10: a card event does not itself open a session. A session
-        # opens on MONEY IN and on nothing else (S-16). A card in an idle
-        # machine is a card in an idle machine.
+        # A CARD NEVER STARTS A SESSION -- answered by the operator,
+        # 2026-12-02, and this is his sequence verbatim:
         #
-        # OPEN WITH THE OPERATOR, 2026-12-02: *"Left over credits from a
-        # closed session will stay at no man's land unless next session
-        # has the same card in as the previous session's owner."* Whether
-        # a card matching the previous owner may itself start a session,
-        # or only settles whose the leftover is once a money-in session
-        # exists, is asked and not yet answered. Until it is, this
-        # returns None and no session is started by a card -- the
-        # narrower reading, because the wider one would open sessions
-        # that his own sentence does not ask for.
+        #   *"customer removes their card leave the machine below low
+        #   threshold, that customer might come back and reinsert their
+        #   card. This action will not trigger a session yet, only if
+        #   card is in and there's money in and card is same as the
+        #   previous session, then the leftover credits are claimed."*
+        #
+        # So: no row and no session here. What the reinsertion DOES is
+        # recorded above, and `record_movement` stamps that card onto the
+        # session the money then opens -- which is the whole mechanism
+        # the carve-out needs, because the card goes in BEFORE the money.
         return None
     event_id = write_session_event(
         conn, session_seq=live.session_seq,
@@ -1064,6 +1116,35 @@ def note_split(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
         credit=credit, card_number=live.card_number, rule="S-09",
         params_version=live.params_version,
         spans_gap_seconds=live.gap_seconds, now=now)
+
+
+def _timer_choice(conn: sqlite3.Connection, credit: int,
+                  params: SessionParams) -> tuple[bool, str]:
+    """Is this the Timer_Out_High case? And say WHY, for the close row.
+
+    Threshold_Out is money (*"Our low threshold will be 49cents"*) and the
+    credit reading is accounting credits, so the comparison needs LP
+    0x1F's denomination to convert.
+
+    **WITHOUT THE DENOMINATION IT TAKES THE HIGH TIMER**, which is a
+    decision and not a default. The two errors are not symmetrical:
+    closing EARLY on a machine that still holds real money splits a
+    returning customer's play across two sessions, which is the
+    misattribution the spec exists to prevent; closing LATE only delays a
+    close that both timers reach anyway, since Timer_Out_High is a longer
+    wait and not a refusal. So an unmeasurable credit level is treated as
+    "might be real money", never as small change.
+    """
+    denom = accounting_denomination(conn)
+    if denom is None:
+        return True, ("no accounting denomination: credit level could not "
+                      "be valued, so the LONG timer was used")
+    cents = credit * denom
+    if cents > params.threshold_out_cents:
+        return True, (f"{credit} credits at {denom}c = {cents}c, above "
+                      f"Threshold_Out {params.threshold_out_cents}c")
+    return False, (f"{credit} credits at {denom}c = {cents}c, at or below "
+                   f"Threshold_Out {params.threshold_out_cents}c")
 
 
 def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
@@ -1240,7 +1321,7 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     if since is None:
         since = mono
     idle = mono - since
-    high = credit > params.threshold_out_credits
+    high, why = _timer_choice(conn, credit, params)
     candidates = [
         (params.timer_out_high_s if high else params.timer_out_s,
          "S-02-high" if high else "S-02",
@@ -1254,7 +1335,7 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
         close_session(conn, snap=snap, occurred_at=occurred_at, credit=credit,
                       rule=rule, epoch_id=epoch_id, now=now)
         return did + [f"closed: {label} at {limit:.0f}s, {idle:.0f}s idle "
-                      f"with {credit} credits on it ({rule})"]
+                      f"with {credit} credits on it ({rule}; {why})"]
 
     live.last_credit = credit
     write_live(conn, live, now=now)
@@ -1374,6 +1455,32 @@ def write_activity(conn: sqlite3.Connection, *, games: int | None,
         "UPDATE activity_state SET last_games_played = ?, "
         "params_version = ?, updated_at = ? WHERE id = 1",
         (games, params_version, now or utc_now()))
+
+
+def read_standing_card(conn: sqlite3.Connection) -> tuple[str | None,
+                                                           str | None]:
+    """(the card in the reader now, when it went in), or (None, None).
+
+    Machine-level and outside any session, because that is what physical
+    presence is.
+    """
+    try:
+        row = conn.execute(
+            "SELECT card_number, card_in_at FROM activity_state "
+            "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return None, None
+    return (None, None) if row is None else (row[0], row[1])
+
+
+def write_standing_card(conn: sqlite3.Connection, *, card_number: str | None,
+                        card_in_at: str | None,
+                        now: str | None = None) -> None:
+    """Record or clear the card in the reader. UPDATE, never a rewrite."""
+    conn.execute(
+        "UPDATE activity_state SET card_number = ?, card_in_at = ?, "
+        "updated_at = ? WHERE id = 1",
+        (card_number, card_in_at, now or utc_now()))
 
 
 def read_segment(conn: sqlite3.Connection) -> tuple[int, int | None]:
@@ -1856,11 +1963,18 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
             # closed session, owned by nobody until a card says
             # otherwise. So it is read from the gauge, which is a local
             # SELECT and not a poll.
+            # THE CARD THAT WAS ALREADY IN THE READER, with the moment it
+            # actually went in rather than now -- the customer reinserted
+            # it before putting money in, which is his sequence, so a
+            # card_in_at of "now" would misdate the very fact the
+            # carve-out reads.
+            card, card_at = read_standing_card(conn)
             live = open_session(
                 conn, snap=snap, occurred_at=occurred_at,
                 credit=standing,
                 params=SessionParams(version=version or 0),
-                rule="S-16-money-in", epoch_id=epoch_id, mono=mono,
+                rule="S-16-money-in", epoch_id=epoch_id,
+                card_number=card, card_in_at=card_at, mono=mono,
                 now=now)
         # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
         # THE SEGMENT before it inserts, so without this a duplicate
@@ -2032,6 +2146,27 @@ def _meters_at_last_check_at(conn: sqlite3.Connection) -> str | None:
     return None if row is None else row[0]
 
 
+def accounting_denomination(conn: sqlite3.Connection) -> int | None:
+    """Cents per accounting credit, from LP 0x1F, or None.
+
+    None is a real answer and never a 1: a cabinet whose denomination has
+    not been read is not a one-cent cabinet, and treating it as one would
+    make a 25c machine's money look like small change. Every caller here
+    has to say what it does without this number.
+    """
+    try:
+        row = conn.execute(
+            "SELECT accounting_denomination FROM interrogations "
+            "WHERE accounting_denomination IS NOT NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] is None:
+        return None
+    value = int(row[0])
+    return value if value > 0 else None
+
+
 def _ledgered_since(conn: sqlite3.Connection, movement: str,
                     since: str | None) -> int:
     """Credits of this movement already ledgered since `since`.
@@ -2042,11 +2177,7 @@ def _ledgered_since(conn: sqlite3.Connection, movement: str,
     -- so the caller must not reconcile at all in that case. See
     `reconcile_ready`.
     """
-    row = conn.execute(
-        "SELECT accounting_denomination FROM interrogations "
-        "WHERE accounting_denomination IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1").fetchone()
-    denom = None if row is None or row[0] is None else int(row[0])
+    denom = accounting_denomination(conn)
     if not denom:
         return 0
     total = conn.execute(
@@ -2065,11 +2196,4 @@ def reconcile_ready(conn: sqlite3.Connection) -> bool:
     meter_delta row for every real event -- turning the net into a source
     of false money. So: no denomination, no reconciliation.
     """
-    try:
-        row = conn.execute(
-            "SELECT accounting_denomination FROM interrogations "
-            "WHERE accounting_denomination IS NOT NULL "
-            "ORDER BY id DESC LIMIT 1").fetchone()
-    except sqlite3.Error:
-        return False
-    return bool(row and row[0])
+    return bool(accounting_denomination(conn))
