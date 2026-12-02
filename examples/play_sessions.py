@@ -75,6 +75,7 @@ clock stepped backwards.
 from __future__ import annotations
 
 import dataclasses
+import json
 import datetime
 import sqlite3
 import time
@@ -1538,6 +1539,106 @@ def credit_now(conn: sqlite3.Connection, snap: Snapshot) -> int | None:
     return None if value is None else int(value)
 
 
+# A gaming-day close that reaches the poller this long after the client
+# received it is not acted on. The split row's whole value is that it
+# marks the MOMENT the day changed; a poller that was stopped for ten
+# minutes would mark the wrong one, and the server divides the segment
+# from its own meter readings instead (Annex A, S-51).
+INBOX_STALE_S = 60.0
+
+
+def take_inbox(conn: sqlite3.Connection, *, snap: Snapshot,
+               credit: int | None, epoch_id: int | None,
+               now: str) -> list[str]:
+    """Act on what the server has said about sessions since last cycle.
+
+    This is the trigger `note_split` was waiting for (2026-12-03). The
+    client (which owns the socket) leaves a row in
+    `session_inbox`; this is the only place that reads it. One kind so
+    far: `gaming_day_close`. Polls nothing and reaches no network: it is
+    two local statements and a call to the writer above.
+    """
+    try:
+        waiting = conn.execute(
+            "SELECT id, kind, reference, received_at, late FROM "
+            "session_inbox WHERE handled_at IS NULL ORDER BY id").fetchall()
+    except sqlite3.OperationalError:
+        return []                  # no link client has ever run here
+    did = []
+    for row_id, kind, reference, received_at, told_late in waiting:
+        if kind != "gaming_day_close":
+            outcome = f"ignored: unknown kind {kind!r}"
+        elif told_late:
+            # The server says this gateway was told after the fact. The
+            # close is on record here with the server's own time; nothing
+            # is marked and nothing is corrected. The server is the
+            # authority and divides the sessions itself.
+            outcome = "recorded only: the server told this gateway late"
+        else:
+            try:
+                late = (datetime.datetime.fromisoformat(now)
+                        - datetime.datetime.fromisoformat(received_at)
+                        ).total_seconds()
+            except (TypeError, ValueError):
+                late = None
+            if late is None or late > INBOX_STALE_S or late < -INBOX_STALE_S:
+                outcome = (f"not acted on: reached the poller "
+                           f"{'at an unreadable time' if late is None else f'{late:.0f} s after it arrived'}"
+                           "; the server divides the segment itself")
+            else:
+                event_id = note_split(conn, snap=snap, occurred_at=now,
+                                      credit=credit, epoch_id=epoch_id,
+                                      now=now)
+                outcome = ("no session open, nothing to mark"
+                           if event_id is None else
+                           f"split row {event_id}: a new segment starts")
+        conn.execute("UPDATE session_inbox SET handled_at = ?, outcome = ? "
+                     "WHERE id = ?", (now, outcome, row_id))
+        did.append(f"gaming day {reference} closed: {outcome}")
+    return did
+
+
+# The parameters a server may set, and the type each must arrive as. A
+# name that is not here is ignored, so a newer server cannot make an
+# older poller misbehave.
+SERVER_PARAMS = {"timer_out_s": float, "timer_out_high_s": float,
+                 "threshold_out_cents": int, "parked_timer_s": float,
+                 "version": int}
+
+
+def params_in_force(conn: sqlite3.Connection,
+                    fallback: SessionParams) -> SessionParams:
+    """The server's parameters if it has sent any, otherwise `fallback`.
+
+    The client writes what the server sends into `session_params`; this
+    reads it, once a cycle, with one local SELECT. A value of the wrong
+    type, or below zero, is dropped and the fallback's kept for that one
+    name: a parameter set must never be able to stop sessions closing.
+    """
+    try:
+        row = conn.execute(
+            "SELECT params_json FROM session_params WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return fallback
+    if row is None:
+        return fallback
+    try:
+        sent = json.loads(row[0])
+    except (TypeError, ValueError):
+        return fallback
+    if not isinstance(sent, dict):
+        return fallback
+    changed = {}
+    for name, kind in SERVER_PARAMS.items():
+        value = sent.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value < 0:
+            continue
+        changed[name] = kind(value)
+    return dataclasses.replace(fallback, **changed) if changed else fallback
+
+
 def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
              params: SessionParams, epoch_id: int | None = None,
              identity_changed: bool = False,
@@ -1557,6 +1658,7 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
     bookkeeping at the call site this sits beside.
     """
     try:
+        params = params_in_force(conn, params)
         snap = snapshot_from_values(values, now)
         if credit is None:
             credit = credit_now(conn, snap)
@@ -1571,13 +1673,18 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
         # meter_delta row for every real event.
         reconciled = (reconcile_to_meters(conn, values, now=now)
                       if reconcile_ready(conn) else [])
+        # Before the rules run: a day that closed while this session is
+        # open must be marked on THIS reading, not on one the timers have
+        # already acted on.
+        told = take_inbox(conn, snap=snap, credit=credit, epoch_id=epoch_id,
+                          now=now)
         did = evaluate(conn, snap=snap, credit=credit, params=params,
                        occurred_at=now, epoch_id=epoch_id, mono=mono,
                        identity_changed=identity_changed,
                        gap_seconds=gap_seconds,
                        out_of_service=out_of_service, now=now)
         warning = overmax_warning(conn)
-        return reconciled + did + ([warning] if warning else [])
+        return reconciled + told + did + ([warning] if warning else [])
     except Exception as exc:                                    # noqa: BLE001
         return [f"WARNING: session bookkeeping failed "
                 f"({type(exc).__name__}: {exc}); the poll loop continues "
