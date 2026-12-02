@@ -1140,7 +1140,29 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
         conn, session_seq=live.session_seq,
         kind="card_in" if inserted else "card_out",
         occurred_at=occurred_at, snap=snap,
-        segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
+        # BOTH DIRECTIONS ARE BOUNDARIES. Operator, 2026-12-03, via
+        # Fable: *"Both in and out should start new segment. Do you think
+        # otherwise?"* -- after this side had argued that a card OUT
+        # should not be one.
+        #
+        # His decision, and Fable's reason for it, are better than the
+        # argument they replaced. Mine was that the owner does not change
+        # when the plastic leaves, so a boundary there would make it
+        # easier to separate the post-removal play from its owner. That
+        # confused the BOUNDARY with the ATTRIBUTION: the server decides
+        # ownership from the card rows and his parameters, and the
+        # boundary only gives it somewhere to cut. Without one it has
+        # nothing to cut at -- and Fable's point is the sharp one: **a
+        # card coming out is the best marker there will ever be for the
+        # leftover-credit case.** The customer pulls the card and walks,
+        # the next person plays the credit without adding money, no money
+        # movement happens, so nothing else marks that handover at all.
+        #
+        # Same play test as money, in both directions: a bounce (S-11,
+        # out and straight back in) must not mint two empty segments, and
+        # a card inserted right after the bill must not mint one.
+        segment_seq=advance_segment(conn, snap, now=now),
+        epoch_id=epoch_id,
         credit=credit, card_number=card_number or live.card_number,
         card_in_at=occurred_at if inserted else live.card_in_at,
         # The ONLY row that can carry a removal time: an earlier row
@@ -1176,7 +1198,16 @@ def note_split(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
     return write_session_event(
         conn, session_seq=live.session_seq, kind="split",
         occurred_at=occurred_at, snap=snap,
-        segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
+        # ALWAYS A BOUNDARY, play or no play -- `force=True`. Operator,
+        # 2026-12-02: *"New segment for new gaming date is for floors that
+        # are operating 24 hours and for us to calculate the daily
+        # win/loss of the customer. New gaming date ends previous day's
+        # win/loss and starts win/loss from zero."* A day's play must
+        # never sit in a segment that opened on the previous day, and
+        # that holds whether or not anybody had played when the date
+        # rolled -- so this one does not take the play test.
+        segment_seq=advance_segment(conn, snap, force=True, now=now),
+        epoch_id=epoch_id,
         credit=credit, card_number=live.card_number, rule="S-09",
         params_version=live.params_version,
         spans_gap_seconds=live.gap_seconds, now=now)
@@ -1715,8 +1746,57 @@ def read_segment(conn: sqlite3.Connection) -> tuple[int, int | None]:
 
 def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
                       now: str | None = None) -> int:
-    """The segment a money movement belongs to, ADVANCING it if a game has
-    been played since the last movement.
+    """The segment a MONEY movement belongs to. See `advance_segment`."""
+    return advance_segment(conn, snap, now=now)
+
+
+def advance_segment(conn: sqlite3.Connection, snap: Snapshot,
+                    force: bool = False,
+                    now: str | None = None) -> int:
+    """The segment a boundary row belongs to, advancing it when it should.
+
+    FOUR KINDS OF ROW ADVANCE IT, and the operator settled the last two on
+    2026-12-02 after this side argued against one of them:
+
+        a money movement   when a play meter moved since the last
+                           boundary. His rule: *"10 bills and 2 tickets
+                           inserted without a game play is one money
+                           movement."*
+        a CARD IN OR OUT   same test, BOTH directions. *"That's true...
+                           but the real reason for that split is because
+                           we'll make gateway to assign the session to the
+                           card owner"* for the insertion, and *"Both in
+                           and out should start new segment"* on
+                           2026-12-03 for the removal -- each after this
+                           side had argued against it. The insertion
+                           splits play that belongs to nobody from play
+                           that belongs to that card. The removal is the
+                           BEST MARKER there will ever be for the
+                           leftover-credit case: the customer pulls the
+                           card and walks, the next person plays the
+                           credit without adding money, and no money
+                           movement marks that handover at all.
+        a SPLIT (S-09)     ALWAYS, `force=True`, play or no play. His
+                           reason: *"New segment for new gaming date is
+                           for floors that are operating 24 hours and for
+                           us to calculate the daily win/loss of the
+                           customer. New gaming date ends previous day's
+                           win/loss and starts win/loss from zero."* A
+                           day's play must never sit in a segment that
+                           opened on the previous day, and that is true
+                           whether or not anybody had played yet when the
+                           date rolled.
+        a session OPEN     it shares the number its own money movement
+                           created, which is the ordering in
+                           `record_movement` rather than a test here.
+
+    WHAT DOES NOT ADVANCE IT, each for a stated reason:
+
+        reserve on / off   an attendant putting a machine out of service
+                     is neither play nor a change of owner.
+        a session CLOSE    the next session's open takes the number its
+                     own money creates, so advancing here would leave an
+                     empty segment behind.
 
     Operator, 2026-12-02: *"For me 10 bills and 2 tickets inserted without
     a game play is one money movement. What I meant was, money inserted,
@@ -1785,7 +1865,7 @@ def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
         mark = marks.get(meter)
         if value is not None and mark is not None and value > mark:
             moved.append(meter)
-    if moved:
+    if moved or force:
         segment += 1
     # UPDATE, never INSERT OR REPLACE. This row also carries the RTE
     # accumulators, and OR REPLACE rewrites the WHOLE ROW -- so the
