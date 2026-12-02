@@ -1322,6 +1322,45 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     if credit <= 0:
         # S-01. Credit reaching zero closes the session at once -- there
         # is nothing left to play with and nothing to attribute.
+        #
+        # UNLESS RESTRICTED CREDIT IS STILL ON THE MACHINE, and this guard
+        # exists because the operator described the real flow (2026-12-02):
+        #
+        #   *"when a customer plays with restricted credit, wager is
+        #   consumed from restricted credit but the amount won are
+        #   cashable. So when a customer has both cashable and restricted
+        #   credits and presses the cashout, the first ticket that comes
+        #   out is a cashable ticket. Customer can continue playing with
+        #   the rest of the restricted credits or may want to cash that out
+        #   by pressing cashout button again."*
+        #
+        # So a cashout can leave a PLAYING customer behind. Whether the
+        # gauge already reflects that depends on an unverified fact: LP
+        # 0x1A reads MeterCode 0x0C, which Table C-7 calls "current
+        # credits" against 0x1B's "current restricted credits" -- read
+        # here and everywhere else as a TOTAL and its PORTION, but never
+        # MEASURED, because all five stored captures were taken on idle
+        # cabinets with both meters at zero (LAB-PENDING 45).
+        #
+        # This guard makes the rule correct WITHOUT that fact. If the gauge
+        # is a total, restricted credit already keeps it above zero and
+        # this is a no-op. If the gauge is cashable-only, this is what
+        # stops S-01 closing a session under a customer who is still
+        # playing -- splitting one customer across two sessions, which is
+        # the misattribution he objects to. Positive evidence only: an
+        # unknown restricted meter closes as before, because an unreadable
+        # meter must not hold a session open for ever.
+        #
+        # AND IT COSTS NO POLL. His own instruction: *"the calculation can
+        # be made with the information that is already in c7 table"* --
+        # this is the snapshot the cycle already holds.
+        restricted = snap.values.get(RESTRICTED_CREDITS_COLUMN)
+        if restricted is not None and int(restricted) > 0:
+            live.last_credit = credit
+            write_live(conn, live, now=now)
+            return did + [f"S-01 held: the cashable balance is zero but "
+                          f"{int(restricted)} restricted credits are still "
+                          f"on the machine, so the customer can still play"]
         close_session(conn, snap=snap, occurred_at=occurred_at, credit=credit,
                       rule="S-01", epoch_id=epoch_id, now=now)
         return did + ["closed: credit reached zero (S-01)"]
@@ -1445,6 +1484,12 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
 # happens on a cashout, and an RTE-derived count cannot be the yardstick
 # that RTE is later checked against.
 GAMES_PLAYED_COLUMN = "c7_games_played"
+
+# The restricted portion of the balance. Read by S-01 so that a cashout
+# which prints only the CASHABLE ticket cannot close a session under a
+# customer who is still playing the rest. Named once, here, beside the
+# meter that decides a segment.
+RESTRICTED_CREDITS_COLUMN = "c7_current_restricted_credits"
 
 
 def read_activity(conn: sqlite3.Connection) -> tuple[int | None, int | None]:
