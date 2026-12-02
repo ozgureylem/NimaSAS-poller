@@ -565,6 +565,13 @@ CREATE TABLE IF NOT EXISTS segment_state (
     -- operator wants RTE reconciled AGAINST this later and a measure
     -- that depends on RTE cannot check RTE.
     games_at_boundary INTEGER,
+    -- THE OTHER TWO PLAY METERS at the same boundary, added 2026-12-02 on
+    -- the operator's instruction that the test should read the C-7 deltas
+    -- and not only the games counter. Separate columns rather than a
+    -- blob, so a reader can see each mark and a migration can add the
+    -- next one. See PLAY_METERS for what is in and what is kept out.
+    coin_in_at_boundary INTEGER,
+    coin_out_at_boundary INTEGER,
     -- The RTE accumulators. Freely updated, because this table is never
     -- drained; the drained rows take a copy at insert and never change.
     -- NULLABLE, and NULL until RTE is known to be running. Fable's
@@ -659,6 +666,14 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
         if column not in have:
             conn.execute(f"ALTER TABLE activity_state ADD COLUMN "
                          f"{column} TEXT")
+    # The same for `segment_state`'s extra boundary marks. A gateway that
+    # ran yesterday's build has the table with games_at_boundary only.
+    have = {row[1] for row in conn.execute(
+        "PRAGMA table_info(segment_state)")}
+    for column in ("coin_in_at_boundary", "coin_out_at_boundary"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE segment_state ADD COLUMN "
+                         f"{column} INTEGER")
     if rte_enabled:
         # Arm them, and only from NULL: a restart must not reset totals
         # that have been accumulating. The undrained state table is what
@@ -1520,6 +1535,39 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
 # that RTE is later checked against.
 GAMES_PLAYED_COLUMN = "c7_games_played"
 
+# EVERY C-7 METER THAT EVIDENCES PLAY, not just the games counter.
+# Operator, 2026-12-02, on the boundary test: *"segment boundary asking
+# 'has a game been played since the last money movement?' Also should
+# check c7 meters delta."*
+#
+# He is right, and the games counter alone has a hole: `total coin in`
+# moves when the WAGER IS TAKEN and `games played` only when the game
+# COMPLETES. A game interrupted between those two -- a power loss, a
+# tilt, a reset mid-game -- took the customer's money and never
+# incremented the counter. The money moved, so play happened, so the next
+# money movement belongs in a new segment. Reading only the counter
+# merged it into the previous one.
+#
+# Each entry here moves ONLY on play, which is the whole requirement:
+PLAY_METERS: tuple[str, ...] = (
+    GAMES_PLAYED_COLUMN,            # a game completed
+    "c7_total_coin_in_credits",     # a wager was taken (catches the above)
+    "c7_total_coin_out_credits",    # the machine paid a win to the credit
+                                    # meter
+)
+# AND WHAT IS DELIBERATELY NOT HERE, because each would split a segment
+# his rule says must stay whole -- *"10 bills and 2 tickets inserted
+# without a game play is one money movement"*:
+#
+#   the drop meters        money going to the box. A bill being stacked
+#                          moves them, and a bill is a money MOVEMENT,
+#                          not play.
+#   the jackpot meter      an attendant can pay an earlier jackpot
+#                          minutes later, so its delta is decoupled from
+#                          the moment of play it belongs to.
+#   ticket / bill / AFT    the movements themselves.
+#   current credits        a gauge, and money in moves it.
+
 # THE CREDIT GAUGE, FROM C-7. The operator, 2026-12-02: *"c7 table has
 # everything in it including sm_current_credits -- all the other meters
 # polled are just for verification. All others can be removed from
@@ -1602,6 +1650,33 @@ def write_standing_card(conn: sqlite3.Connection, *, card_number: str | None,
         (card_number, card_in_at, now or utc_now()))
 
 
+# Which column holds each play meter's value as of the last boundary.
+BOUNDARY_MARKS: dict[str, str] = {
+    GAMES_PLAYED_COLUMN: "games_at_boundary",
+    "c7_total_coin_in_credits": "coin_in_at_boundary",
+    "c7_total_coin_out_credits": "coin_out_at_boundary",
+}
+
+
+def read_boundary_marks(conn: sqlite3.Connection) -> dict[str, int | None]:
+    """Each play meter as it stood at the last segment boundary.
+
+    A missing column reads as None rather than raising, so a database
+    that has not been through the migration still works -- it simply
+    votes with the one meter it has.
+    """
+    out: dict[str, int | None] = {meter: None for meter in PLAY_METERS}
+    for meter, column in BOUNDARY_MARKS.items():
+        try:
+            row = conn.execute(
+                f"SELECT {column} FROM segment_state WHERE id = 1").fetchone()
+        except sqlite3.Error:
+            continue
+        if row is not None and row[0] is not None:
+            out[meter] = int(row[0])
+    return out
+
+
 def read_segment(conn: sqlite3.Connection) -> tuple[int, int | None]:
     """(current segment number, games-played at its boundary)."""
     row = conn.execute(
@@ -1623,6 +1698,16 @@ def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
 
         a money movement starts a NEW segment if and only if at least one
         game has been played since the previous money movement.
+
+    **AND "A GAME WAS PLAYED" IS EVIDENCED BY EVERY C-7 METER THAT ONLY
+    MOVES ON PLAY, not by the games counter alone** -- his instruction of
+    2026-12-02: *"segment boundary asking 'has a game been played since
+    the last money movement?' Also should check c7 meters delta."* The
+    counter alone has a hole: `total coin in` moves when the wager is
+    TAKEN and `games played` only when the game COMPLETES, so a game
+    interrupted between the two took the customer's money and incremented
+    nothing. See `PLAY_METERS` for the three that vote and for why the
+    drop and jackpot meters are deliberately kept out.
 
     Decided here, at insert, and written into the row -- never revisited,
     because the row is write-once.
@@ -1649,15 +1734,32 @@ def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
     boundary, and the final ticket_out closes segment 3 while opening a
     fourth that no play has entered yet.
 
-    WHEN THE GAMES METER IS UNKNOWN the segment does NOT advance. A C-7
-    sweep that could not be read must not invent a boundary; the movements
-    then group together, which is the same answer as "no game was played"
-    and is the conservative one. `meters_source` on the row says the
-    reading was unavailable, so a reader can see why.
+    WHEN NO PLAY METER CAN VOTE the segment does NOT advance. A meter
+    votes only if both its boundary mark and this reading are known, and
+    only if it went UP -- a meter that went down is a RAM clear, not play.
+    A C-7 sweep that could not be read must not invent a boundary; the
+    movements then group together, which is the same answer as "no game
+    was played" and is the conservative one. `meters_source` on the row
+    says the reading was unavailable, so a reader can see why.
     """
-    segment, mark = read_segment(conn)
-    played = snap.values.get(GAMES_PLAYED_COLUMN) if snap.known else None
-    if played is not None and mark is not None and played > mark:
+    segment, _games_mark = read_segment(conn)
+    marks = read_boundary_marks(conn)
+
+    # EVERY PLAY METER VOTES, and one is enough. Positive evidence only:
+    # a meter can vote only if BOTH its mark and this reading are known,
+    # and only if it went UP -- a meter that went down is a RAM clear, not
+    # play. No meter able to vote means no advance, which is the same
+    # answer as "no game was played" and is the conservative one.
+    now_values: dict[str, int | None] = {}
+    moved: list[str] = []
+    for meter in PLAY_METERS:
+        raw = snap.values.get(meter) if snap.known else None
+        value = None if raw is None else int(raw)
+        now_values[meter] = value
+        mark = marks.get(meter)
+        if value is not None and mark is not None and value > mark:
+            moved.append(meter)
+    if moved:
         segment += 1
     # UPDATE, never INSERT OR REPLACE. This row also carries the RTE
     # accumulators, and OR REPLACE rewrites the WHOLE ROW -- so the
@@ -1665,15 +1767,33 @@ def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
     # zero on each money movement, which is to say it zeroed the money
     # reconciliation data at exactly the boundary that needed it. Caught
     # by test_THE_MISSING_EVENTS_MEASURE reading 0 games seen out of 37.
-    if played is not None:
-        conn.execute(
-            "UPDATE segment_state SET segment_seq = ?, "
-            "games_at_boundary = ?, updated_at = ? WHERE id = 1",
-            (segment, played, now or utc_now()))
-    else:
+    sets, binds = ["segment_seq = ?"], [segment]
+    for meter, column in BOUNDARY_MARKS.items():
+        value = now_values.get(meter)
+        if value is None:
+            # Leave the old mark alone rather than blanking it. A sweep
+            # that could not read this meter must not erase the baseline
+            # the NEXT comparison needs -- the same rule the activity
+            # baseline follows.
+            continue
+        sets.append(f"{column} = ?")
+        binds.append(value)
+    sets.append("updated_at = ?")
+    binds.append(now or utc_now())
+    try:
+        conn.execute(f"UPDATE segment_state SET {', '.join(sets)} "
+                     f"WHERE id = 1", binds)
+    except sqlite3.Error:
+        # A pre-migration database has only games_at_boundary. Fall back
+        # to the two columns that have always existed rather than losing
+        # the segment advance.
         conn.execute(
             "UPDATE segment_state SET segment_seq = ?, updated_at = ? "
             "WHERE id = 1", (segment, now or utc_now()))
+        if now_values.get(GAMES_PLAYED_COLUMN) is not None:
+            conn.execute(
+                "UPDATE segment_state SET games_at_boundary = ? WHERE id = 1",
+                (now_values[GAMES_PLAYED_COLUMN],))
     return segment
 
 
