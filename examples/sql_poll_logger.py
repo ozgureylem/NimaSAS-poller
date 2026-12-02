@@ -1787,6 +1787,24 @@ CREATE TABLE IF NOT EXISTS interrogations (
     machine_changed INTEGER NOT NULL DEFAULT 0,
     identity_note TEXT,
     enabled_features TEXT,           -- JSON, LP 0xA0 Tables 7.14c-e
+    -- THE MACHINE-LEVEL CONFIGURATION, from LP 0x1F (Table 7.10). Read
+    -- at an interrogation and nowhere else: these change only when the
+    -- cabinet is reconfigured, which already opens a new epoch, so this
+    -- is exactly the right frequency.
+    --
+    -- accounting_denomination is the cents-per-credit the C-7 meters are
+    -- counted in. It is NOT interrogation_games.denomination, which is
+    -- the PER-GAME value and differs per game on a multi-denom cabinet.
+    -- The distinction cost a round on the board, and this value was read
+    -- nowhere at all until 2026-12-02 -- so a money figure compared
+    -- against c7_total_coin_in_credits had no factor to use.
+    accounting_denomination INTEGER,
+    -- The machine's max bet: the fallback for the over-max check when no
+    -- game has been selected yet. Per-game max bets live in
+    -- interrogation_games.max_bet and are preferred over this.
+    machine_max_bet INTEGER,
+    machine_game_id TEXT,
+    machine_paytable_id TEXT,
     games_found INTEGER,
     ticket_out_records INTEGER,
     last_redeemed TEXT,              -- JSON, LP 0x71/FF
@@ -3884,6 +3902,25 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # Same reasoning for the RTE payload column: a database from a run before
     # --rte existed keeps its old machine_events shape, and every insert
     # naming rte_fields would fail on it.
+    # THE MACHINE-LEVEL CONFIGURATION COLUMNS, added 2026-12-02 for the
+    # LP 0x1F read. Same reasoning as every migration above: a soak
+    # database is days long, CREATE TABLE IF NOT EXISTS is a no-op on it,
+    # and the INSERT naming these columns would fail on every
+    # interrogation. Existing rows keep NULL, which reads as "never
+    # asked" -- exactly true, because nothing asked before today.
+    columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(interrogations)")}
+    for column, kind in (("accounting_denomination", "INTEGER"),
+                         ("machine_max_bet", "INTEGER"),
+                         ("machine_game_id", "TEXT"),
+                         ("machine_paytable_id", "TEXT")):
+        if columns and column not in columns:
+            conn.execute(
+                f"ALTER TABLE interrogations ADD COLUMN {column} {kind}")
+            print(f"migrated: added {column} to interrogations "
+                  f"(existing rows keep NULL -- LP 0x1F was not read "
+                  f"before 2026-12-02)")
+
     columns = {row[1] for row in conn.execute("PRAGMA table_info(ticket_in_events)")}
     if columns and "authority_decision" not in columns:
         conn.execute("ALTER TABLE ticket_in_events ADD COLUMN authority_decision TEXT")
@@ -7218,16 +7255,48 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
     if heartbeat:
         heartbeat()
 
+    # THE MACHINE-LEVEL CONFIGURATION, LP 0x1F (Table 7.10). Added
+    # 2026-12-02 because nothing read it: the ACCOUNTING denomination --
+    # the cents-per-credit the C-7 meters are counted in -- was not
+    # stored anywhere, so a money figure held against
+    # c7_total_coin_in_credits had no factor to use. The per-game
+    # denominations in interrogation_games are a different quantity and
+    # differ per game on a multi-denom cabinet.
+    #
+    # ONE poll, at an interrogation only. These values change when the
+    # cabinet is reconfigured, which already opens a new epoch, so this is
+    # the right frequency and it adds nothing to a poll cycle. Failure is
+    # logged and survived, like every other step here: a machine that
+    # will not answer 0x1F must not cost us the interrogation.
+    machine_info = None
+    try:
+        machine_info = client.send_gaming_machine_id()
+    except SASError as e:
+        print(f"[{now}] LP 0x1F (machine configuration) did not answer: "
+              f"{type(e).__name__}: {e}. The accounting denomination and "
+              f"machine max bet stay unknown for this epoch, so the "
+              f"over-max bet check falls back to the per-game max bet.",
+              file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"[{now}] LP 0x1F (machine configuration) failed: "
+              f"{type(e).__name__}: {e}; continuing.", file=sys.stderr)
+
     cur = conn.execute(
         "INSERT INTO interrogations (started_at, reason, gap_seconds, epoch_id, "
         "serial_number, asset_number, sas_version, machine_changed, "
-        "identity_note, enabled_features) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "identity_note, enabled_features, accounting_denomination, "
+        "machine_max_bet, machine_game_id, machine_paytable_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (now, reason, gap_seconds, state.epoch_id,
          identity.get("serial_number"), identity.get("asset_number"),
          identity.get("sas_version"),
          1 if (changed and changed[0] == "machine_changed") else 0,
          changed[1] if changed else None,
-         json.dumps(features, sort_keys=True, default=str)))
+         json.dumps(features, sort_keys=True, default=str),
+         getattr(machine_info, "denomination", None),
+         getattr(machine_info, "max_bet", None),
+         getattr(machine_info, "game_id", None),
+         getattr(machine_info, "paytable_id", None)))
     interrogation_id = cur.lastrowid
     _safe_commit(conn, now)
 

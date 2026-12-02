@@ -180,6 +180,36 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     -- card -> customer is the server's lookup, which is what makes
     -- S-23/S-28 reattribution reversible.
     card_number TEXT,
+    -- THE CARD COLUMNS, written now so the reader drops in without a
+    -- migration (operator, 2026-12-02: "Although we don't have a card
+    -- reader installed yet, please write card inserted, card removed,
+    -- card id, card in/card out statuses columns").
+    --
+    -- ALL FOUR ARE FACTS ABOUT THIS ROW'S INSTANT, which is what lets
+    -- them sit on a write-once row at all:
+    --
+    --   card_number    the card id SEEN. NULL = none present. Never a
+    --                  customer id: card -> customer is the server's
+    --                  lookup, which is what keeps reattribution
+    --                  reversible and keeps a floor gateway holding no
+    --                  customer data.
+    --   card_present   0 or 1 AS OF THIS ROW. Immutable because it
+    --                  describes a moment, not a state that must later
+    --                  be corrected.
+    --   card_in_at     when the card now present was inserted, carried
+    --                  forward from the working table.
+    --   card_out_at    set ONLY on the row that observes the removal,
+    --                  where it equals occurred_at. An earlier row
+    --                  cannot know a future removal, and a drained row
+    --                  can never be updated to add one -- which is also
+    --                  why the card_in / card_out ROWS exist beside
+    --                  these columns rather than instead of them.
+    --
+    -- With no reader fitted, card_present is 0 on every row and the rest
+    -- are NULL. That is a complete and honest record, not a stub.
+    card_present INTEGER,
+    card_in_at TEXT,
+    card_out_at TEXT,
     -- Which numbered rule in the spec decided this row. Without it S-28
     -- (never auto-reassign known to unknown) cannot be audited.
     rule TEXT,
@@ -243,6 +273,17 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     -- below instead of being guessed at.
     rte_total_win_cents INTEGER,
     rte_total_wins_unconverted INTEGER,
+    -- OVER-MAX BETS.
+    --
+    -- A wager larger than the selected game's configured max bet is
+    -- either a cabinet fault or a tampered configuration, and either way
+    -- it is not a wager the paytable can produce -- so any loyalty
+    -- computed from it is wrong, in the customer's favour. Cumulative
+    -- like the rest, so a segment's count is a subtraction;
+    -- rte_total_overmax_credits carries the summed EXCESS, which is what
+    -- a reviewer needs to size the error.
+    rte_total_overmax_games INTEGER,
+    rte_total_overmax_credits INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -333,6 +374,17 @@ CREATE TABLE IF NOT EXISTS money_events (
     -- below instead of being guessed at.
     rte_total_win_cents INTEGER,
     rte_total_wins_unconverted INTEGER,
+    -- OVER-MAX BETS.
+    --
+    -- A wager larger than the selected game's configured max bet is
+    -- either a cabinet fault or a tampered configuration, and either way
+    -- it is not a wager the paytable can produce -- so any loyalty
+    -- computed from it is wrong, in the customer's favour. Cumulative
+    -- like the rest, so a segment's count is a subtraction;
+    -- rte_total_overmax_credits carries the summed EXCESS, which is what
+    -- a reviewer needs to size the error.
+    rte_total_overmax_games INTEGER,
+    rte_total_overmax_credits INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -389,6 +441,22 @@ CREATE TABLE IF NOT EXISTS segment_state (
     rte_total_win_credits INTEGER,
     rte_total_win_cents INTEGER,
     rte_total_wins_unconverted INTEGER,
+    rte_total_overmax_games INTEGER,
+    rte_total_overmax_credits INTEGER,
+    -- The max bet the over-max check compares against, and where it came
+    -- from. Written by the poller's cycle, the only place that knows BOTH
+    -- the selected game (a meter) and the configuration (an interrogation
+    -- row). NULL means no check is possible and none is made: a wager is
+    -- never called excessive against a limit nobody read.
+    max_bet INTEGER,
+    max_bet_game INTEGER,
+    max_bet_source TEXT,
+    -- The over-max count as of the last warning printed, so the warning
+    -- fires when it MOVES rather than on every cycle for ever after the
+    -- first one. A line repeated two thousand times a day is a line
+    -- nobody reads, and this project has already learned that a noisy
+    -- guard is a guard that gets switched off.
+    overmax_warned_at_count INTEGER,
     -- Cents per credit, from the most recent game START. Derived
     -- arithmetically from two fields the event already carries
     -- (wager_cents / credits_wagered) rather than from a denomination
@@ -440,7 +508,11 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
             "rte_total_wager_cents = COALESCE(rte_total_wager_cents, 0), "
             "rte_total_win_credits = COALESCE(rte_total_win_credits, 0), "
             "rte_total_win_cents = COALESCE(rte_total_win_cents, 0), "
-            "rte_total_wins_unconverted = COALESCE(rte_total_wins_unconverted, 0) "
+"rte_total_wins_unconverted = "
+            "COALESCE(rte_total_wins_unconverted, 0), "
+            "rte_total_overmax_games = COALESCE(rte_total_overmax_games, 0), "
+            "rte_total_overmax_credits = "
+            "COALESCE(rte_total_overmax_credits, 0) "
             "WHERE id = 1")
     conn.commit()
 
@@ -531,6 +603,8 @@ def write_session_event(conn: sqlite3.Connection, *,
                         epoch_id: int | None = None,
                         credit: int | None = None,
                         card_number: str | None = None,
+                        card_in_at: str | None = None,
+                        card_out_at: str | None = None,
                         rule: str | None = None,
                         params_version: int | None = None,
                         spans_gap_seconds: float | None = None,
@@ -550,8 +624,9 @@ def write_session_event(conn: sqlite3.Connection, *,
     totals = read_rte_totals(conn)
     fixed = ["session_seq", "segment_seq", "kind", "occurred_at",
              "recorded_at", "epoch_id", "meters_id", "meters_source",
-             "meters_polled_at", "credit", "card_number", "rule",
-             "params_version", "spans_gap_seconds", "epochs_spanned"]
+             "meters_polled_at", "credit", "card_number", "card_present",
+             "card_in_at", "card_out_at", "rule", "params_version",
+             "spans_gap_seconds", "epochs_spanned"]
     names = fixed + list(_RTE_TOTALS) + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
@@ -559,8 +634,9 @@ def write_session_event(conn: sqlite3.Connection, *,
         f"VALUES ({marks})",
         [session_seq, segment_seq, kind, occurred_at, now or utc_now(),
          epoch_id, snap.meters_id, snap.source, snap.polled_at, credit,
-         card_number, rule, params_version, spans_gap_seconds,
-         epochs_spanned] + [totals[n] for n in _RTE_TOTALS] + binds)
+         card_number, 1 if card_number else 0, card_in_at, card_out_at,
+         rule, params_version, spans_gap_seconds, epochs_spanned]
+        + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
 
 
@@ -714,7 +790,8 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
     event_id = write_session_event(
         conn, session_seq=seq, kind="open", occurred_at=occurred_at,
         snap=snap, segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
-        credit=credit, card_number=card_number, rule=rule,
+        credit=credit, card_number=card_number,
+        card_in_at=occurred_at if card_number else None, rule=rule,
         params_version=params.version, now=now)
     live = Live(session_seq=seq, opened_at=occurred_at,
                 open_event_id=event_id, card_number=card_number,
@@ -747,7 +824,8 @@ def close_session(conn: sqlite3.Connection, *, snap: Snapshot,
         conn, session_seq=live.session_seq, kind="close",
         occurred_at=occurred_at, snap=snap,
         segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
-        credit=credit, card_number=live.card_number, rule=rule,
+        credit=credit, card_number=live.card_number,
+        card_in_at=live.card_in_at, rule=rule,
         params_version=live.params_version,
         spans_gap_seconds=live.gap_seconds,
         epochs_spanned=len(epochs) or None, now=now)
@@ -780,7 +858,12 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
         kind="card_in" if inserted else "card_out",
         occurred_at=occurred_at, snap=snap,
         segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
-        credit=credit, card_number=card_number,
+        credit=credit, card_number=card_number or live.card_number,
+        card_in_at=occurred_at if inserted else live.card_in_at,
+        # The ONLY row that can carry a removal time: an earlier row
+        # cannot know a future removal, and a drained row can never be
+        # updated to add one.
+        card_out_at=None if inserted else occurred_at,
         rule="S-04" if inserted else "S-05",
         params_version=live.params_version, now=now)
     live.card_number = card_number if inserted else None
@@ -1006,11 +1089,18 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
         snap = snapshot_from_values(values, now)
         if credit is None:
             credit = latest_credit(conn)
-        return evaluate(conn, snap=snap, credit=credit, params=params,
-                        occurred_at=now, epoch_id=epoch_id, mono=mono,
-                        identity_changed=identity_changed,
-                        gap_seconds=gap_seconds,
-                        out_of_service=out_of_service, now=now)
+        # The over-max limit is refreshed from THIS cycle's reading,
+        # because the selected game is a meter and can change between
+        # games. Done here rather than in note_rte_event, which sees only
+        # an event's own fields.
+        refresh_max_bet(conn, values, now=now)
+        did = evaluate(conn, snap=snap, credit=credit, params=params,
+                       occurred_at=now, epoch_id=epoch_id, mono=mono,
+                       identity_changed=identity_changed,
+                       gap_seconds=gap_seconds,
+                       out_of_service=out_of_service, now=now)
+        warning = overmax_warning(conn)
+        return did + ([warning] if warning else [])
     except Exception as exc:                                    # noqa: BLE001
         return [f"WARNING: session bookkeeping failed "
                 f"({type(exc).__name__}: {exc}); the poll loop continues "
@@ -1131,8 +1221,10 @@ def note_reserve(conn: sqlite3.Connection, *, snap: Snapshot,
 GAME_START = 0x7E   # 12.5.3
 GAME_END = 0x7F     # 12.5.4
 
-_RTE_TOTALS = ("rte_total_games", "rte_total_wager_cents", "rte_total_win_credits",
-               "rte_total_win_cents", "rte_total_wins_unconverted")
+_RTE_TOTALS = ("rte_total_games", "rte_total_wager_cents",
+               "rte_total_win_credits", "rte_total_win_cents",
+               "rte_total_wins_unconverted", "rte_total_overmax_games",
+               "rte_total_overmax_credits")
 
 
 def read_rte_totals(conn: sqlite3.Connection) -> dict:
@@ -1209,10 +1301,28 @@ def note_rte_event(conn: sqlite3.Connection, code: int,
                     and credits > 0 and wager % credits == 0):
                 sets.append("cents_per_credit = ?")
                 binds.append(wager // credits)
-            # The COUNT is here, on the start, for the reason in the
+            # THE COUNT is here, on the start, for the reason in the
             # docstring: the games-played meter moves when a game is
             # initiated, so this is the number it can be held against.
             sets.append("rte_total_games = rte_total_games + 1")
+
+            # THE OVER-MAX CHECK. A wager larger than the selected game's
+            # configured max bet is not a wager the paytable can produce,
+            # so it is a cabinet fault or a changed configuration -- and
+            # loyalty computed from it is wrong in the customer's favour,
+            # which is the operator's reason for wanting it caught.
+            #
+            # Only ever against a limit that was actually READ. With
+            # max_bet NULL no check is made and nothing is counted: a
+            # wager called excessive against a limit nobody read would
+            # raise an alarm about the gateway's own ignorance.
+            over = _overmax_excess(conn, credits)
+            if over is not None:
+                sets.append(
+                    "rte_total_overmax_games = rte_total_overmax_games + 1")
+                sets.append("rte_total_overmax_credits = "
+                            "rte_total_overmax_credits + ?")
+                binds.append(over)
             conn.execute(
                 f"UPDATE segment_state SET {', '.join(sets)}, "
                 f"updated_at = ? WHERE id = 1 AND rte_total_games IS NOT NULL",
@@ -1245,3 +1355,128 @@ def note_rte_event(conn: sqlite3.Connection, code: int,
         # Reconciliation data is diagnostics. It must never abort the
         # cycle that is recording the event itself.
         return
+
+
+# --- the over-max bet check --------------------------------------------------
+
+# The meter carrying which game the cabinet currently has selected.
+SELECTED_GAME_COLUMN = "sm_selected_game_number"
+
+
+def set_max_bet(conn: sqlite3.Connection, *, max_bet: int | None,
+                game: int | None, source: str,
+                now: str | None = None) -> None:
+    """Record the max bet the over-max check will compare against.
+
+    Written from the poll cycle, which is the only place that knows both
+    the selected game (a meter) and the cabinet's configuration (an
+    interrogation row). `max_bet` None disables the check, and that is a
+    real state rather than a failure: a wager must never be called
+    excessive against a limit nobody read.
+    """
+    conn.execute(
+        "UPDATE segment_state SET max_bet = ?, max_bet_game = ?, "
+        "max_bet_source = ?, updated_at = ? WHERE id = 1",
+        (max_bet, game, source if max_bet is not None else None,
+         now or utc_now()))
+
+
+def max_bet_in_force(conn: sqlite3.Connection, values: dict) -> tuple:
+    """(max_bet, game_number, source) for the cabinet as it stands now.
+
+    PER-GAME FIRST, machine-level second. A multi-denom cabinet's games
+    have different max bets, so the machine-level value from LP 0x1F is a
+    fallback for the stretch before any game has been selected -- never
+    the preferred answer, because on such a cabinet it would call a
+    legitimate high-denomination wager excessive.
+
+    Returns (None, None, "unknown") when neither is available, which
+    disables the check rather than guessing a limit.
+    """
+    selected = values.get(SELECTED_GAME_COLUMN)
+    if isinstance(selected, int) and selected > 0:
+        row = conn.execute(
+            "SELECT g.max_bet FROM interrogation_games g "
+            "JOIN interrogations i ON i.id = g.interrogation_id "
+            "WHERE g.game_number = ? AND g.max_bet IS NOT NULL "
+            "ORDER BY i.id DESC LIMIT 1", (int(selected),)).fetchone()
+        if row and row[0] is not None:
+            return int(row[0]), int(selected), "per-game (LP 0x53)"
+    row = conn.execute(
+        "SELECT machine_max_bet FROM interrogations "
+        "WHERE machine_max_bet IS NOT NULL ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if row and row[0] is not None:
+        return int(row[0]), None, "machine (LP 0x1F)"
+    return None, None, "unknown"
+
+
+def refresh_max_bet(conn: sqlite3.Connection, values: dict,
+                    now: str | None = None) -> tuple:
+    """Look the limit up and store it. Never raises."""
+    try:
+        max_bet, game, source = max_bet_in_force(conn, values)
+        set_max_bet(conn, max_bet=max_bet, game=game, source=source, now=now)
+        return max_bet, game, source
+    except sqlite3.Error:
+        return None, None, "unknown"
+
+
+def _overmax_excess(conn: sqlite3.Connection,
+                    credits_wagered) -> int | None:
+    """By how much this wager exceeds the max bet in force, or None.
+
+    None means "no finding", and covers both "within the limit" and "no
+    limit was read" -- the caller counts nothing either way. The two are
+    distinguishable on the row itself: `rte_total_overmax_games` NULL
+    means the accumulators were never armed, 0 means they were armed and
+    nothing exceeded, and `segment_state.max_bet_source` says whether a
+    limit was in force at all.
+    """
+    if not isinstance(credits_wagered, int) or credits_wagered <= 0:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT max_bet FROM segment_state WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] is None:
+        return None
+    limit = int(row[0])
+    if limit <= 0 or credits_wagered <= limit:
+        return None
+    return credits_wagered - limit
+
+
+def overmax_warning(conn: sqlite3.Connection) -> str | None:
+    """A line for the poller to print, ONLY when the count has just moved.
+
+    Loud on purpose. The host system sees the finding through the drained
+    row; this line is for whoever is reading the gateway's own output at
+    the time.
+    """
+    try:
+        row = conn.execute(
+            "SELECT rte_total_overmax_games, rte_total_overmax_credits, "
+            "max_bet, max_bet_game, max_bet_source, "
+            "overmax_warned_at_count FROM segment_state "
+            "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    games, excess, limit, game, source, warned = row
+    if warned is not None and games <= warned:
+        return None
+    try:
+        conn.execute("UPDATE segment_state SET overmax_warned_at_count = ? "
+                     "WHERE id = 1", (games,))
+    except sqlite3.Error:
+        return None
+    where = f"game {game}" if game is not None else "the machine"
+    return (f"*** OVER-MAX BET: a wager exceeded the max bet of {limit} "
+            f"configured for {where} ({source}). {games} so far this run, "
+            f"{excess} credits of excess in total. A wager above the "
+            f"paytable's maximum is a cabinet fault or a changed "
+            f"configuration, and any loyalty computed from it is too "
+            f"high. The CMS sees this on the drained row.")
