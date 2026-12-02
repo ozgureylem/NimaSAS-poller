@@ -11228,16 +11228,29 @@ def build_parser() -> argparse.ArgumentParser:
         "nobody is asking should not be listening.",
     )
     parser.add_argument(
+        "--no-play-sessions",
+        dest="play_sessions",
+        action="store_false",
+        help="turn OFF play sessions and the money ledger. Here so a "
+             "cabinet can be taken out of session recording without "
+             "editing the unit file, and for measuring what the "
+             "bookkeeping costs by running a window without it. A floor "
+             "gateway should not use this.",
+    )
+    parser.add_argument(
         "--play-sessions",
+        dest="play_sessions",
         action="store_true",
+        default=True,
         help="record play sessions and a money ledger. "
-        "DEFAULT OFF, deliberately: the operator's instruction when he "
-        "agreed the design was that the poller is working in harmony and "
-        "'session is something that we want to keep as accurate as "
-        "possible without sacrificing any other components', so a floor "
-        "gateway does not change behaviour until this is asked for. When "
-        "on, a session boundary reads the meter values THIS CYCLE ALREADY "
-        "HAS -- it never polls, so it cannot delay a ticket or a cashout. "
+        "DEFAULT ON since 2026-12-03, on the operator's instruction "
+        "'Let's enable play sessions by default'. It was off until then, "
+        "because when he agreed the design his condition was that the "
+        "poller is working in harmony and 'session is something that we "
+        "want to keep as accurate as possible without sacrificing any "
+        "other components' -- so it stayed off until he asked. "
+        "A session boundary reads the meter values THIS CYCLE ALREADY "
+        "HAS: it never polls, so it cannot delay a ticket or a cashout. "
         "S-16 opens a session on MONEY IN and on nothing else -- never "
         "on standing credit and never on a game played. The rules need a "
         "CREDIT BALANCE to close one (S-01 at zero, S-02's choice between "
@@ -11245,7 +11258,12 @@ def build_parser() -> argparse.ArgumentParser:
         "snapshot the cycle already holds, so --credit-poll-every is NOT "
         "required: it only supplies a fresher reading of the same meter. "
         "The money is unaffected regardless, because a ledger row is "
-        "machine-level and is written whether or not a session exists.",
+        "machine-level and is written whether or not a session exists. "
+        "The two tables drain by themselves -- the client finds every "
+        "table with an id and a synced_at -- and sort AFTER the ticket "
+        "and handpay priority list, so the drain priority is untouched. "
+        "Retention gives them the 30-day default window, because that "
+        "policy names only the one big table and fails toward keeping.",
     )
     parser.add_argument(
         "--credit-poll-every",

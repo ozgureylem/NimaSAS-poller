@@ -199,6 +199,23 @@ WorkingDirectory=/home/nimasas/NimaSAS
 # took NO credit samples. 0x000C arrives with C-7 every cycle, but the LP
 # 0x1A gauge is one poll against thirteen chunks -- which is what keeps a
 # current-credit reading coming when drain priority defers the C-7 sweep.
+# PLAY SESSIONS AND THE MONEY LEDGER ARE ON, and there is no flag below
+# for them -- they are ON BY DEFAULT since 2026-12-03, on the operator's
+# instruction "Let's enable play sessions by default". Same convention as
+# --drain-priority, which is also default-on and also absent here.
+#
+# Said out loud because the absence of a flag is exactly what would make a
+# technician conclude the opposite. To take ONE cabinet out of session
+# recording without editing this file, add --no-play-sessions.
+#
+# MEASURED COST, 2026-12-03: a session boundary row is 852 bytes and a
+# money row 860, both carrying all 154 C-7 meters. A busy cabinet at 60
+# sessions a day with 150 money movements is 0.33 MB a day, so 10 MB
+# across the 30-day retention window -- against the 750 MB warning below
+# and meter history's own measured plateau of about 275 MB. The two tables
+# drain by themselves (the client finds every table with an id and a
+# synced_at) and sort AFTER the ticket and handpay priority list, so the
+# drain priority is untouched.
 ExecStart=/usr/bin/python3 /home/nimasas/NimaSAS/examples/sql_poll_logger.py \
     /home/nimasas/gateway.ini \
     --db /home/nimasas/NimaSAS/gateway.sqlite3 \
