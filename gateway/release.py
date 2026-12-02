@@ -54,7 +54,7 @@ SKIP_NAMES = {"gateway.ini"}
 # is not something a gateway runs, and since 2026-12-01 it is not public
 # either. Skipped here as well as kept out of the folder, because the day
 # somebody packs the wrong folder is the day this line matters.
-SKIP_FILES = {"gateway/service.py"}
+SKIP_FILES = {"gateway/service.py", "gateway/segments.py"}
 # What marks a folder as the PRIVATE repository. Packing that folder as
 # it stands would send the project's private documents and lab apparatus
 # to every gateway; `build_from_private` is the way to pack it.
