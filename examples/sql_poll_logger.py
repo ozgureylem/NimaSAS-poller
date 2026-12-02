@@ -10284,7 +10284,8 @@ def poll_and_log(
         import play_sessions
         for line in play_sessions.on_cycle(
                 conn, values=values, now=now, params=play_params,
-                epoch_id=state.epoch_id, mono=monotonic_fn()):
+                epoch_id=state.epoch_id, mono=monotonic_fn(),
+                out_of_service=state.attendant_out_of_service):
             print(f"[{now}] {line}")
 
     decreased = state.last_meters is not None and any(

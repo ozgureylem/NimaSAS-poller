@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Play sessions and a money ledger, both write-once, both drained.
 
+WHY THIS EXISTS AT ALL, in the operator's words (2026-12-02): *"they
+[RamSys] use machine RTE to calculate win loss (including money in and
+money out) and the reason we're trying to do it with meter deltas is
+because RTE is sometimes lost, and gaps are sometimes too huge."* Meter
+deltas are the durable answer; RTE is the one that goes missing.
+
 WHY THIS IS A SEPARATE MODULE. The operator's instruction when he agreed
 the design was *"Poller is perfect right now, everything is working in
 harmony, drain priority and drain fast are working as they are supposed
@@ -78,7 +84,15 @@ C7_SNAPSHOT_FIELDS: tuple[str, ...] = ()
 # `kind` on a session row. A session is the rows sharing a session_seq;
 # `session_seq` is the GROUPING key and must never carry a unique index --
 # a session has many rows, and a card can go out and come back in.
-SESSION_KINDS = ("open", "close", "card_in", "card_out", "split")
+#
+# reserve_on / reserve_off are MACHINE-level and are written whether or
+# not a session is open: a reserved cabinet with zero credit still needs
+# the server's reminder. So they carry session_seq NULL, which is why the
+# column is nullable rather than living in a table of its own -- the
+# ledger already established that pattern, because money can move with no
+# session (an attendant paying a jackpot on an idle machine).
+SESSION_KINDS = ("open", "close", "card_in", "card_out", "split",
+                 "reserve_on", "reserve_off")
 
 # `movement` on a ledger row. The operator was explicit about the last
 # two: "Aft in and out are money move."
@@ -115,7 +129,29 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     -- db_instance_id is already on every drained frame. client_id is
     -- deliberately NOT part of it: it changes when a gateway is
     -- re-commissioned, which would silently re-number live sessions.
-    session_seq INTEGER NOT NULL,
+    --
+    -- NULLABLE: reserve_on / reserve_off are facts about the MACHINE and
+    -- are written with no session open.
+    session_seq INTEGER,
+    -- THE SEGMENT. Operator, 2026-12-02: "money inserted, game played; it
+    -- is one session until next money movement", and "Sessions will have
+    -- segments. Each segment will be noted in the table with c7". A
+    -- segment runs from a money movement, through the games played, to
+    -- the next money movement -- and money movements with NO GAME between
+    -- them are one boundary, so ten bills fed in a row are one segment,
+    -- not ten.
+    --
+    -- It is the unit of ATTRIBUTION: one segment can be reassigned to
+    -- another customer and its neighbours keep their figures. The session
+    -- stays the unit of a visit.
+    --
+    -- MACHINE-LEVEL and monotonic, like session_seq, NOT reset per
+    -- session. Two reasons: a money movement with no session open is
+    -- still a real boundary and still needs a number, and a session opens
+    -- on the credit a bill CAUSED, so per-session numbering would have to
+    -- settle which of the two rows came first. Group by session_seq to
+    -- get a session's segments.
+    segment_seq INTEGER,
     kind TEXT NOT NULL,
     -- occurred_at is FIRST in gateway/machine.py's TIME_COLUMNS, so the
     -- server resolves this row's epoch from it without being told.
@@ -172,6 +208,11 @@ CREATE TABLE IF NOT EXISTS money_events (
     -- real answer: money can move with no session (an attendant paying a
     -- jackpot on an idle machine).
     session_seq INTEGER,
+    -- The segment this movement BOUNDS. Decided at INSERT and never
+    -- changed, so the row stays write-once: the same number as the
+    -- previous ledger row when no game has been played since it,
+    -- otherwise the next number. See play_session_events.segment_seq.
+    segment_seq INTEGER,
     -- Whatever identifies the movement in its own table: a validation
     -- number, an AFT transaction id, a handpay row id. Free text because
     -- the five source tables have five shapes.
@@ -215,6 +256,22 @@ CREATE TABLE IF NOT EXISTS session_state (
     updated_at TEXT
 );
 
+-- THE SEGMENT COUNTER, and the games-played mark that decides when it
+-- advances. Separate from session_state because a segment outlives any
+-- one session: money can move with no session open, and the number must
+-- not restart when a session does.
+CREATE TABLE IF NOT EXISTS segment_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    segment_seq INTEGER NOT NULL,
+    -- The C-7 games-played meter as it stood at the last segment
+    -- boundary. "A game was played" is THIS MOVING -- not a credit
+    -- change, which a cashout also causes, and not RTE, because the
+    -- operator wants RTE reconciled AGAINST this later and a measure
+    -- that depends on RTE cannot check RTE.
+    games_at_boundary INTEGER,
+    updated_at TEXT
+);
+
 -- The session number counter. Separate from the state row so that a
 -- session number is never reused after a state row is cleared.
 CREATE TABLE IF NOT EXISTS session_counter (
@@ -235,6 +292,8 @@ def install_schema(conn: sqlite3.Connection, c7_fields) -> None:
     conn.executescript(schema(fields))
     conn.execute("INSERT OR IGNORE INTO session_counter (id, next_seq) "
                  "VALUES (1, 1)")
+    conn.execute("INSERT OR IGNORE INTO segment_state "
+                 "(id, segment_seq, games_at_boundary) VALUES (1, 1, NULL)")
     conn.commit()
 
 
@@ -317,8 +376,10 @@ def _snapshot_binds(snap: Snapshot) -> tuple[list[str], list]:
 
 # --- writing rows ------------------------------------------------------------
 
-def write_session_event(conn: sqlite3.Connection, *, session_seq: int,
+def write_session_event(conn: sqlite3.Connection, *,
+                        session_seq: int | None,
                         kind: str, occurred_at: str, snap: Snapshot,
+                        segment_seq: int | None = None,
                         epoch_id: int | None = None,
                         credit: int | None = None,
                         card_number: str | None = None,
@@ -336,18 +397,19 @@ def write_session_event(conn: sqlite3.Connection, *, session_seq: int,
     if kind not in SESSION_KINDS:
         raise ValueError(f"not a session kind: {kind!r}")
     cols, binds = _snapshot_binds(snap)
-    fixed = ["session_seq", "kind", "occurred_at", "recorded_at", "epoch_id",
-             "meters_id", "meters_source", "meters_polled_at", "credit",
-             "card_number", "rule", "params_version", "spans_gap_seconds",
-             "epochs_spanned"]
+    fixed = ["session_seq", "segment_seq", "kind", "occurred_at",
+             "recorded_at", "epoch_id", "meters_id", "meters_source",
+             "meters_polled_at", "credit", "card_number", "rule",
+             "params_version", "spans_gap_seconds", "epochs_spanned"]
     names = fixed + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
         f"INSERT INTO play_session_events ({', '.join(names)}) "
         f"VALUES ({marks})",
-        [session_seq, kind, occurred_at, now or utc_now(), epoch_id,
-         snap.meters_id, snap.source, snap.polled_at, credit, card_number,
-         rule, params_version, spans_gap_seconds, epochs_spanned] + binds)
+        [session_seq, segment_seq, kind, occurred_at, now or utc_now(),
+         epoch_id, snap.meters_id, snap.source, snap.polled_at, credit,
+         card_number, rule, params_version, spans_gap_seconds,
+         epochs_spanned] + binds)
     return int(cur.lastrowid)
 
 
@@ -363,17 +425,21 @@ def write_money_event(conn: sqlite3.Connection, *, movement: str,
     """Insert ONE immutable ledger row. Returns its id."""
     if movement not in MONEY_MOVEMENTS:
         raise ValueError(f"not a money movement: {movement!r}")
+    # The segment is decided HERE, once, from the games-played meter --
+    # and advancing it is a side effect of writing the row, so two rows
+    # for one movement cannot each advance it.
+    segment_seq = segment_for_money(conn, snap, now=now)
     cols, binds = _snapshot_binds(snap)
     fixed = ["movement", "amount_cents", "occurred_at", "recorded_at",
-             "epoch_id", "session_seq", "reference", "origin", "meters_id",
-             "meters_source", "meters_polled_at", "credit"]
+             "epoch_id", "session_seq", "segment_seq", "reference", "origin",
+             "meters_id", "meters_source", "meters_polled_at", "credit"]
     names = fixed + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
         f"INSERT INTO money_events ({', '.join(names)}) VALUES ({marks})",
         [movement, amount_cents, occurred_at, now or utc_now(), epoch_id,
-         session_seq, reference, origin, snap.meters_id, snap.source,
-         snap.polled_at, credit] + binds)
+         session_seq, segment_seq, reference, origin, snap.meters_id,
+         snap.source, snap.polled_at, credit] + binds)
     return int(cur.lastrowid)
 
 
@@ -494,8 +560,8 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
     seq = _take_seq(conn)
     event_id = write_session_event(
         conn, session_seq=seq, kind="open", occurred_at=occurred_at,
-        snap=snap, epoch_id=epoch_id, credit=credit,
-        card_number=card_number, rule=rule,
+        snap=snap, segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
+        credit=credit, card_number=card_number, rule=rule,
         params_version=params.version, now=now)
     live = Live(session_seq=seq, opened_at=occurred_at,
                 open_event_id=event_id, card_number=card_number,
@@ -526,7 +592,8 @@ def close_session(conn: sqlite3.Connection, *, snap: Snapshot,
     epochs = [e for e in (live.epochs_seen or "").split(",") if e]
     event_id = write_session_event(
         conn, session_seq=live.session_seq, kind="close",
-        occurred_at=occurred_at, snap=snap, epoch_id=epoch_id,
+        occurred_at=occurred_at, snap=snap,
+        segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
         credit=credit, card_number=live.card_number, rule=rule,
         params_version=live.params_version,
         spans_gap_seconds=live.gap_seconds,
@@ -558,7 +625,8 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
     event_id = write_session_event(
         conn, session_seq=live.session_seq,
         kind="card_in" if inserted else "card_out",
-        occurred_at=occurred_at, snap=snap, epoch_id=epoch_id,
+        occurred_at=occurred_at, snap=snap,
+        segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
         credit=credit, card_number=card_number,
         rule="S-04" if inserted else "S-05",
         params_version=live.params_version, now=now)
@@ -588,7 +656,8 @@ def note_split(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
         return None
     return write_session_event(
         conn, session_seq=live.session_seq, kind="split",
-        occurred_at=occurred_at, snap=snap, epoch_id=epoch_id,
+        occurred_at=occurred_at, snap=snap,
+        segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
         credit=credit, card_number=live.card_number, rule="S-09",
         params_version=live.params_version,
         spans_gap_seconds=live.gap_seconds, now=now)
@@ -599,6 +668,7 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
              epoch_id: int | None = None, mono: float | None = None,
              identity_changed: bool = False,
              gap_seconds: float = 0.0,
+             out_of_service: bool = False,
              now: str | None = None) -> list[str]:
     """One cycle's worth of session rules. Returns what it did, for logging.
 
@@ -615,6 +685,16 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
       S-02  Timer_Out / Timer_Out_High, chosen by Threshold_Out
       S-12  parked machine: credit sitting unplayed -> close anyway
       A3    the machine identity changed -> close
+
+    RESERVE PAUSES ALL THREE IDLE TIMERS. Operator, 2026-12-02, confirmed
+    directly: *"Yes, all three idle timers should pause during reserve"* --
+    Timer_Out, Timer_Out_High and the parked-machine backstop. While the
+    cabinet is out of service by the attendant (`out_of_service`), idle
+    time does not accumulate, and when the reserve ends it counts from
+    that moment. There is no cap: *"No, reserve doesn't end without anyone
+    going through the attendant menu"*, and a reserve may run to the next
+    day. A reserve left standing too long is the SERVER's reminder to
+    raise, from the reserve_on row, not a close here.
 
     A comms restore does NOT close a session (S-10): a session is never
     closed solely because live data stopped arriving. That is why
@@ -661,6 +741,18 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
                          epoch_id=epoch_id, mono=mono, now=now)
             did.append(f"session opened on first credit ({credit})")
         return did
+
+    # RESERVE: idle time does not accumulate. Implemented by moving the
+    # activity mark forward rather than by skipping the timer checks, so
+    # that when the reserve ends the clock starts from THAT MOMENT --
+    # point 3 of the decided rule -- instead of resuming a count that had
+    # been running all along. Done before the timers are considered, and
+    # it holds all three at once because they all measure from this mark.
+    if out_of_service:
+        live.last_activity_mono = mono
+        write_live(conn, live, now=now)
+        return did + ["idle timers held: the cabinet is out of service by "
+                      "the attendant"]
 
     played = live.last_credit is not None and credit != live.last_credit
     if played:
@@ -743,6 +835,7 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
              params: SessionParams, epoch_id: int | None = None,
              identity_changed: bool = False,
              gap_seconds: float = 0.0,
+             out_of_service: bool = False,
              credit: int | None = None,
              mono: float | None = None) -> list[str]:
     """Everything the poller has to call. ONE function, by design.
@@ -763,8 +856,113 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
         return evaluate(conn, snap=snap, credit=credit, params=params,
                         occurred_at=now, epoch_id=epoch_id, mono=mono,
                         identity_changed=identity_changed,
-                        gap_seconds=gap_seconds, now=now)
+                        gap_seconds=gap_seconds,
+                        out_of_service=out_of_service, now=now)
     except Exception as exc:                                    # noqa: BLE001
         return [f"WARNING: session bookkeeping failed "
                 f"({type(exc).__name__}: {exc}); the poll loop continues "
                 f"and no session row was written this cycle"]
+
+
+# --- segments ----------------------------------------------------------------
+
+# The C-7 meter that decides a segment boundary. Named once, here, because
+# the rule is "this meter moved" and nothing else: a credit change also
+# happens on a cashout, and an RTE-derived count cannot be the yardstick
+# that RTE is later checked against.
+GAMES_PLAYED_COLUMN = "c7_games_played"
+
+
+def read_segment(conn: sqlite3.Connection) -> tuple[int, int | None]:
+    """(current segment number, games-played at its boundary)."""
+    row = conn.execute(
+        "SELECT segment_seq, games_at_boundary FROM segment_state "
+        "WHERE id = 1").fetchone()
+    if row is None:
+        return 1, None
+    return int(row[0]), (None if row[1] is None else int(row[1]))
+
+
+def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
+                      now: str | None = None) -> int:
+    """The segment a money movement belongs to, ADVANCING it if a game has
+    been played since the last movement.
+
+    Operator, 2026-12-02: *"For me 10 bills and 2 tickets inserted without
+    a game play is one money movement. What I meant was, money inserted,
+    game played; it is one session until next money movement."* So:
+
+        a money movement starts a NEW segment if and only if at least one
+        game has been played since the previous money movement.
+
+    Decided here, at insert, and written into the row -- never revisited,
+    because the row is write-once.
+
+    A MOVEMENT HAS TWO ROLES, and a reader must know which this number
+    means. A money movement both ENDS the stretch of play before it and
+    BEGINS the next. The convention here, matching Fable's diagram:
+
+        a ledger row with segment_seq N OPENS segment N,
+        and therefore CLOSES segment N-1.
+
+    So, for Fable's per-segment win/loss, segment N's meter delta is
+
+        (the C-7 on the row with segment_seq N+1)
+      - (the C-7 on the row with segment_seq N)
+
+    and for the last, still-open segment the closing side is the session's
+    `close` row, or `meters_current` while it is still running. On the
+    operator's own example
+
+        bill, bill, ticket_in | play | bill | play | jackpot | play | ticket_out
+
+    the rows number 1, 1, 1, 2, 3, 4: the three opening movements are one
+    boundary, and the final ticket_out closes segment 3 while opening a
+    fourth that no play has entered yet.
+
+    WHEN THE GAMES METER IS UNKNOWN the segment does NOT advance. A C-7
+    sweep that could not be read must not invent a boundary; the movements
+    then group together, which is the same answer as "no game was played"
+    and is the conservative one. `meters_source` on the row says the
+    reading was unavailable, so a reader can see why.
+    """
+    segment, mark = read_segment(conn)
+    played = snap.values.get(GAMES_PLAYED_COLUMN) if snap.known else None
+    if played is not None and mark is not None and played > mark:
+        segment += 1
+    if played is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO segment_state "
+            "(id, segment_seq, games_at_boundary, updated_at) "
+            "VALUES (1, ?, ?, ?)", (segment, played, now or utc_now()))
+    elif segment != read_segment(conn)[0]:
+        conn.execute(
+            "UPDATE segment_state SET segment_seq = ?, updated_at = ? "
+            "WHERE id = 1", (segment, now or utc_now()))
+    return segment
+
+
+def note_reserve(conn: sqlite3.Connection, *, snap: Snapshot,
+                 occurred_at: str, on: bool, epoch_id: int | None = None,
+                 credit: int | None = None,
+                 now: str | None = None) -> int:
+    """A reserve started or ended: `reserve_on` / `reserve_off`.
+
+    Written whether or not a session is open, because a reserved cabinet
+    with zero credit still needs the server's reminder -- so `session_seq`
+    is NULL when nothing is open. Operator, 2026-12-02: *"a notification
+    for an EGM that's been parked too much is a good idea. On a busy
+    floor, attendants might lose track of time even worse, some may go
+    home ending their shift after reserving a machine."*
+
+    The reminder itself is the server's job, from these rows. The gateway
+    only says what it saw.
+    """
+    live = read_live(conn)
+    return write_session_event(
+        conn, session_seq=live.session_seq if live.open else None,
+        kind="reserve_on" if on else "reserve_off",
+        occurred_at=occurred_at, snap=snap,
+        segment_seq=read_segment(conn)[0], epoch_id=epoch_id, credit=credit,
+        card_number=live.card_number if live.open else None,
+        rule="A54-reserve", params_version=live.params_version, now=now)
