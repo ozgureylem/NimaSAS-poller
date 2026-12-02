@@ -11238,12 +11238,14 @@ def build_parser() -> argparse.ArgumentParser:
         "gateway does not change behaviour until this is asked for. When "
         "on, a session boundary reads the meter values THIS CYCLE ALREADY "
         "HAS -- it never polls, so it cannot delay a ticket or a cashout. "
-        "Needs --credit-poll-every to run sessions at all -- not because "
-        "the open trigger reads the gauge (S-16 opens on a game played or "
-        "on money in, never on standing credit) but because every rule "
-        "that CLOSES a session does: S-01 at zero credit, and S-02's "
-        "choice between its two timers. With no gauge the rules refuse to "
-        "open a session they could never close.",
+        "Needs --credit-poll-every to run sessions at all. Not because "
+        "the open trigger reads the gauge -- S-16 opens on MONEY IN and "
+        "on nothing else, never on standing credit and never on a game "
+        "played -- but because every rule that CLOSES a session does: "
+        "S-01 at zero credit, and S-02's choice between its two timers. "
+        "With no gauge the rules refuse to open a session they could "
+        "never close. The money is unaffected either way: a ledger row is "
+        "machine-level and is written whether or not a session exists.",
     )
     parser.add_argument(
         "--credit-poll-every",
@@ -11698,8 +11700,9 @@ def main() -> int:
                   "zero credit) and S-02 (which timer applies) both read "
                   "it, so a session opened here could never be closed -- "
                   "and the rules therefore refuse to open one at all. NO "
-                  "SESSION WILL EVER OPEN. Set --credit-poll-every.",
-                  file=sys.stderr)
+                  "SESSION WILL EVER OPEN; money movements are still "
+                  "ledgered, because a ledger row is machine-level. Set "
+                  "--credit-poll-every.", file=sys.stderr)
     # The port opened, so the link is up. Recorded once here rather than
     # every cycle: the heartbeat pairs this with how stale meters_current is,
     # and the PAIR is what separates "cable out, poller fighting" from

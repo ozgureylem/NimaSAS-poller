@@ -1007,9 +1007,18 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
     live = read_live(conn)
     if not live.open:
         # S-10: a card event does not itself open a session. A session
-        # opens on money in or on a game played (S-16), never on a card
-        # and never on standing credit. A card in an idle machine is a
-        # card in an idle machine.
+        # opens on MONEY IN and on nothing else (S-16). A card in an idle
+        # machine is a card in an idle machine.
+        #
+        # OPEN WITH THE OPERATOR, 2026-12-02: *"Left over credits from a
+        # closed session will stay at no man's land unless next session
+        # has the same card in as the previous session's owner."* Whether
+        # a card matching the previous owner may itself start a session,
+        # or only settles whose the leftover is once a money-in session
+        # exists, is asked and not yet answered. Until it is, this
+        # returns None and no session is started by a card -- the
+        # narrower reading, because the wider one would open sessions
+        # that his own sentence does not ask for.
         return None
     event_id = write_session_event(
         conn, session_seq=live.session_seq,
@@ -1074,8 +1083,8 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     governed by the same card-absent rules... as any carded session with
     the card out":
 
-      S-16  open on a game played, or on money in (the latter from
-            `record_movement`). NEVER on standing credit
+      S-16  MONEY IN ONLY, and from `record_movement`, not here. Never
+            on standing credit and never on a game played
       S-01  credit reaches zero -> close
       S-02  Timer_Out / Timer_Out_High, chosen by Threshold_Out
       S-12  parked machine: credit sitting unplayed -> close anyway
@@ -1163,20 +1172,26 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
         return did
 
     if not live.open:
-        # S-16, AS THE OPERATOR STATED IT -- and the fix for the reopen
-        # loop. A session opens on a game being PLAYED, or (in
-        # `record_movement`) on money arriving. **Never on credit
-        # standing on the machine**, which is what the previous
-        # `credit > open_threshold_credits` did: after S-12 closed a
-        # parked machine the credit was still there, so the next cycle
-        # opened another session, and another, for as long as the credit
-        # sat untouched.
-        if games_moved:
-            open_session(conn, snap=snap, occurred_at=occurred_at,
-                         credit=credit, params=params, rule="S-16-games",
-                         epoch_id=epoch_id, mono=mono, now=now)
-            did.append(f"session opened on a game being played "
-                       f"(games played {games_now})")
+        # NOTHING HERE OPENS A SESSION, and that is the rule rather than
+        # an omission. Operator, 2026-12-02, after a first version of
+        # this fix opened one on a game being played as well:
+        #
+        #   *"Session opening rules must be very clear; leftover credit
+        #   after session closed shouldn't start a new session. MONEY IN
+        #   IS THE ONLY WAY THAT SESSION STARTS. Left over credits from a
+        #   closed session will stay at no man's land unless next session
+        #   has the same card in as the previous session's owner."*
+        #
+        # So the only open is in `record_movement`, where the gateway
+        # learns money arrived. A game played on LEFTOVER credit opens
+        # nothing: there is no identified customer, and a session number
+        # would imply one. That is the stricter reading and it is his --
+        # it refuses to invent a customer, which is the whole point of
+        # the two problems this gateway exists to fix.
+        #
+        # Games played still matter here: below, as ACTIVITY for the idle
+        # timers of a session that is already open. Opening is not among
+        # their jobs.
         return did
 
     # RESERVE: idle time does not accumulate. Implemented by moving the
@@ -1799,12 +1814,33 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
         # `meter_delta` row IS eligible: the money really did arrive and
         # the event was simply never seen, which is the one case the net
         # exists to catch.
+        standing = latest_credit(conn)
         if (not live.open and movement in MONEY_IN_MOVEMENTS
-                and origin != ORIGIN_RECOVERED):
+                and origin != ORIGIN_RECOVERED
+                # AND ONLY IF THE CREDIT GAUGE IS ANSWERING. Narrowing the
+                # trigger to money in made this reachable: every rule that
+                # CLOSES a session reads the gauge (S-01 at zero, S-02's
+                # choice of timer), and `evaluate` returns early with no
+                # reading -- so a bill on a gateway without
+                # `--credit-poll-every` would open a session nothing could
+                # ever close. An unbounded open session is a record that is
+                # WRONG rather than absent, and the money itself is never
+                # at risk: the ledger row is machine-level and is written
+                # either way. So no gauge, no session, and the poller says
+                # so at startup.
+                and standing is not None):
             _games, version = read_activity(conn)
+            # `live.last_credit` is NULL here BY DEFINITION -- no session
+            # is open, so the working row is blank -- and writing that
+            # NULL onto the open row would throw away the one number this
+            # rule turns on. THE CREDIT STANDING ON THE MACHINE WHEN
+            # MONEY ARRIVES IS THE NO MAN'S LAND AMOUNT: leftover from a
+            # closed session, owned by nobody until a card says
+            # otherwise. So it is read from the gauge, which is a local
+            # SELECT and not a poll.
             live = open_session(
                 conn, snap=snap, occurred_at=occurred_at,
-                credit=live.last_credit,
+                credit=standing,
                 params=SessionParams(version=version or 0),
                 rule="S-16-money-in", epoch_id=epoch_id, now=now)
         # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
