@@ -1,6 +1,7 @@
 """Exceptions for the SAS host client.
 
-The legacy implementation (see legacy/sas.py) signaled failure with a mix of
+The legacy implementation (see legacy/sas.py, not mirrored) signaled
+failure with a mix of
 ``None``, ``False`` and ``''`` return values that were never actually checked
 correctly by any caller (see the review notes in the repo history). This
 module makes failure modes explicit types instead, so callers cannot

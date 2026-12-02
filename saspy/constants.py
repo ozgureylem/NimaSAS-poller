@@ -3,6 +3,7 @@
 Only long polls with a real, spec-checked implementation in client.py are
 named here. See README.md / MIGRATION.md for the full coverage map (what's
 implemented vs. stubbed vs. not started) inherited from the legacy/sas.py
+(not mirrored)
 review.
 
 Coverage scope, as of the pass that closed out Appendix B (Table B-1 —
@@ -1449,7 +1450,8 @@ def describe_denomination(code: int) -> str:
 
 # --- Table 15.12 / 15.12c: ticket redemption ------------------------------
 #
-# These lived in examples/ticket_lab_authority.py until 2026-11-06, which was
+# These lived in examples/ticket_lab_authority.py (not mirrored) until
+# 2026-11-06, which was
 # an accident of where they were first needed, not a decision. The poller
 # imported them from there, so the product depended at runtime on a module
 # whose whole purpose is to stand in for a server that is not there -- and

@@ -10,7 +10,8 @@ game options, lock timeout, buffer index, ...) are little-endian.
 This is easy to miss by reading individual long-poll tables in isolation
 (each table just says "N binary" without repeating the section 2.2.3 rule),
 and the legacy implementation never applied it anywhere — every multi-byte
-binary field in legacy/sas.py was decoded as if it were big-endian.
+binary field in legacy/sas.py (not mirrored) was decoded as if it were
+big-endian.
 """
 
 from __future__ import annotations

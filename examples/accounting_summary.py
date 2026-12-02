@@ -294,7 +294,8 @@ def main() -> int:
             # the published tree after a file that is not there. Offered
             # only where it exists.
             if (Path(__file__).resolve().parent / "capture_diff.py").exists():
-                print("         examples/capture_diff.py compares two "
+                print("         examples/capture_diff.py (not mirrored) "
+                      "compares two "
                       "snapshots and reports exactly that.")
             else:
                 print("         Compare this figure against your previous "
@@ -311,7 +312,8 @@ def main() -> int:
     # 3.00 nonrestricted push), so the figure above already matches the screen;
     # what the meters cannot do is split the third amount out of it. LP 0x74
     # reports all three as separate native fields in one poll. See
-    # examples/meter_crosscheck.py for the comparison this is drawn from.
+    # examples/meter_crosscheck.py (not mirrored) for the comparison this
+    # is drawn from.
     if lock is None:
         print(f"    (0x74 did not answer: {type(lock_error).__name__}: {lock_error}"
               " -- so the")

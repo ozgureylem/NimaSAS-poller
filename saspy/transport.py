@@ -14,7 +14,8 @@ fix:
    byte of a poll, SPACE (forces it to 0) for the rest, and for reading
    responses (the gaming machine clears the bit on every response byte
    except the loop-break edge case, which this client does not yet handle).
-   legacy/sas.py opened the port with default parity and never touched it,
+   legacy/sas.py (not mirrored) opened the port with default parity and
+never touched it,
    which means every poll it ever sent was almost certainly missing the
    frame-start marker a real gaming machine relies on.
 
@@ -30,7 +31,8 @@ fix:
    and an on-demand cashout check) can never interleave their bytes on the
    wire; the second simply waits for the first exchange to finish.
 
-3. **No principled frame-complete detection.** legacy/sas.py read one byte
+3. **No principled frame-complete detection.** legacy/sas.py (not
+   mirrored) read one byte
    at a time and re-checked the CRC after each one, which means "frame
    complete" was decided by CRC accident rather than by knowing how many
    bytes to expect. This transport reads exactly the number of bytes the
@@ -138,7 +140,8 @@ class SASTransport:
         before the wake byte is sent again. The default of 0.0 sends it
         before every message, which is the configuration actually measured
         at 20/20; raise it to skip the byte on back-to-back exchanges once
-        examples/preamble_probe.py has established the real threshold for
+        examples/preamble_probe.py (not mirrored) has established the real
+threshold for
         a given machine.
         """
         self._serial = serial_port
@@ -271,7 +274,8 @@ class SASTransport:
         real machines have already answered. Restoring SPACE after every
         frame is tidier and was tried; it puts a port reconfiguration
         immediately before every general poll, on the one path that was
-        known good. See examples/wakeup_probe.py, which measures whether
+        known good. See examples/wakeup_probe.py (not mirrored), which measures
+whether
         a tcsetattr before a write costs this machine the byte.
 
         Note this cannot be caught by a fake serial port (an attribute

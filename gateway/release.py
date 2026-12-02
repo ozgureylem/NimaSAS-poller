@@ -204,7 +204,8 @@ def build_from_private(private_root: str | os.PathLike, workdir: str | os.PathLi
     that `release add` had something safe to pack, and the release was as
     fresh as the last time somebody remembered to pull it.
 
-    WHAT DECIDES THE CONTENTS is deploy/mirror_to_public.py, the same
+    WHAT DECIDES THE CONTENTS is deploy/mirror_to_public.py (not
+    mirrored), the same
     allowlist, exclusions and secrets scan that decide what may be
     published. It is run as a program, not imported, so nothing about it
     has to be kept in step here: if the mirror would refuse a file, so

@@ -4235,7 +4235,8 @@ def utc_now() -> str:
 # §2.2.1 guarantees AT LEAST 20 elements. This cabinet was measured at 67
 # (handover §2.2.1 work), and the floor figure is what a FLOOR design must
 # use -- but the warning below is about THIS cabinet, so it uses what this
-# cabinet was measured to hold. examples/queue_safety.py carries the same
+# cabinet was measured to hold. examples/queue_safety.py (not mirrored)
+# carries the same
 # constant for the same reason and reports both.
 MEASURED_LAB_QUEUE_DEPTH = 67
 
@@ -5688,7 +5689,8 @@ def _acknowledge_aft_transfer(client, conn: sqlite3.Connection, now: str,
     `grep 0x69 examples/sql_poll_logger.py` returned nothing, while
     aft_push_credits.py had done it correctly all along. That mattered because
     the poller is the process that will perform transfers once the bill-
-    validator bridge exists (docs/project/AFT-BRIDGE-DESIGN.md).
+    validator bridge exists (docs/project/AFT-BRIDGE-DESIGN.md, in the
+    private repository).
 
     transfer code FF is the acknowledging form; FE reads the same status
     WITHOUT acknowledging and does not stop the reissue, so it is not what
@@ -6679,7 +6681,8 @@ def _decline_aft_cashout(client, conn: sqlite3.Connection, now: str,
     CAUSES a handpay. So this is upside when the gateway is up and costs
     nothing when it is not.
 
-    OFF BY DEFAULT, and per-model. examples/host_cashout.py measured a
+    OFF BY DEFAULT, and per-model. examples/host_cashout.py (not
+    mirrored) measured a
     denied cashout on an EGT Premier WITH NO PRINTER producing a handpay
     inside two minutes: with no printer, "whatever other means are
     available" is an attendant. On such a cabinet this makes things worse,
@@ -9196,6 +9199,7 @@ def poll_and_log(
     drain_fast_poll_interval: float = SAS_FAST_POLL_INTERVAL_S,
     burst_preemptions: int = DRAIN_BURST_PREEMPTIONS,
     drain_fast_poll_fallback: float = 0.0,
+    play_params=None,
 ) -> None:
     """Run one full cycle: a general poll (retried immediately, up to
     ``general_poll_retries`` consecutive attempts, on failure — see
@@ -10264,6 +10268,25 @@ def poll_and_log(
         (now, state.epoch_id, *bind),
     )
 
+    # PLAY SESSIONS, only when asked for, and HERE on
+    # purpose: `values` is the reading this cycle already took for the
+    # write above, so a session boundary and the meter row can never
+    # disagree by a spin. That is Fable's caution 2 made structural
+    # rather than remembered -- there is one reading, passed to both.
+    #
+    # It polls NOTHING. Operator, 2026-12-01: "Snapshots for c7 will be
+    # the last polled values, we won't poll again... to not to jeopardize
+    # ticket in, ticket out and other essential movements." A cycle
+    # carrying a full C-7 sweep measured 16.8 s and SAS 15.7 gives a
+    # system validation request ten seconds, so an on-demand sweep at a
+    # boundary would cause the very handpay this gateway exists to stop.
+    if play_params is not None:
+        import play_sessions
+        for line in play_sessions.on_cycle(
+                conn, values=values, now=now, params=play_params,
+                epoch_id=state.epoch_id, mono=monotonic_fn()):
+            print(f"[{now}] {line}")
+
     decreased = state.last_meters is not None and any(
         values[f] is not None and state.last_meters.get(f) is not None and values[f] < state.last_meters[f]
         for f in DECREASE_CHECK_FIELDS
@@ -10873,6 +10896,20 @@ def build_parser() -> argparse.ArgumentParser:
         "nobody is asking should not be listening.",
     )
     parser.add_argument(
+        "--play-sessions",
+        action="store_true",
+        help="record play sessions and a money ledger. "
+        "DEFAULT OFF, deliberately: the operator's instruction when he "
+        "agreed the design was that the poller is working in harmony and "
+        "'session is something that we want to keep as accurate as "
+        "possible without sacrificing any other components', so a floor "
+        "gateway does not change behaviour until this is asked for. When "
+        "on, a session boundary reads the meter values THIS CYCLE ALREADY "
+        "HAS -- it never polls, so it cannot delay a ticket or a cashout. "
+        "Needs --credit-poll-every to open and close sessions at all: the "
+        "LP 0x1A gauge is what S-16 and S-01 read.",
+    )
+    parser.add_argument(
         "--credit-poll-every",
         type=int,
         default=0,
@@ -11302,6 +11339,24 @@ def main() -> int:
     migrate_c7_verdicts(conn)
     migrate_epoch_columns(conn)
     conn.commit()
+    # PLAY SESSIONS AND THE MONEY LEDGER, off unless
+    # asked for. The tables are created only when the flag is on, so a
+    # gateway that has never been asked for sessions carries no empty
+    # tables for the drain to walk and no columns for a reader to wonder
+    # about. The module cannot reach the machine -- a test asserts it
+    # imports neither saspy nor serial -- so switching this on cannot
+    # delay a ticket.
+    play_params = None
+    if args.play_sessions:
+        import play_sessions
+        play_sessions.install_schema(conn, ALL_METER_FIELDS)
+        play_params = play_sessions.SessionParams()
+        if not args.credit_poll_every:
+            print("  --play-sessions is on but --credit-poll-every is 0, so "
+                  "the LP 0x1A credit gauge is never read. S-16 opens a "
+                  "session on first credit and S-01 closes it at zero, so "
+                  "NO SESSION WILL EVER OPEN. Set --credit-poll-every.",
+                  file=sys.stderr)
     # The port opened, so the link is up. Recorded once here rather than
     # every cycle: the heartbeat pairs this with how stale meters_current is,
     # and the PAIR is what separates "cable out, poller fighting" from
@@ -11859,6 +11914,7 @@ def main() -> int:
                         drain_fast_poll_interval=args.drain_fast_poll_interval,
                         burst_preemptions=args.drain_burst_preemptions,
                         drain_fast_poll_fallback=args.drain_fast_poll_fallback,
+                        play_params=play_params,
                     )
                     # Under drain priority this is general polls, not sleep: the
                     # inter-cycle gap is the largest uninterrupted block of time in

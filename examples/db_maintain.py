@@ -399,7 +399,8 @@ def recent_activity(conn: sqlite3.Connection, *,
     # `occurred_at` is compared as TEXT, so anything that sorts above a
     # real ISO timestamp reads as "just now" -- and this check defers on
     # any hit, so a single malformed row would defer maintenance for ever.
-    # Found by tests/test_gateway_link_e2e.py, whose fixture stores the
+    # Found by tests/test_gateway_link_e2e.py (not mirrored), whose
+    # fixture stores the
     # literal 't': 't' > '2026-...' because 0x74 > 0x32. Same family as the
     # `datetime('now')` space-versus-T trap on the agent board.
     #

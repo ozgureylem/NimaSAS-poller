@@ -1,5 +1,6 @@
 """SASClient: per-instance, spec-checked implementation of the long polls
-carried over from legacy/sas.py's "core" coverage (meters, machine ID,
+carried over from legacy/sas.py's "core" coverage (not mirrored;
+meters, machine ID,
 enabled features, AFT register/lock/transfer, ticket validation/redemption).
 
 Every method here cites the SAS 6.02 table it was built from. Where the

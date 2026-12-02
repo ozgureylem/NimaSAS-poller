@@ -128,8 +128,13 @@ def summarise(path: Path) -> int:
               "wrote its file")
         print("  *** SOMEWHERE ELSE. There are two places, and they are not "
               "the same:")
-        print("  ***   deploy/floor-survey.sh  -> /home/nima-sas/survey "
-              "(its --dir)")
+        # The PATH stays: a lab reader needs to know where the survey
+        # actually writes, and test_the_stale_hint_names_BOTH_output_
+        # directories exists because an earlier version sent them back to
+        # the search that had already failed. The script is a lab tool, so
+        # the line says so for a reader of the public tree.
+        print("  ***   deploy/floor-survey.sh (a lab tool, not mirrored) "
+              "-> /home/nima-sas/survey (its --dir)")
         print("  ***   meter_snapshot.py by hand -> captures/ RELATIVE TO "
               "YOUR SHELL'S CWD")
         print("  *** So searching only for '*captures*' misses every floor "
@@ -228,7 +233,8 @@ def main(argv=None) -> int:
                       "meter snapshot -- screen labels and notes live here "
                       "too)", file=sys.stderr)
             print("  The floor survey writes to /home/nima-sas/survey by "
-                  "default (deploy/floor-survey.sh), NOT to captures/.",
+                  "default (deploy/floor-survey.sh, not mirrored), NOT "
+                  "to captures/.",
                   file=sys.stderr)
             return 2
     return summarise(path)

@@ -1,7 +1,8 @@
 """Clean-room SAS 6.02 host client.
 
 See README.md for the coverage map (what's implemented here vs. what
-remains in legacy/sas.py as unverified reference material vs. what's not
+remains in legacy/sas.py (not mirrored) as unverified reference material
+vs. what's not
 started at all).
 """
 
