@@ -352,6 +352,38 @@ for is ignored.
 **`0x1B` RESTART** (S→G) † — `{"services": [...]}`, each of `"poller"`
 and `"client"`. Never a unit name and never a command.
 
+**`0x1C` GAMING_DAY** (S→G) † — `{"day": 12, "closed_at": "..."}`. The
+gaming day has been closed on the server. The gateway closes no session.
+The client records the day number in `session_inbox` (a local table,
+never drained; one row per day however often the message is repeated),
+and the poller's next cycle writes a `split` session row, which starts a
+new segment, if a session is open. With none open it writes nothing. A
+note that reaches the poller more than 60 s after the client received it
+is not acted on, because the row would mark the wrong moment.
+
+`"late": true` means the server is telling a gateway that was not
+connected at the close. The gateway records the day and `closed_at` and
+writes no row: the server is the authority on when the day ended and
+divides the sessions itself. The gateway never compares its clock with
+`closed_at`.
+
+A `PULL_INVITE` may carry `"session_params"`:
+`{"timer_out_s", "timer_out_high_s", "threshold_out_cents",
+"parked_timer_s", "version"}`. The client stores it when the version is
+new; the poller uses it from its next cycle and stamps the version on
+every session row it decides. A value of the wrong type or below zero is
+ignored for that one name.
+
+A `PULL_INVITE` may carry `"time_sync"`:
+`{"server_now": "...", "max_slew_s": 60.0, "force": false}`. The server
+is the time authority and sends this about once a day. The gateway
+compares `server_now` with its own clock on receipt: under 0.2 s it does
+nothing; up to `max_slew_s` it slews its clock (no jump, never
+backwards); beyond that it leaves the clock alone and sends an ALERT,
+unless `force` is true, when it steps. Each outcome is one row in
+`clock_adjustments` (`at, server_now, offset_s, action, detail`), which
+drains. Setting the clock needs CAP_SYS_TIME on the client process.
+
 The archive is a gzip tar of regular files under one folder,
 `nimasas-<version>/`, containing a `VERSION` file that says the same. A
 gateway refuses, before writing anything, an archive with an absolute

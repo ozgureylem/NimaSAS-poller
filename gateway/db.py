@@ -94,6 +94,50 @@ def open_gateway_db(path: str, *, busy_timeout_ms: int = GATEWAY_DB_BUSY_TIMEOUT
 
 
 LINK_SCHEMA = """
+-- EVERY TIME THIS GATEWAY'S CLOCK IS TOUCHED, or would have been. The
+-- server is the time authority and asks once a day; what was done about
+-- it is written here and DRAINED (id + synced_at), so a discontinuity in
+-- this gateway's timestamps can always be explained afterwards.
+CREATE TABLE IF NOT EXISTS clock_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,               -- this gateway's time BEFORE anything
+    server_now TEXT NOT NULL,       -- what the server said the time was
+    offset_s REAL NOT NULL,         -- server minus gateway: + means we were behind
+    action TEXT NOT NULL,           -- in_step | slewed | stepped | left | refused
+    detail TEXT,
+    synced_at TEXT
+);
+
+-- NOTES FROM THE CLIENT TO THE POLLER about sessions. The client owns the
+-- socket and the poller owns the session tables, and neither imports the
+-- other, so what the server says about sessions is left here for the
+-- poller's next cycle. NOT DRAINED: it has no synced_at, and it is the
+-- gateway's own working state, like session_state.
+CREATE TABLE IF NOT EXISTS session_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    reference TEXT,
+    received_at TEXT NOT NULL,
+    handled_at TEXT,
+    outcome TEXT,
+    -- What the SERVER said about it: when the thing happened by the
+    -- server's clock, and whether the gateway was told too late to act.
+    -- The server is the authority on both; the gateway compares no
+    -- clocks and decides nothing from them.
+    said_at TEXT,
+    late INTEGER NOT NULL DEFAULT 0
+);
+
+-- THE SESSION PARAMETERS IN FORCE, as the server last sent them. One
+-- row. Written by the client, read by the poller. Not drained. With no
+-- row the poller runs on its built-in defaults.
+CREATE TABLE IF NOT EXISTS session_params (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL,
+    params_json TEXT NOT NULL,
+    received_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL

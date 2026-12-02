@@ -75,6 +75,7 @@ clock stepped backwards.
 from __future__ import annotations
 
 import dataclasses
+import json
 import datetime
 import sqlite3
 import time
@@ -275,6 +276,16 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     card_present INTEGER,
     card_in_at TEXT,
     card_out_at TEXT,
+    -- WHERE THIS ROW SITS in the gateway's own record of sessions and
+    -- money -- one sequence shared with the other drained table, so the
+    -- server can merge the two in the order the gateway wrote them. See
+    -- `record_counter` for why neither recorded_at nor id can do it.
+    --
+    -- NULLABLE only because of rows written before 2026-12-03. Those are
+    -- lab rows: sessions were off by default on every floor gateway until
+    -- that day. NULL means "before the counter existed", and the
+    -- migration fills it in for any such row that had not yet drained.
+    record_number INTEGER,
     -- Which numbered rule in the spec decided this row. Without it S-28
     -- (never auto-reassign known to unknown) cannot be audited.
     rule TEXT,
@@ -387,6 +398,16 @@ CREATE TABLE IF NOT EXISTS money_events (
     -- Whatever identifies the movement in its own table: a validation
     -- number, an AFT transaction id, a handpay row id. Free text because
     -- the five source tables have five shapes.
+    -- WHERE THIS ROW SITS in the gateway's own record of sessions and
+    -- money -- one sequence shared with the other drained table, so the
+    -- server can merge the two in the order the gateway wrote them. See
+    -- `record_counter` for why neither recorded_at nor id can do it.
+    --
+    -- NULLABLE only because of rows written before 2026-12-03. Those are
+    -- lab rows: sessions were off by default on every floor gateway until
+    -- that day. NULL means "before the counter existed", and the
+    -- migration fills it in for any such row that had not yet drained.
+    record_number INTEGER,
     reference TEXT,
     -- Which of the five existing tables, or which exception, this row was
     -- derived from -- so the ledger never becomes an unexplained second
@@ -630,7 +651,78 @@ CREATE TABLE IF NOT EXISTS session_counter (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     next_seq INTEGER NOT NULL
 );
+
+-- ONE SEQUENCE ACROSS BOTH DRAINED TABLES: where a row sits in the
+-- gateway's own record of sessions and money (2026-12-03).
+--
+-- NOT CALLED AN EVENT ID, deliberately: that name already means the
+-- machine's own events, which is what a hand-cut range refers to, and two
+-- numbering schemes under one name is how a range gets cut on the wrong
+-- one.
+--
+-- IT IS NOT A CONVENIENCE. Ordering the two tables against each other had
+-- no correct answer before this:
+--
+--   * `recorded_at` is the CYCLE's timestamp, computed once in `on_cycle`
+--     and passed to everything it calls, so every row one cycle writes
+--     carries the IDENTICAL string. Measured 2026-12-03: a cycle in which
+--     a bill opened a session and a ticket was ledgered produced 3 rows
+--     and ONE distinct recorded_at.
+--   * `id` cannot break the tie either, because the two tables have
+--     INDEPENDENT autoincrement sequences -- money_events id 1 and
+--     play_session_events id 1 are both first.
+--   * and `recorded_at` is WALL CLOCK, which the operator syncs from the
+--     server every 24 hours, so it can step BACKWARDS between cycles. A
+--     sort on it can invert rows whose write order was never in doubt.
+--
+-- So this is the gateway's own answer to "in what order did these
+-- happen", and the server no longer has to guess it.
+CREATE TABLE IF NOT EXISTS record_counter (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_record INTEGER NOT NULL
+);
 """
+
+
+def _migrate_record_numbers(conn: sqlite3.Connection) -> None:
+    """Add `record_number` to a database that predates it, and fill it in
+    for rows that have NOT yet drained.
+
+    **BACKFILLING AN UNDRAINED ROW IS NOT A WRITE-ONCE VIOLATION.** The
+    rule is that a drained row is sent once and never again, so a fact
+    that changes afterwards becomes another row. A row that has not been
+    sent has told nobody anything yet. Drained rows are left NULL, because
+    changing one would contradict the only promise this design makes.
+
+    The backfill order reproduces the tie-break Fable's reader already
+    uses -- ledger before session row at the same instant -- so the
+    numbers agree with the order the server had already inferred.
+    """
+    tables = ("money_events", "play_session_events")
+    for table in tables:
+        try:
+            have = {row[1] for row in conn.execute(
+                f"PRAGMA table_info({table})")}
+        except sqlite3.Error:
+            return
+        if not have:
+            return
+        if "record_number" not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN "
+                         f"record_number INTEGER")
+    pending = []
+    for priority, table in enumerate(tables):      # money first on a tie
+        for rid, recorded in conn.execute(
+                f"SELECT id, recorded_at FROM {table} "
+                f"WHERE record_number IS NULL AND synced_at IS NULL "
+                f"ORDER BY id"):
+            pending.append((recorded, priority, rid, table))
+    if not pending:
+        return
+    pending.sort()
+    for _recorded, _priority, rid, table in pending:
+        conn.execute(f"UPDATE {table} SET record_number = ? WHERE id = ?",
+                     (_take_record(conn), rid))
 
 
 def install_schema(conn: sqlite3.Connection, c7_fields,
@@ -656,6 +748,8 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
     conn.execute("INSERT OR IGNORE INTO activity_state "
                  "(id, last_games_played, params_version) "
                  "VALUES (1, NULL, NULL)")
+    conn.execute("INSERT OR IGNORE INTO record_counter (id, next_record) "
+                 "VALUES (1, 1)")
     # A MIGRATION, because `activity_state` already exists on any gateway
     # that ran yesterday's build and CREATE TABLE IF NOT EXISTS will not
     # widen it. Same lesson as the `interrogations` migration: the gateway
@@ -674,6 +768,7 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
         if column not in have:
             conn.execute(f"ALTER TABLE segment_state ADD COLUMN "
                          f"{column} INTEGER")
+    _migrate_record_numbers(conn)
     if rte_enabled:
         # Arm them, and only from NULL: a restart must not reset totals
         # that have been accumulating. The undrained state table is what
@@ -837,8 +932,8 @@ def write_session_event(conn: sqlite3.Connection, *,
     fixed = ["session_seq", "segment_seq", "kind", "occurred_at",
              "recorded_at", "epoch_id", "meters_id", "meters_source",
              "meters_polled_at", "credit", "card_number", "card_present",
-             "card_in_at", "card_out_at", "rule", "params_version",
-             "spans_gap_seconds", "epochs_spanned"]
+             "card_in_at", "card_out_at", "record_number", "rule",
+             "params_version", "spans_gap_seconds", "epochs_spanned"]
     names = fixed + list(_RTE_TOTALS) + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
@@ -847,7 +942,7 @@ def write_session_event(conn: sqlite3.Connection, *,
         [session_seq, segment_seq, kind, occurred_at, now or utc_now(),
          epoch_id, snap.meters_id, snap.source, snap.polled_at, credit,
          card_number, _card_present(kind, card_number), card_in_at,
-         card_out_at,
+         card_out_at, _take_record(conn),
          rule, params_version, spans_gap_seconds, epochs_spanned]
         + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
@@ -879,15 +974,16 @@ def write_money_event(conn: sqlite3.Connection, *, movement: str,
     totals = read_rte_totals(conn)
     cols, binds = _snapshot_binds(conn, snap)
     fixed = ["movement", "amount_cents", "occurred_at", "recorded_at",
-             "epoch_id", "session_seq", "segment_seq", "reference", "origin",
-             "meters_id", "meters_source", "meters_polled_at", "credit"]
+             "epoch_id", "session_seq", "segment_seq", "record_number",
+             "reference", "origin", "meters_id", "meters_source",
+             "meters_polled_at", "credit"]
     names = fixed + list(_RTE_TOTALS) + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
         f"INSERT INTO money_events ({', '.join(names)}) VALUES ({marks})",
         [movement, amount_cents, occurred_at, now or utc_now(), epoch_id,
-         session_seq, segment_seq, reference, origin, snap.meters_id,
-         snap.source, snap.polled_at, credit]
+         session_seq, segment_seq, _take_record(conn), reference, origin,
+         snap.meters_id, snap.source, snap.polled_at, credit]
         + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
 
@@ -1011,6 +1107,23 @@ def _take_seq(conn: sqlite3.Connection) -> int:
     conn.execute("INSERT OR REPLACE INTO session_counter (id, next_seq) "
                  "VALUES (1, ?)", (seq + 1,))
     return seq
+
+
+def _take_record(conn: sqlite3.Connection) -> int:
+    """The next record number, shared by both drained tables.
+
+    Taken inside whatever transaction the caller is in, so a rollback
+    takes the number with it -- a duplicate ledger row rejected by the
+    UNIQUE index leaves no number spent. Gaps would be harmless for
+    ordering, but not spending one keeps the sequence meaning exactly
+    "rows this gateway wrote".
+    """
+    row = conn.execute(
+        "SELECT next_record FROM record_counter WHERE id = 1").fetchone()
+    number = int(row[0]) if row else 1
+    conn.execute("INSERT OR REPLACE INTO record_counter (id, next_record) "
+                 "VALUES (1, ?)", (number + 1,))
+    return number
 
 
 # --- the rules ---------------------------------------------------------------
@@ -1538,6 +1651,106 @@ def credit_now(conn: sqlite3.Connection, snap: Snapshot) -> int | None:
     return None if value is None else int(value)
 
 
+# A gaming-day close that reaches the poller this long after the client
+# received it is not acted on. The split row's whole value is that it
+# marks the MOMENT the day changed; a poller that was stopped for ten
+# minutes would mark the wrong one, and the server divides the segment
+# from its own meter readings instead (Annex A, S-51).
+INBOX_STALE_S = 60.0
+
+
+def take_inbox(conn: sqlite3.Connection, *, snap: Snapshot,
+               credit: int | None, epoch_id: int | None,
+               now: str) -> list[str]:
+    """Act on what the server has said about sessions since last cycle.
+
+    This is the trigger `note_split` was waiting for (2026-12-03). The
+    client (which owns the socket) leaves a row in
+    `session_inbox`; this is the only place that reads it. One kind so
+    far: `gaming_day_close`. Polls nothing and reaches no network: it is
+    two local statements and a call to the writer above.
+    """
+    try:
+        waiting = conn.execute(
+            "SELECT id, kind, reference, received_at, late FROM "
+            "session_inbox WHERE handled_at IS NULL ORDER BY id").fetchall()
+    except sqlite3.OperationalError:
+        return []                  # no link client has ever run here
+    did = []
+    for row_id, kind, reference, received_at, told_late in waiting:
+        if kind != "gaming_day_close":
+            outcome = f"ignored: unknown kind {kind!r}"
+        elif told_late:
+            # The server says this gateway was told after the fact. The
+            # close is on record here with the server's own time; nothing
+            # is marked and nothing is corrected. The server is the
+            # authority and divides the sessions itself.
+            outcome = "recorded only: the server told this gateway late"
+        else:
+            try:
+                late = (datetime.datetime.fromisoformat(now)
+                        - datetime.datetime.fromisoformat(received_at)
+                        ).total_seconds()
+            except (TypeError, ValueError):
+                late = None
+            if late is None or late > INBOX_STALE_S or late < -INBOX_STALE_S:
+                outcome = (f"not acted on: reached the poller "
+                           f"{'at an unreadable time' if late is None else f'{late:.0f} s after it arrived'}"
+                           "; the server divides the segment itself")
+            else:
+                event_id = note_split(conn, snap=snap, occurred_at=now,
+                                      credit=credit, epoch_id=epoch_id,
+                                      now=now)
+                outcome = ("no session open, nothing to mark"
+                           if event_id is None else
+                           f"split row {event_id}: a new segment starts")
+        conn.execute("UPDATE session_inbox SET handled_at = ?, outcome = ? "
+                     "WHERE id = ?", (now, outcome, row_id))
+        did.append(f"gaming day {reference} closed: {outcome}")
+    return did
+
+
+# The parameters a server may set, and the type each must arrive as. A
+# name that is not here is ignored, so a newer server cannot make an
+# older poller misbehave.
+SERVER_PARAMS = {"timer_out_s": float, "timer_out_high_s": float,
+                 "threshold_out_cents": int, "parked_timer_s": float,
+                 "version": int}
+
+
+def params_in_force(conn: sqlite3.Connection,
+                    fallback: SessionParams) -> SessionParams:
+    """The server's parameters if it has sent any, otherwise `fallback`.
+
+    The client writes what the server sends into `session_params`; this
+    reads it, once a cycle, with one local SELECT. A value of the wrong
+    type, or below zero, is dropped and the fallback's kept for that one
+    name: a parameter set must never be able to stop sessions closing.
+    """
+    try:
+        row = conn.execute(
+            "SELECT params_json FROM session_params WHERE id = 1").fetchone()
+    except sqlite3.OperationalError:
+        return fallback
+    if row is None:
+        return fallback
+    try:
+        sent = json.loads(row[0])
+    except (TypeError, ValueError):
+        return fallback
+    if not isinstance(sent, dict):
+        return fallback
+    changed = {}
+    for name, kind in SERVER_PARAMS.items():
+        value = sent.get(name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value < 0:
+            continue
+        changed[name] = kind(value)
+    return dataclasses.replace(fallback, **changed) if changed else fallback
+
+
 def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
              params: SessionParams, epoch_id: int | None = None,
              identity_changed: bool = False,
@@ -1557,6 +1770,7 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
     bookkeeping at the call site this sits beside.
     """
     try:
+        params = params_in_force(conn, params)
         snap = snapshot_from_values(values, now)
         if credit is None:
             credit = credit_now(conn, snap)
@@ -1571,13 +1785,18 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
         # meter_delta row for every real event.
         reconciled = (reconcile_to_meters(conn, values, now=now)
                       if reconcile_ready(conn) else [])
+        # Before the rules run: a day that closed while this session is
+        # open must be marked on THIS reading, not on one the timers have
+        # already acted on.
+        told = take_inbox(conn, snap=snap, credit=credit, epoch_id=epoch_id,
+                          now=now)
         did = evaluate(conn, snap=snap, credit=credit, params=params,
                        occurred_at=now, epoch_id=epoch_id, mono=mono,
                        identity_changed=identity_changed,
                        gap_seconds=gap_seconds,
                        out_of_service=out_of_service, now=now)
         warning = overmax_warning(conn)
-        return reconciled + did + ([warning] if warning else [])
+        return reconciled + told + did + ([warning] if warning else [])
     except Exception as exc:                                    # noqa: BLE001
         return [f"WARNING: session bookkeeping failed "
                 f"({type(exc).__name__}: {exc}); the poll loop continues "

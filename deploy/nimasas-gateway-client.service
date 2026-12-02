@@ -57,6 +57,13 @@ StandardError=journal
 SyslogIdentifier=nimasas-gateway-client
 
 NoNewPrivileges=yes
+# THE ONE PRIVILEGE THIS PROCESS HOLDS: it may set the system clock, and
+# nothing else. The server is the time authority and tells each gateway
+# the time once a day (operator, 2026-12-03); the client slews the clock
+# to it (gateway/client.py, on_time_sync). It runs as an ordinary user
+# and the bounding set below means it can never hold another capability.
+AmbientCapabilities=CAP_SYS_TIME
+CapabilityBoundingSet=CAP_SYS_TIME
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=no

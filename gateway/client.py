@@ -61,6 +61,30 @@ if __package__ in (None, ""):          # `python3 gateway/client.py`
 from gateway import ed25519, frame, release, rotation
 
 _UNSET = object()
+
+
+def _slew_clock(offset_s: float) -> None:
+    """Ask the kernel to slew the clock by `offset_s` (adjtime(3)). Raises
+    OSError when it will not -- EPERM without CAP_SYS_TIME."""
+    import ctypes
+    import ctypes.util
+
+    class Timeval(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_long)]
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6",
+                       use_errno=True)
+    whole = int(offset_s)
+    micro = int(round((offset_s - whole) * 1_000_000))
+    delta = Timeval(whole, micro)
+    if libc.adjtime(ctypes.byref(delta), None) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _step_clock(epoch_seconds: float) -> None:
+    """Set the clock outright. Only ever on the server's `force`."""
+    time.clock_settime(time.CLOCK_REALTIME, epoch_seconds)
 from gateway.db import (db_instance_id, ensure_link_schema, get_counter,
                         open_gateway_db, set_counter, utc_now)
 from gateway import machine
@@ -963,6 +987,133 @@ class Link:
             self._key_seen(got.key_index)
             yield got
 
+    # -- the time, which the server is the authority for --
+
+    def on_time_sync(self, sent, *, now_fn=None, slew=None, step=None) -> None:
+        """Once a day the server says what time it is. Bring this
+        gateway's clock to it WITHOUT A JUMP where that is possible.
+
+            under 0.2 s        nothing to do
+            up to max_slew_s   SLEW: the kernel runs the clock very
+                               slightly fast or slow until it has caught
+                               up (about 0.5 ms a second, so 5 s takes
+                               under three hours). The clock never jumps
+                               and never runs backwards, so no timestamp
+                               this gateway writes goes out of order.
+            beyond that        LEFT ALONE and reported. That much is not
+                               drift, it is a dead clock battery or a
+                               wrong reference, and a person decides.
+            ... with `force`   STEPPED, because a person did decide
+                               (`time-sync force` on the server).
+
+        Whatever happens is written to `clock_adjustments`, which drains.
+        Durations on this gateway are measured on the monotonic clock, so
+        no timer, lease or session rule is disturbed by any of this.
+
+        Setting the clock needs CAP_SYS_TIME, which the unit file grants
+        this process and nothing else. Without it the attempt is refused
+        by the kernel, recorded as such, and reported.
+        """
+        if not isinstance(sent, dict):
+            return
+        try:
+            server_now = datetime.datetime.fromisoformat(sent["server_now"])
+            limit = float(sent.get("max_slew_s", 60.0))
+        except (KeyError, TypeError, ValueError):
+            log(f"time sync ignored: unreadable {sent!r}")
+            return
+        local = (now_fn or (lambda: datetime.datetime.now(
+            datetime.timezone.utc)))()
+        offset = (server_now - local).total_seconds()
+        action, detail = "in_step", None
+        try:
+            if abs(offset) < 0.2:
+                pass
+            elif abs(offset) <= limit:
+                (slew or _slew_clock)(offset)
+                action = "slewed"
+            elif sent.get("force"):
+                (step or _step_clock)(server_now.timestamp())
+                action, detail = "stepped", "forced by the server"
+            else:
+                action = "left"
+                detail = (f"over the {limit:.0f} s this gateway corrects by "
+                          "itself; a person must decide")
+        except OSError as e:
+            action, detail = "refused", (
+                f"{type(e).__name__}: {e}. This process needs CAP_SYS_TIME "
+                "(the unit file of a current release grants it)")
+        self.conn.execute(
+            "INSERT INTO clock_adjustments (at, server_now, offset_s, action, "
+            "detail) VALUES (?, ?, ?, ?, ?)",
+            (local.isoformat(), server_now.isoformat(), offset, action, detail))
+        self.conn.commit()
+        log(f"time sync: server is {offset:+.3f} s from this clock -> {action}"
+            + (f" ({detail})" if detail else ""))
+        if action in ("left", "refused", "stepped"):
+            self.alert("time_sync_" + action,
+                       f"clock was {offset:+.1f} s from the server's"
+                       + (f": {detail}" if detail else ""))
+
+    # -- the gaming day, which only the server knows --
+
+    def on_gaming_day(self, payload: dict) -> None:
+        """The cashdesk has closed the gaming day.
+
+        The gaming day is a CMS matter: "cashdesk is the authority to
+        close the gaming day and open a new gaming day anytime"
+        (operator). A gateway cannot know it, so it is told. This process
+        does not touch the session tables -- the poller owns them -- it
+        leaves a note, and the poller's next cycle writes the `split` row
+        if a session is open. One note per day, however often the server
+        repeats itself.
+        """
+        day = payload.get("day") if isinstance(payload, dict) else None
+        if isinstance(day, bool) or not isinstance(day, int) or day < 1:
+            log(f"gaming-day close ignored: no day number in {payload!r}")
+            return
+        seen = self.conn.execute(
+            "SELECT 1 FROM session_inbox WHERE kind = 'gaming_day_close' "
+            "AND reference = ?", (str(day),)).fetchone()
+        if seen:
+            return
+        # `late` is the SERVER's word: this gateway was not connected at
+        # the close and is being told afterwards, for the record. The
+        # poller then writes nothing -- a split row would mark the wrong
+        # moment -- and the server divides the sessions itself. Operator,
+        # 2026-12-03: "server is the only authority. Gateway is to
+        # monitor, record, report."
+        late = 1 if payload.get("late") else 0
+        said_at = payload.get("closed_at")
+        self.conn.execute(
+            "INSERT INTO session_inbox (kind, reference, received_at, "
+            "said_at, late) VALUES ('gaming_day_close', ?, ?, ?, ?)",
+            (str(day), utc_now(),
+             said_at if isinstance(said_at, str) else None, late))
+        self.conn.commit()
+        log(f"gaming day {day} closed by the server at {said_at}"
+            + ("; told late, recorded only" if late else
+               "; left for the poller"))
+
+    def on_session_params(self, sent) -> None:
+        """The session parameters the server wants in force. They ride on
+        every pull invitation; only a new version is written."""
+        if not isinstance(sent, dict):
+            return
+        version = sent.get("version")
+        if isinstance(version, bool) or not isinstance(version, int):
+            return
+        held = self.conn.execute(
+            "SELECT version FROM session_params WHERE id = 1").fetchone()
+        if held and held[0] == version:
+            return
+        self.conn.execute(
+            "INSERT OR REPLACE INTO session_params (id, version, params_json, "
+            "received_at) VALUES (1, ?, ?, ?)",
+            (version, json.dumps(sent, sort_keys=True), utc_now()))
+        self.conn.commit()
+        log(f"session parameters version {version} received from the server")
+
     # -- a release of this gateway's code, from the server --
 
     def on_restart(self, payload: dict) -> None:
@@ -1772,6 +1923,11 @@ class Link:
                 self.maintenance_report = None
 
     def on_invite(self, payload: dict) -> None:
+        if payload.get("time_sync") is not None:
+            # BEFORE ANYTHING ELSE on this invitation: the server's clock
+            # reading goes stale from the moment it was sent, and
+            # checking a pool's signature below can take a while.
+            self.on_time_sync(payload["time_sync"])
         if payload.get("pool_topup") is not None:
             self.on_pool(payload["pool_topup"], replace=False)
         if payload.get("replay") is not None:
@@ -1780,6 +1936,8 @@ class Link:
             self.on_replay(payload["replay"])
         if payload.get("maintain") is not None:
             self.on_maintain(payload["maintain"])
+        if payload.get("session_params") is not None:
+            self.on_session_params(payload["session_params"])
         try:
             max_events = max(0, min(int(payload.get("max_events", 0)), 1000))
         except (TypeError, ValueError):
@@ -1859,6 +2017,8 @@ class Link:
             self.on_aft_transfer(got.payload)
         elif kind == MessageType.RESTART:
             self.on_restart(got.payload)
+        elif kind == MessageType.GAMING_DAY:
+            self.on_gaming_day(got.payload)
         elif kind == MessageType.UPDATE_OFFER:
             self.on_update_offer(got.payload)
         elif kind == MessageType.UPDATE_DATA:

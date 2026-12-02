@@ -249,6 +249,10 @@ class MessageType:
     # Operator, 2026-11-30: "server should be able to restart the services
     # (if the gateway can't do it itself)". Names services, runs nothing.
     RESTART = 0x1B            # S->G  which of the gateway's services
+    # The cashdesk has closed the gaming day. A gateway with a session
+    # open marks the moment with a `split` row, which starts a new
+    # segment; one with none does nothing. Carries the day's number.
+    GAMING_DAY = 0x1C         # S->G  the gaming day has been closed
     VALIDATION_QUERY = 0x20   # G->S  ticket-in: number read from escrow (§9)
     VALIDATION_RESPONSE = 0x21  # S->G  ALLOW with amount, or REJECT + reason
     REDEMPTION_RESULT = 0x22  # G->S  completion status read from the machine
@@ -271,7 +275,7 @@ SERVER_TO_GATEWAY = frozenset({
     MessageType.ENABLE, MessageType.POOL_REPLACE,
     MessageType.VALIDATION_RESPONSE, MessageType.AFT_TRANSFER,
     MessageType.ROTATE_CONFIRM, MessageType.UPDATE_OFFER,
-    MessageType.UPDATE_DATA, MessageType.RESTART})
+    MessageType.UPDATE_DATA, MessageType.RESTART, MessageType.GAMING_DAY})
 assert GATEWAY_TO_SERVER | SERVER_TO_GATEWAY == KNOWN_TYPES
 assert not (GATEWAY_TO_SERVER & SERVER_TO_GATEWAY)
 
