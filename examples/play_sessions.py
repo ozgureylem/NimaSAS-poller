@@ -1262,17 +1262,21 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
         # S-10 again. The timers run on monotonic time and will fire on a
         # later cycle if the machine really is idle.
         #
-        # AND IT IS DELIBERATELY BEFORE THE OPEN RULE, which was an
-        # accident of ordering until it was looked at on 2026-12-02 and
-        # kept on purpose. EVERY rule that CLOSES a session reads the
-        # credit gauge -- S-01 at zero, and S-02's choice between
-        # Timer_Out and Timer_Out_High by Threshold_Out -- so a gateway
-        # with no gauge could open sessions and never close one. An
-        # unbounded open session is a record that is wrong rather than
-        # absent, and the operator's rule on that is settled: *"i prefer
-        # false refusal than falsely accepting an outcome unknown"*. So
-        # with no gauge the rules refuse to open what they could not
-        # close, and the poller says so loudly at startup.
+        # AND IT IS DELIBERATELY BEFORE THE OPEN RULE. Every rule that
+        # CLOSES a session reads the balance -- S-01 at zero, and S-02's
+        # choice between Timer_Out and Timer_Out_High by Threshold_Out --
+        # so a session opened with no source for it could never be closed.
+        # An unbounded open session is a record that is wrong rather than
+        # absent, and his rule on that is settled: *"i prefer false
+        # refusal than falsely accepting an outcome unknown"*.
+        #
+        # WHAT CHANGED ON 2026-12-02: this used to mean "no
+        # `--credit-poll-every`, no sessions", which was the wrong
+        # conclusion from a true premise -- the LP 0x1A sampler was never
+        # the only source. `credit_now` takes C-7's own gauge from the
+        # snapshot the cycle already holds, so None here now means only
+        # that NEITHER source has answered yet: no sample and no completed
+        # C-7 sweep.
         return did
 
     if not live.open:
@@ -1431,6 +1435,37 @@ def latest_credit(conn: sqlite3.Connection) -> int | None:
     return None if row is None or row[0] is None else int(row[0])
 
 
+def credit_now(conn: sqlite3.Connection, snap: Snapshot) -> int | None:
+    """The credit balance, from the LP 0x1A sampler or else from C-7.
+
+    TWO SOURCES FOR ONE QUANTITY, and C-7 is the one that is always there.
+    MeterCode 0x0C is the same gauge LP 0x1A returns, and the poller has
+    cross-checked the pair every cycle since 2026-11-13. So:
+
+      * the SAMPLER first, where `--credit-poll-every` is on, because it
+        fires in the one moment a poll provably cannot displace an event
+        and is therefore the fresher of the two;
+      * otherwise C-7, from the snapshot this cycle ALREADY HOLDS. No
+        poll, no second request, nothing added to the wire.
+
+    **This is why sessions no longer require `--credit-poll-every`.** They
+    used to refuse to open without it, on the ground that every closing
+    rule reads the gauge -- which was true, and the wrong conclusion: the
+    gauge was never the only source. His rule, 2026-12-02: *"All others
+    can be removed from polling but c7 is carrying everything we need."*
+
+    None only when neither source has a reading -- no sample yet AND no
+    C-7 value, which means the C-7 sweep has not completed once. Then the
+    rules still refuse, because a session nothing can close is worse than
+    no session.
+    """
+    sampled = latest_credit(conn)
+    if sampled is not None:
+        return sampled
+    value = snap.values.get(CURRENT_CREDITS_COLUMN)
+    return None if value is None else int(value)
+
+
 def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
              params: SessionParams, epoch_id: int | None = None,
              identity_changed: bool = False,
@@ -1452,7 +1487,7 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
     try:
         snap = snapshot_from_values(values, now)
         if credit is None:
-            credit = latest_credit(conn)
+            credit = credit_now(conn, snap)
         # The over-max limit is refreshed from THIS cycle's reading,
         # because the selected game is a meter and can change between
         # games. Done here rather than in note_rte_event, which sees only
@@ -1484,6 +1519,22 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
 # happens on a cashout, and an RTE-derived count cannot be the yardstick
 # that RTE is later checked against.
 GAMES_PLAYED_COLUMN = "c7_games_played"
+
+# THE CREDIT GAUGE, FROM C-7. The operator, 2026-12-02: *"c7 table has
+# everything in it including sm_current_credits -- all the other meters
+# polled are just for verification. All others can be removed from
+# polling but c7 is carrying everything we need."* And the poller already
+# quotes him from 2026-11-13: *"C7 must become our main while meter sweep
+# is there to verify/crosscheck/fallback."*
+#
+# MeterCode 0x0C is the same gauge LP 0x1A returns -- the poller has
+# cross-checked the pair every cycle since November
+# (`SINGLE_VS_C7_PAIRS`). So the session rules do not NEED the LP 0x1A
+# sampler: the reading is already in the snapshot every cycle, at
+# --table-c7-interval 0, which is what both units run. The sampler stays
+# as the fresher source where it is enabled; it is no longer a
+# precondition for having sessions at all.
+CURRENT_CREDITS_COLUMN = "c7_current_credits"
 
 # The restricted portion of the balance. Read by S-01 so that a cashout
 # which prints only the CASHABLE ticket cannot close a session under a
@@ -2007,20 +2058,20 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
         # `meter_delta` row IS eligible: the money really did arrive and
         # the event was simply never seen, which is the one case the net
         # exists to catch.
-        standing = latest_credit(conn)
+        standing = credit_now(conn, snap)
         if (not live.open and movement in MONEY_IN_MOVEMENTS
                 and origin != ORIGIN_RECOVERED
-                # AND ONLY IF THE CREDIT GAUGE IS ANSWERING. Narrowing the
-                # trigger to money in made this reachable: every rule that
-                # CLOSES a session reads the gauge (S-01 at zero, S-02's
-                # choice of timer), and `evaluate` returns early with no
-                # reading -- so a bill on a gateway without
-                # `--credit-poll-every` would open a session nothing could
-                # ever close. An unbounded open session is a record that is
-                # WRONG rather than absent, and the money itself is never
-                # at risk: the ledger row is machine-level and is written
-                # either way. So no gauge, no session, and the poller says
-                # so at startup.
+                # AND ONLY IF A CREDIT READING EXISTS AT ALL -- from the
+                # sampler or from C-7, which `credit_now` resolves. Every
+                # rule that CLOSES a session reads the balance, so a
+                # session opened with no source for it could never be
+                # closed, and an unbounded open session is a record that
+                # is WRONG rather than absent. The money is never at risk
+                # either way: the ledger row is machine-level and is
+                # written regardless. Since 2026-12-02 this almost never
+                # bites, because C-7 supplies the reading every cycle --
+                # it now means only "the C-7 sweep has not completed
+                # once".
                 and standing is not None):
             _games, version = read_activity(conn)
             # `live.last_credit` is NULL here BY DEFINITION -- no session

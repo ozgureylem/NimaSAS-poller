@@ -11238,13 +11238,13 @@ def build_parser() -> argparse.ArgumentParser:
         "gateway does not change behaviour until this is asked for. When "
         "on, a session boundary reads the meter values THIS CYCLE ALREADY "
         "HAS -- it never polls, so it cannot delay a ticket or a cashout. "
-        "Needs --credit-poll-every to run sessions at all. Not because "
-        "the open trigger reads the gauge -- S-16 opens on MONEY IN and "
-        "on nothing else, never on standing credit and never on a game "
-        "played -- but because every rule that CLOSES a session does: "
-        "S-01 at zero credit, and S-02's choice between its two timers. "
-        "With no gauge the rules refuse to open a session they could "
-        "never close. The money is unaffected either way: a ledger row is "
+        "S-16 opens a session on MONEY IN and on nothing else -- never "
+        "on standing credit and never on a game played. The rules need a "
+        "CREDIT BALANCE to close one (S-01 at zero, S-02's choice between "
+        "its two timers), and they take it from C-7's own gauge in the "
+        "snapshot the cycle already holds, so --credit-poll-every is NOT "
+        "required: it only supplies a fresher reading of the same meter. "
+        "The money is unaffected regardless, because a ledger row is "
         "machine-level and is written whether or not a session exists.",
     )
     parser.add_argument(
@@ -11695,14 +11695,21 @@ def main() -> int:
                                      rte_enabled=bool(args.rte))
         play_params = play_sessions.SessionParams()
         if not args.credit_poll_every:
-            print("  --play-sessions is on but --credit-poll-every is 0, so "
-                  "the LP 0x1A credit gauge is never read. S-01 (close at "
-                  "zero credit) and S-02 (which timer applies) both read "
-                  "it, so a session opened here could never be closed -- "
-                  "and the rules therefore refuse to open one at all. NO "
-                  "SESSION WILL EVER OPEN; money movements are still "
-                  "ledgered, because a ledger row is machine-level. Set "
-                  "--credit-poll-every.", file=sys.stderr)
+            print("  --play-sessions is on with --credit-poll-every 0, so "
+                  "the LP 0x1A sampler is never read. SESSIONS STILL RUN: "
+                  "the balance comes from C-7's own gauge "
+                  "(c7_current_credits, the same meter) in the snapshot "
+                  "each cycle already holds. The sampler is only a fresher "
+                  "reading of it, so set --credit-poll-every if a session "
+                  "should close within seconds of the balance emptying "
+                  "rather than within one C-7 sweep.", file=sys.stderr)
+        if args.table_c7_interval and args.table_c7_interval > 60:
+            print(f"  --play-sessions with --table-c7-interval "
+                  f"{args.table_c7_interval:g}s: the credit balance the "
+                  f"session rules close on is only as fresh as that sweep "
+                  f"unless --credit-poll-every is also set. At 0 (every "
+                  f"cycle, what both units run) this does not arise.",
+                  file=sys.stderr)
     # The port opened, so the link is up. Recorded once here rather than
     # every cycle: the heartbeat pairs this with how stale meters_current is,
     # and the PAIR is what separates "cable out, poller fighting" from
