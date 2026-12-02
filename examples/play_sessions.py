@@ -861,14 +861,21 @@ def write_money_event(conn: sqlite3.Connection, *, movement: str,
                       reference: str | None = None,
                       origin: str | None = None,
                       credit: int | None = None,
+                      segment_seq: int | None = None,
                       now: str | None = None) -> int:
-    """Insert ONE immutable ledger row. Returns its id."""
+    """Insert ONE immutable ledger row. Returns its id.
+
+    `segment_seq` is normally decided here, as a side effect of writing
+    the row, so two rows for one movement cannot each advance it. The
+    caller passes one ONLY when it has already advanced the segment for
+    this same movement and something else has to share the number --
+    `record_movement` does that for the session `open` row, which must
+    not land in the previous customer's segment.
+    """
     if movement not in MONEY_MOVEMENTS:
         raise ValueError(f"not a money movement: {movement!r}")
-    # The segment is decided HERE, once, from the games-played meter --
-    # and advancing it is a side effect of writing the row, so two rows
-    # for one movement cannot each advance it.
-    segment_seq = segment_for_money(conn, snap, now=now)
+    if segment_seq is None:
+        segment_seq = segment_for_money(conn, snap, now=now)
     totals = read_rte_totals(conn)
     cols, binds = _snapshot_binds(conn, snap)
     fixed = ["movement", "amount_cents", "occurred_at", "recorded_at",
@@ -1014,6 +1021,7 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
                  epoch_id: int | None = None,
                  card_number: str | None = None,
                  card_in_at: str | None = None,
+                 segment_seq: int | None = None,
                  mono: float | None = None,
                  now: str | None = None) -> Live:
     """Open a session and write its `open` row. Returns the live state."""
@@ -1030,7 +1038,25 @@ def open_session(conn: sqlite3.Connection, *, snap: Snapshot,
     went_in = (card_in_at or occurred_at) if card_number else None
     event_id = write_session_event(
         conn, session_seq=seq, kind="open", occurred_at=occurred_at,
-        snap=snap, segment_seq=read_segment(conn)[0], epoch_id=epoch_id,
+        snap=snap,
+        # The segment this session's opening movement created, when the
+        # caller knows it.
+        #
+        # THE PARAMETER IS NOT WHAT FIXED THE BUG, and saying so here
+        # stops the next reader trusting it. Fable's reader assumed the
+        # open row shares the money row's segment ("the open shares it; no
+        # change there", 18:00 on 2026-12-02) and it did not: a new
+        # customer's open row sat in the PREVIOUS customer's segment
+        # whenever play had happened in between. **What fixed it was the
+        # ORDERING** -- `record_movement` now advances the segment before
+        # opening, so even `read_segment` below would return the right
+        # number. Three mutants of this parameter all passed, which is how
+        # that was discovered; the property the ordering rests on is
+        # `segment_for_money` being idempotent for one snapshot, and
+        # THAT has a test.
+        segment_seq=(read_segment(conn)[0] if segment_seq is None
+                     else segment_seq),
+        epoch_id=epoch_id,
         credit=credit, card_number=card_number,
         card_in_at=went_in, rule=rule,
         params_version=params.version, now=now)
@@ -2179,57 +2205,52 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
         # the event was simply never seen, which is the one case the net
         # exists to catch.
         standing = credit_now(conn, snap)
-        if (not live.open and movement in MONEY_IN_MOVEMENTS
-                and origin != ORIGIN_RECOVERED
-                # AND ONLY IF A CREDIT READING EXISTS AT ALL -- from the
-                # sampler or from C-7, which `credit_now` resolves. Every
-                # rule that CLOSES a session reads the balance, so a
-                # session opened with no source for it could never be
-                # closed, and an unbounded open session is a record that
-                # is WRONG rather than absent. The money is never at risk
-                # either way: the ledger row is machine-level and is
-                # written regardless. Since 2026-12-02 this almost never
-                # bites, because C-7 supplies the reading every cycle --
-                # it now means only "the C-7 sweep has not completed
-                # once".
-                and standing is not None):
-            _games, version = read_activity(conn)
-            # `live.last_credit` is NULL here BY DEFINITION -- no session
-            # is open, so the working row is blank -- and writing that
-            # NULL onto the open row would throw away the one number this
-            # rule turns on. THE CREDIT STANDING ON THE MACHINE WHEN
-            # MONEY ARRIVES IS THE NO MAN'S LAND AMOUNT: leftover from a
-            # closed session, owned by nobody until a card says
-            # otherwise. So it is read from the gauge, which is a local
-            # SELECT and not a poll.
-            # THE CARD THAT WAS ALREADY IN THE READER, with the moment it
-            # actually went in rather than now -- the customer reinserted
-            # it before putting money in, which is his sequence, so a
-            # card_in_at of "now" would misdate the very fact the
-            # carve-out reads.
-            card, card_at = read_standing_card(conn)
-            live = open_session(
-                conn, snap=snap, occurred_at=occurred_at,
-                credit=standing,
-                params=SessionParams(version=version or 0),
-                rule="S-16-money-in", epoch_id=epoch_id,
-                card_number=card, card_in_at=card_at, mono=mono,
-                now=now)
-        # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
-        # THE SEGMENT before it inserts, so without this a duplicate
-        # rejected by the UNIQUE index would leave the segment advanced --
-        # the money would be right and the boundary invented, which is
-        # the second half of exactly what the index exists to prevent.
-        # Rolling back to the savepoint undoes the segment advance and
-        # the RTE-total copy together.
+        # A credit reading must exist from SOME source before a session can
+        # be opened here -- `credit_now` takes the LP 0x1A sampler or C-7's
+        # own gauge. Every rule that CLOSES a session reads the balance, so
+        # a session opened with no source for it could never be closed, and
+        # an unbounded open session is a record that is WRONG rather than
+        # absent. The money is never at risk either way: the ledger row is
+        # machine-level and is written regardless. Since C-7 supplies the
+        # reading every cycle this now means only "the C-7 sweep has not
+        # completed once".
+        #
+        # The open itself is below, inside the savepoint, so that a
+        # duplicate movement cannot mint a session.
         conn.execute("SAVEPOINT ledger_row")
         try:
+            # THE SEGMENT, DECIDED ONCE for this movement, and BEFORE the
+            # open -- that order is what puts the session's open row in
+            # the segment its own money created rather than the previous
+            # customer's. Inside the savepoint because advancing is what
+            # the savepoint protects: a duplicate rejected by the UNIQUE
+            # index must not leave the boundary invented.
+            segment = segment_for_money(conn, snap, now=now)
+            # The open goes inside too, and that is deliberate. If this
+            # movement turns out to be ALREADY LEDGERED -- the normal case
+            # when ticket_out_history is re-read -- then the session it
+            # would have opened was opened by the original, so the
+            # rollback must take the open, the segment advance and the
+            # session number with it. Otherwise a re-read would mint a
+            # second session and burn a number.
+            if (not live.open and movement in MONEY_IN_MOVEMENTS
+                    and origin != ORIGIN_RECOVERED
+                    and standing is not None):
+                _games, version = read_activity(conn)
+                card, card_at = read_standing_card(conn)
+                live = open_session(
+                    conn, snap=snap, occurred_at=occurred_at,
+                    credit=standing,
+                    params=SessionParams(version=version or 0),
+                    rule="S-16-money-in", epoch_id=epoch_id,
+                    card_number=card, card_in_at=card_at,
+                    segment_seq=segment, mono=mono, now=now)
             row_id = write_money_event(
                 conn, movement=movement, occurred_at=occurred_at, snap=snap,
                 amount_cents=amount_cents, epoch_id=epoch_id,
                 session_seq=live.session_seq if live.open else None,
                 reference=reference, origin=origin, credit=live.last_credit,
-                now=now)
+                segment_seq=segment, now=now)
         except Exception:
             conn.execute("ROLLBACK TO ledger_row")
             raise
