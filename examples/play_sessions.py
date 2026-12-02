@@ -1763,6 +1763,7 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
                     reference: str | None = None,
                     origin: str | None = None,
                     epoch_id: int | None = None,
+                    mono: float | None = None,
                     now: str | None = None) -> int | None:
     """Ledger one money movement. Returns the row id, or None.
 
@@ -1786,6 +1787,23 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
     `values` is the reading the cycle already holds. Omitted, the
     snapshot is read from `meters_current` instead -- still a local
     SELECT, never a poll.
+
+    `mono` MATTERS WHENEVER THE CALLER IS NOT ON `time.monotonic()`, and
+    the hazard is real rather than theoretical. This function can OPEN a
+    session, and the open stamps `opened_mono` and `last_activity_mono`
+    -- the clock every idle timer measures from. `evaluate` is handed the
+    poller's own `monotonic_fn()`, which is an INJECTABLE default
+    (`sql_poll_logger.py`, `monotonic_fn=time.monotonic`): drive the
+    poller with a fake clock and leave this at None, and the session
+    opens on the real clock while its timers are read against the fake
+    one, so they fire at once or never. Found 2026-12-02 by a test that
+    passed or failed depending on the container's UPTIME -- which is the
+    kind of flake that gets dismissed as infrastructure later.
+
+    The poller's own ledger call sites are five levels down from where
+    `monotonic_fn` is in scope and are NOT threaded yet; at the default
+    clock they agree, so production is unaffected. Anything driving this
+    with another clock must pass `mono`.
     """
     if not snapshot_fields(conn):
         return None
@@ -1842,7 +1860,8 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
                 conn, snap=snap, occurred_at=occurred_at,
                 credit=standing,
                 params=SessionParams(version=version or 0),
-                rule="S-16-money-in", epoch_id=epoch_id, now=now)
+                rule="S-16-money-in", epoch_id=epoch_id, mono=mono,
+                now=now)
         # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
         # THE SEGMENT before it inserts, so without this a duplicate
         # rejected by the UNIQUE index would leave the segment advanced --
