@@ -7008,6 +7008,16 @@ def _dispatch_exception(
             (now, int(exception_code), describe_exception(int(exception_code)), source,
              json.dumps(fields, sort_keys=True) if fields else None),
         )
+        # ACCUMULATE THE RTE WAGER AND WIN, if sessions are on. Operator,
+        # 2026-12-02: "Let's accumulate RTE wager and win into the
+        # segment." It must happen HERE, beside the machine_events insert,
+        # because this row is pruned at 72 h while the segment it belongs
+        # to lives 30 days -- so the total has to be taken while the
+        # payload is still in hand. Uses the fields already decoded above;
+        # no poll, no second decode. No-ops when --play-sessions is off,
+        # and it cannot raise.
+        import play_sessions
+        play_sessions.note_rte_event(conn, int(exception_code), fields, now)
         _safe_commit(conn, now)
         # Remembered only so a framing fault detected a byte or two later
         # can retract it; see _retract_misframed_events().
@@ -11350,7 +11360,12 @@ def main() -> int:
     play_params = None
     if args.play_sessions:
         import play_sessions
-        play_sessions.install_schema(conn, ALL_METER_FIELDS)
+        # --rte ARMS the RTE accumulators. Without it they stay NULL on
+        # every row, which is the difference between "RTE ran and saw no
+        # game" and "nobody was counting" -- and a loyalty figure must
+        # never be computed from the second as though it were the first.
+        play_sessions.install_schema(conn, ALL_METER_FIELDS,
+                                     rte_enabled=bool(args.rte))
         play_params = play_sessions.SessionParams()
         if not args.credit_poll_every:
             print("  --play-sessions is on but --credit-poll-every is 0, so "

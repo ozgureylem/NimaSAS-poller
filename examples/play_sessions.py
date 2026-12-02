@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Play sessions and a money ledger, both write-once, both drained.
 
-WHY THIS EXISTS AT ALL, in the operator's words (2026-12-02): *"they
-[RamSys] use machine RTE to calculate win loss (including money in and
-money out) and the reason we're trying to do it with meter deltas is
-because RTE is sometimes lost, and gaps are sometimes too huge."* Meter
-deltas are the durable answer; RTE is the one that goes missing.
+WHY THIS EXISTS AT ALL. Win/loss per player is conventionally computed
+from real-time event data -- the game-start and game-end exceptions --
+and that stream is the one that goes missing: SAS allows a single
+pending exception per machine, so a poll loop that falls behind loses
+events, and the gaps can be long. Meter deltas are the durable answer,
+because a meter is a level and a level cannot be missed, only read late.
+This module records those levels at the boundaries that matter, and
+keeps the event-derived figures beside them as a second witness rather
+than as the source of truth.
 
 WHY THIS IS A SEPARATE MODULE. The operator's instruction when he agreed
 the design was *"Poller is perfect right now, everything is working in
@@ -187,6 +191,58 @@ CREATE TABLE IF NOT EXISTS play_session_events (
     -- list, and a report must be able to say so.
     spans_gap_seconds REAL,
     epochs_spanned INTEGER,
+    -- RTE, ACCUMULATED INTO THE SEGMENT (operator, 2026-12-02: "Let's
+    -- accumulate RTE wager and win into the segment").
+    --
+    -- WHY HERE RATHER THAN READ FROM machine_events. The RTE payload
+    -- lives in machine_events.rte_fields, which this gateway prunes at
+    -- 72 HOURS while the segments live 30 days -- so ON THE GATEWAY the
+    -- raw events are gone long before the segment is.
+    --
+    -- CORRECTED by Fable, 2026-12-02, and worth stating because the
+    -- stronger version of this claim is wrong: machine_events HAS id and
+    -- synced_at, so it drains, and the server's ingest prunes nothing.
+    -- The server can reconcile against raw events at any age, and will
+    -- have to for the hand-cut ranges the operator wants cut at an event
+    -- id. Accumulating here is still right for two other reasons: the
+    -- gateway aligns events to segments for FREE, where the server would
+    -- be matching timestamps, and it gives the gateway its own record
+    -- for disaster recovery.
+    --
+    -- NAMED `rte_total_*` ON PURPOSE, matching c7_total_coin_in_credits:
+    -- in this schema a "total" column is a CUMULATIVE METER that a
+    -- reader SUBTRACTS, never a per-segment sum. The names were
+    -- originally rte_wager_cents / rte_win_cents, and the risk that
+    -- forced the rename is a money risk rather than a tidiness one --
+    -- these figures feed loyalty, a cumulative total misread as a
+    -- segment sum is far TOO LARGE, and over-rewarding customers from a
+    -- wrong RTE figure is the exact failure the operator has already
+    -- lived through. A misreading had to be made impossible at the point
+    -- of use, not merely documented somewhere else.
+    --
+    -- These are CUMULATIVE running totals, exactly like the C-7 meters
+    -- beside them -- NOT per-segment sums. So one rule reads both:
+    --
+    --     segment N's figure = row(N+1).<col> - row(N).<col>
+    --
+    -- which is also why a lost row costs the two segments it bounded
+    -- rather than every segment after it, and why a missed reset cannot
+    -- corrupt the series. The baseline is gateway-local and restarts when
+    -- the database is recreated, like row ids and session_seq; deltas do
+    -- not care.
+    rte_total_games INTEGER,
+    rte_total_wager_cents INTEGER,
+    -- Raw 12.5.4 game win, in CREDITS. Kept unconverted because that is
+    -- the unit the payout meters are in -- rte_reconcile.py already holds
+    -- summed game_win against total_coin_out -- so this is the one that
+    -- compares like with like.
+    rte_total_win_credits INTEGER,
+    -- The same wins in money. 12.5.4 carries NO denomination, so this is
+    -- converted using the cents-per-credit implied by the most recent game
+    -- START, and a win with none known is left out of it and counted
+    -- below instead of being guessed at.
+    rte_total_win_cents INTEGER,
+    rte_total_wins_unconverted INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -225,6 +281,58 @@ CREATE TABLE IF NOT EXISTS money_events (
     meters_source TEXT NOT NULL,
     meters_polled_at TEXT,
     credit INTEGER,
+    -- RTE, ACCUMULATED INTO THE SEGMENT (operator, 2026-12-02: "Let's
+    -- accumulate RTE wager and win into the segment").
+    --
+    -- WHY HERE RATHER THAN READ FROM machine_events. The RTE payload
+    -- lives in machine_events.rte_fields, which this gateway prunes at
+    -- 72 HOURS while the segments live 30 days -- so ON THE GATEWAY the
+    -- raw events are gone long before the segment is.
+    --
+    -- CORRECTED by Fable, 2026-12-02, and worth stating because the
+    -- stronger version of this claim is wrong: machine_events HAS id and
+    -- synced_at, so it drains, and the server's ingest prunes nothing.
+    -- The server can reconcile against raw events at any age, and will
+    -- have to for the hand-cut ranges the operator wants cut at an event
+    -- id. Accumulating here is still right for two other reasons: the
+    -- gateway aligns events to segments for FREE, where the server would
+    -- be matching timestamps, and it gives the gateway its own record
+    -- for disaster recovery.
+    --
+    -- NAMED `rte_total_*` ON PURPOSE, matching c7_total_coin_in_credits:
+    -- in this schema a "total" column is a CUMULATIVE METER that a
+    -- reader SUBTRACTS, never a per-segment sum. The names were
+    -- originally rte_wager_cents / rte_win_cents, and the risk that
+    -- forced the rename is a money risk rather than a tidiness one --
+    -- these figures feed loyalty, a cumulative total misread as a
+    -- segment sum is far TOO LARGE, and over-rewarding customers from a
+    -- wrong RTE figure is the exact failure the operator has already
+    -- lived through. A misreading had to be made impossible at the point
+    -- of use, not merely documented somewhere else.
+    --
+    -- These are CUMULATIVE running totals, exactly like the C-7 meters
+    -- beside them -- NOT per-segment sums. So one rule reads both:
+    --
+    --     segment N's figure = row(N+1).<col> - row(N).<col>
+    --
+    -- which is also why a lost row costs the two segments it bounded
+    -- rather than every segment after it, and why a missed reset cannot
+    -- corrupt the series. The baseline is gateway-local and restarts when
+    -- the database is recreated, like row ids and session_seq; deltas do
+    -- not care.
+    rte_total_games INTEGER,
+    rte_total_wager_cents INTEGER,
+    -- Raw 12.5.4 game win, in CREDITS. Kept unconverted because that is
+    -- the unit the payout meters are in -- rte_reconcile.py already holds
+    -- summed game_win against total_coin_out -- so this is the one that
+    -- compares like with like.
+    rte_total_win_credits INTEGER,
+    -- The same wins in money. 12.5.4 carries NO denomination, so this is
+    -- converted using the cents-per-credit implied by the most recent game
+    -- START, and a win with none known is left out of it and counted
+    -- below instead of being guessed at.
+    rte_total_win_cents INTEGER,
+    rte_total_wins_unconverted INTEGER,
     synced_at TEXT,
     {snap}
 );
@@ -269,6 +377,24 @@ CREATE TABLE IF NOT EXISTS segment_state (
     -- operator wants RTE reconciled AGAINST this later and a measure
     -- that depends on RTE cannot check RTE.
     games_at_boundary INTEGER,
+    -- The RTE accumulators. Freely updated, because this table is never
+    -- drained; the drained rows take a copy at insert and never change.
+    -- NULLABLE, and NULL until RTE is known to be running. Fable's
+    -- condition 3, and it is right: a zero must mean "RTE ran and saw no
+    -- game", never "nobody was counting". They are armed to 0 by
+    -- install_schema(rte_enabled=True) and stay NULL otherwise, so every
+    -- row copied from them says which of the two it was.
+    rte_total_games INTEGER,
+    rte_total_wager_cents INTEGER,
+    rte_total_win_credits INTEGER,
+    rte_total_win_cents INTEGER,
+    rte_total_wins_unconverted INTEGER,
+    -- Cents per credit, from the most recent game START. Derived
+    -- arithmetically from two fields the event already carries
+    -- (wager_cents / credits_wagered) rather than from a denomination
+    -- table, so this module holds no second copy of a fact saspy owns --
+    -- and needs no import from it.
+    cents_per_credit INTEGER,
     updated_at TEXT
 );
 
@@ -281,8 +407,17 @@ CREATE TABLE IF NOT EXISTS session_counter (
 """
 
 
-def install_schema(conn: sqlite3.Connection, c7_fields) -> None:
-    """Create the tables and remember the snapshot column list."""
+def install_schema(conn: sqlite3.Connection, c7_fields,
+                   rte_enabled: bool = False) -> None:
+    """Create the tables and remember the snapshot column list.
+
+    `rte_enabled` ARMS the RTE accumulators at zero. Left False they stay
+    NULL for ever, and so does every row copied from them -- which is the
+    difference between "RTE ran and saw no game" and "nobody was
+    counting". Without that distinction a segment with no RTE at all
+    would read as a segment in which nothing was played, and anything
+    computed from it would inherit that error silently.
+    """
     global C7_SNAPSHOT_FIELDS
     fields = tuple(f for f in c7_fields if f.startswith("c7_"))
     if not fields:
@@ -294,6 +429,19 @@ def install_schema(conn: sqlite3.Connection, c7_fields) -> None:
                  "VALUES (1, 1)")
     conn.execute("INSERT OR IGNORE INTO segment_state "
                  "(id, segment_seq, games_at_boundary) VALUES (1, 1, NULL)")
+    if rte_enabled:
+        # Arm them, and only from NULL: a restart must not reset totals
+        # that have been accumulating. The undrained state table is what
+        # carries them across a restart (Fable's condition 4); events
+        # missed while the poller was down are simply missing, and the
+        # game count against the meter delta is what reports that.
+        conn.execute(
+            "UPDATE segment_state SET rte_total_games = COALESCE(rte_total_games, 0), "
+            "rte_total_wager_cents = COALESCE(rte_total_wager_cents, 0), "
+            "rte_total_win_credits = COALESCE(rte_total_win_credits, 0), "
+            "rte_total_win_cents = COALESCE(rte_total_win_cents, 0), "
+            "rte_total_wins_unconverted = COALESCE(rte_total_wins_unconverted, 0) "
+            "WHERE id = 1")
     conn.commit()
 
 
@@ -397,11 +545,14 @@ def write_session_event(conn: sqlite3.Connection, *,
     if kind not in SESSION_KINDS:
         raise ValueError(f"not a session kind: {kind!r}")
     cols, binds = _snapshot_binds(snap)
+    # The RTE totals as they stand, copied in. Like the C-7 snapshot
+    # beside them they are a LEVEL, so a reader subtracts two rows.
+    totals = read_rte_totals(conn)
     fixed = ["session_seq", "segment_seq", "kind", "occurred_at",
              "recorded_at", "epoch_id", "meters_id", "meters_source",
              "meters_polled_at", "credit", "card_number", "rule",
              "params_version", "spans_gap_seconds", "epochs_spanned"]
-    names = fixed + cols
+    names = fixed + list(_RTE_TOTALS) + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
         f"INSERT INTO play_session_events ({', '.join(names)}) "
@@ -409,7 +560,7 @@ def write_session_event(conn: sqlite3.Connection, *,
         [session_seq, segment_seq, kind, occurred_at, now or utc_now(),
          epoch_id, snap.meters_id, snap.source, snap.polled_at, credit,
          card_number, rule, params_version, spans_gap_seconds,
-         epochs_spanned] + binds)
+         epochs_spanned] + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
 
 
@@ -429,17 +580,19 @@ def write_money_event(conn: sqlite3.Connection, *, movement: str,
     # and advancing it is a side effect of writing the row, so two rows
     # for one movement cannot each advance it.
     segment_seq = segment_for_money(conn, snap, now=now)
+    totals = read_rte_totals(conn)
     cols, binds = _snapshot_binds(snap)
     fixed = ["movement", "amount_cents", "occurred_at", "recorded_at",
              "epoch_id", "session_seq", "segment_seq", "reference", "origin",
              "meters_id", "meters_source", "meters_polled_at", "credit"]
-    names = fixed + cols
+    names = fixed + list(_RTE_TOTALS) + cols
     marks = ", ".join("?" for _ in names)
     cur = conn.execute(
         f"INSERT INTO money_events ({', '.join(names)}) VALUES ({marks})",
         [movement, amount_cents, occurred_at, now or utc_now(), epoch_id,
          session_seq, segment_seq, reference, origin, snap.meters_id,
-         snap.source, snap.polled_at, credit] + binds)
+         snap.source, snap.polled_at, credit]
+        + [totals[n] for n in _RTE_TOTALS] + binds)
     return int(cur.lastrowid)
 
 
@@ -930,12 +1083,18 @@ def segment_for_money(conn: sqlite3.Connection, snap: Snapshot,
     played = snap.values.get(GAMES_PLAYED_COLUMN) if snap.known else None
     if played is not None and mark is not None and played > mark:
         segment += 1
+    # UPDATE, never INSERT OR REPLACE. This row also carries the RTE
+    # accumulators, and OR REPLACE rewrites the WHOLE ROW -- so the
+    # first version of this function silently reset every RTE total to
+    # zero on each money movement, which is to say it zeroed the money
+    # reconciliation data at exactly the boundary that needed it. Caught
+    # by test_THE_MISSING_EVENTS_MEASURE reading 0 games seen out of 37.
     if played is not None:
         conn.execute(
-            "INSERT OR REPLACE INTO segment_state "
-            "(id, segment_seq, games_at_boundary, updated_at) "
-            "VALUES (1, ?, ?, ?)", (segment, played, now or utc_now()))
-    elif segment != read_segment(conn)[0]:
+            "UPDATE segment_state SET segment_seq = ?, "
+            "games_at_boundary = ?, updated_at = ? WHERE id = 1",
+            (segment, played, now or utc_now()))
+    else:
         conn.execute(
             "UPDATE segment_state SET segment_seq = ?, updated_at = ? "
             "WHERE id = 1", (segment, now or utc_now()))
@@ -950,13 +1109,12 @@ def note_reserve(conn: sqlite3.Connection, *, snap: Snapshot,
 
     Written whether or not a session is open, because a reserved cabinet
     with zero credit still needs the server's reminder -- so `session_seq`
-    is NULL when nothing is open. Operator, 2026-12-02: *"a notification
-    for an EGM that's been parked too much is a good idea. On a busy
-    floor, attendants might lose track of time even worse, some may go
-    home ending their shift after reserving a machine."*
+    is NULL when nothing is open.
 
-    The reminder itself is the server's job, from these rows. The gateway
-    only says what it saw.
+    A reserve has no cabinet-side timeout and ends only when somebody
+    clears it through the attendant menu, so one left standing is a real
+    operational risk and worth a reminder. Raising that reminder is the
+    server's job, from these rows; the gateway only says what it saw.
     """
     live = read_live(conn)
     return write_session_event(
@@ -966,3 +1124,124 @@ def note_reserve(conn: sqlite3.Connection, *, snap: Snapshot,
         segment_seq=read_segment(conn)[0], epoch_id=epoch_id, credit=credit,
         card_number=live.card_number if live.open else None,
         rule="A54-reserve", params_version=live.params_version, now=now)
+
+
+# --- RTE, accumulated --------------------------------------------------------
+
+GAME_START = 0x7E   # 12.5.3
+GAME_END = 0x7F     # 12.5.4
+
+_RTE_TOTALS = ("rte_total_games", "rte_total_wager_cents", "rte_total_win_credits",
+               "rte_total_win_cents", "rte_total_wins_unconverted")
+
+
+def read_rte_totals(conn: sqlite3.Connection) -> dict:
+    """The running totals, as they stand. Copied onto every row at insert."""
+    row = conn.execute(
+        f"SELECT {', '.join(_RTE_TOTALS)} FROM segment_state WHERE id = 1"
+    ).fetchone()
+    if row is None:
+        return {name: None for name in _RTE_TOTALS}
+    # NULL is passed THROUGH, never coerced to 0. See install_schema.
+    return {name: (None if v is None else int(v))
+            for name, v in zip(_RTE_TOTALS, row)}
+
+
+def note_rte_event(conn: sqlite3.Connection, code: int,
+                   fields: dict | None, now: str | None = None) -> None:
+    """Accumulate one RTE game event. Called from the poller's own event
+    recorder, with the fields it has already decoded.
+
+    Why it is worth doing at all: the event stream is what a
+    player-tracking figure is conventionally computed from, and it is the
+    part that goes missing. Holding it against the meter deltas per
+    segment is how "events missing" becomes a NUMBER rather than a
+    suspicion.
+
+    `rte_total_games` counts game STARTS, not ends -- Fable's condition 1, and
+    it is the right end to count: the C-7 games-played meter moves when a
+    game is initiated, so starts are what it can be held against. A C-7
+    delta of 40 against 37 starts says three events were lost, which no
+    money figure shows as plainly. Fable's reason for insisting on the
+    count: sums alone can agree by accident, a count rarely does. An
+    event-derived sum that nothing is ever compared against is a figure
+    with no error bar, and anything computed from it inherits that.
+
+    DOES NOTHING WHILE THE ACCUMULATORS ARE UNARMED. Every UPDATE below
+    carries `AND rte_total_games IS NOT NULL`, so a gateway running without
+    --rte keeps NULL for ever even if an RTE-shaped event somehow
+    arrives. The first version used COALESCE alone, which ARMED the
+    counter on the first event and so turned "nobody was counting" into
+    "one game" -- the exact confusion Fable's condition 3 exists to
+    prevent. Caught by test_NULL_not_ZERO_when_RTE_is_not_running.
+
+    Never raises, and never guesses. An event carrying no usable payload
+    advances nothing. A win with no known denomination is counted in
+    `rte_total_wins_unconverted` rather than converted on an assumption -- the
+    operator's standing rule, *"i prefer false refusal than falsely
+    accepting an outcome unknown"*, applied to a conversion factor.
+    """
+    # C7_SNAPSHOT_FIELDS is empty until install_schema() has run, which
+    # only happens under --play-sessions. Checked here so the poller's
+    # event recorder can call this unconditionally: a tuple test per game
+    # event, rather than a failing UPDATE against a table that does not
+    # exist.
+    if not C7_SNAPSHOT_FIELDS:
+        return
+    if not isinstance(fields, dict) or code not in (GAME_START, GAME_END):
+        return
+    try:
+        if code == GAME_START:
+            wager = fields.get("wager_cents")
+            credits = fields.get("credits_wagered")
+            sets = []
+            binds: list = []
+            if isinstance(wager, int):
+                sets.append(
+                    "rte_total_wager_cents = COALESCE(rte_total_wager_cents, 0) + ?")
+                binds.append(wager)
+            # The conversion factor for a LATER game end, derived from two
+            # fields of this event rather than from a denomination table.
+            # Only when it divides exactly: a non-integral cents-per-credit
+            # would mean the two fields disagree, and a factor guessed from
+            # a disagreement is worse than no factor.
+            if (isinstance(wager, int) and isinstance(credits, int)
+                    and credits > 0 and wager % credits == 0):
+                sets.append("cents_per_credit = ?")
+                binds.append(wager // credits)
+            # The COUNT is here, on the start, for the reason in the
+            # docstring: the games-played meter moves when a game is
+            # initiated, so this is the number it can be held against.
+            sets.append("rte_total_games = rte_total_games + 1")
+            conn.execute(
+                f"UPDATE segment_state SET {', '.join(sets)}, "
+                f"updated_at = ? WHERE id = 1 AND rte_total_games IS NOT NULL",
+                binds + [now or utc_now()])
+            return
+
+        win = fields.get("game_win")
+        if not isinstance(win, int):
+            return
+        row = conn.execute(
+            "SELECT cents_per_credit FROM segment_state WHERE id = 1"
+        ).fetchone()
+        factor = None if row is None or row[0] is None else int(row[0])
+        if factor is None:
+            conn.execute(
+                "UPDATE segment_state SET "
+                "rte_total_win_credits = COALESCE(rte_total_win_credits, 0) + ?, "
+                "rte_total_wins_unconverted = "
+                "COALESCE(rte_total_wins_unconverted, 0) + 1, "
+                "updated_at = ? WHERE id = 1 AND rte_total_games IS NOT NULL",
+                (win, now or utc_now()))
+        else:
+            conn.execute(
+                "UPDATE segment_state SET "
+                "rte_total_win_credits = COALESCE(rte_total_win_credits, 0) + ?, "
+                "rte_total_win_cents = COALESCE(rte_total_win_cents, 0) + ?, "
+                "updated_at = ? WHERE id = 1 AND rte_total_games IS NOT NULL",
+                (win, win * factor, now or utc_now()))
+    except sqlite3.Error:
+        # Reconciliation data is diagnostics. It must never abort the
+        # cycle that is recording the event itself.
+        return
