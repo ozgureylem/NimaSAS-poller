@@ -11238,8 +11238,12 @@ def build_parser() -> argparse.ArgumentParser:
         "gateway does not change behaviour until this is asked for. When "
         "on, a session boundary reads the meter values THIS CYCLE ALREADY "
         "HAS -- it never polls, so it cannot delay a ticket or a cashout. "
-        "Needs --credit-poll-every to open and close sessions at all: the "
-        "LP 0x1A gauge is what S-16 and S-01 read.",
+        "Needs --credit-poll-every to run sessions at all -- not because "
+        "the open trigger reads the gauge (S-16 opens on a game played or "
+        "on money in, never on standing credit) but because every rule "
+        "that CLOSES a session does: S-01 at zero credit, and S-02's "
+        "choice between its two timers. With no gauge the rules refuse to "
+        "open a session they could never close.",
     )
     parser.add_argument(
         "--credit-poll-every",
@@ -11690,9 +11694,11 @@ def main() -> int:
         play_params = play_sessions.SessionParams()
         if not args.credit_poll_every:
             print("  --play-sessions is on but --credit-poll-every is 0, so "
-                  "the LP 0x1A credit gauge is never read. S-16 opens a "
-                  "session on first credit and S-01 closes it at zero, so "
-                  "NO SESSION WILL EVER OPEN. Set --credit-poll-every.",
+                  "the LP 0x1A credit gauge is never read. S-01 (close at "
+                  "zero credit) and S-02 (which timer applies) both read "
+                  "it, so a session opened here could never be closed -- "
+                  "and the rules therefore refuse to open one at all. NO "
+                  "SESSION WILL EVER OPEN. Set --credit-poll-every.",
                   file=sys.stderr)
     # The port opened, so the link is up. Recorded once here rather than
     # every cycle: the heartbeat pairs this with how stale meters_current is,

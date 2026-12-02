@@ -127,6 +127,13 @@ SESSION_KINDS = ("open", "close", "card_in", "card_out", "split",
 MONEY_MOVEMENTS = ("bill_in", "ticket_in", "ticket_out", "handpay",
                    "jackpot", "aft_in", "aft_out")
 
+# The movements that bring money ON to the machine, and therefore OPEN a
+# session when none is open. One of the operator's two open triggers
+# (2026-12-02): *"a parked machine won't have money in, not games played.
+# What else will trigger a new session to start?"* -- the answer being
+# nothing else, and certainly not credit standing on the machine.
+MONEY_IN_MOVEMENTS = ("bill_in", "ticket_in", "aft_in")
+
 # Where a snapshot came from. Never a guess: a boundary that no poll could
 # answer is UNAVAILABLE with every meter NULL, which is the operator's own
 # rule -- "i prefer false refusal than falsely accepting an outcome
@@ -140,12 +147,24 @@ SOURCE_UNAVAILABLE = "unavailable"
 #
 #   a table name    derived from that table's own row, live. The amount and
 #                   the moment are both the machine's.
-#   recovered       the event arrived AFTER the fact, through history
-#                   recovery: tickets printed while the poller was down.
-#                   occurred_at is the ticket's own time, but the snapshot
-#                   and segment_seq are NOW -- so the row is true about the
-#                   money and WRONG about where the boundary sits. Fable's
-#                   suggestion 4: never take a segment delta across one.
+#   recovered       the event arrived AFTER the fact, read back from the
+#                   machine's own ticket history. NOT "printed while the
+#                   poller was down" -- the operator corrected that on
+#                   2026-12-02: on these floors a machine cannot validate
+#                   a ticket itself and is not set to print without a
+#                   validation number from the server or the gateway's
+#                   pool, so with nothing polling the cashout LOCKS UP AS
+#                   A HANDPAY instead. What this really carries is a
+#                   ticket printed while a PREVIOUS gateway was live, read
+#                   back after the unit was replaced -- the 2026-11-30
+#                   swap recovered 31 that way. occurred_at is the
+#                   ticket's own time, but the snapshot and segment_seq
+#                   are NOW, so the row is true about the money and WRONG
+#                   about where the boundary sits. Fable's suggestion 4:
+#                   never take a segment delta across one.
+#                   AND THE CONSEQUENCE: a cashout during a gap is a
+#                   HANDPAY the event path never saw, so it is the meter
+#                   net's to find, not the ticket backfill's.
 #   meter_delta     no event was seen at all; the movement was inferred
 #                   from a money meter changing more than the ledger
 #                   explains. Amount exact, time only as fine as the sweep.
@@ -497,6 +516,31 @@ CREATE TABLE IF NOT EXISTS session_state (
 -- advances. Separate from session_state because a segment outlives any
 -- one session: money can move with no session open, and the number must
 -- not restart when a session does.
+-- MACHINE-LEVEL state, and the reason it is not in `session_state` is
+-- the bug it exists to fix. `close_session` writes a BLANK `Live` row, so
+-- anything kept there is wiped the moment a session closes -- and a
+-- games-played baseline that resets at every close would read the next
+-- cycle's unchanged meter as movement and open a session again
+-- immediately. That loop is exactly what the operator asked to have
+-- fixed (2026-12-02, via Fable: credit 500 untouched for 2000 s produced
+-- 13 actions and sessions 1, 2, 3...). This row survives every open and
+-- every close, and nothing in the session rules may blank it.
+CREATE TABLE IF NOT EXISTS activity_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    -- The C-7 games-played meter as of the LAST CYCLE, open or closed.
+    -- NULL means no cycle has read it yet, which is not movement: the
+    -- first reading becomes the baseline and triggers nothing. A gateway
+    -- that starts beside a machine mid-play must not invent a session
+    -- out of a number it is seeing for the first time.
+    last_games_played INTEGER,
+    -- The parameter version the rules last ran with, kept here so a
+    -- money-in open stamps the same version the cycle rules use.
+    -- `record_movement` is called from the money paths, which hold no
+    -- SessionParams of their own.
+    params_version INTEGER,
+    updated_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS segment_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     segment_seq INTEGER NOT NULL,
@@ -587,6 +631,9 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
                  "VALUES (1, 1)")
     conn.execute("INSERT OR IGNORE INTO segment_state "
                  "(id, segment_seq, games_at_boundary) VALUES (1, 1, NULL)")
+    conn.execute("INSERT OR IGNORE INTO activity_state "
+                 "(id, last_games_played, params_version) "
+                 "VALUES (1, NULL, NULL)")
     if rte_enabled:
         # Arm them, and only from NULL: a restart must not reset totals
         # that have been accumulating. The undrained state table is what
@@ -802,9 +849,16 @@ class SessionParams:
     # records which rule fired -- the precedence is configuration, not a
     # guess compiled in. Raised with the operator.
     parked_timer_s: float = 3600.0
-    # S-17/S-16. Credits below which an "open" is not worth a session.
-    # Zero means any credit at all opens one, which is S-16 as written.
-    open_threshold_credits: int = 0
+    # THERE IS NO OPEN THRESHOLD, and its removal is deliberate.
+    # `open_threshold_credits` lived here until 2026-12-02 and was read in
+    # exactly one place: the open rule that caused the reopen loop. The
+    # operator's rule has no credit term in it at all -- a session opens
+    # on money in or on a game played -- so a threshold has nothing to
+    # gate, and a parameter that nothing reads is a missing rule waiting
+    # to be mistaken for an implemented one. That lesson is already paid
+    # for in this file: `timer_out_s` sat unread while S-02's main case
+    # was simply not implemented. Flagged to the operator rather than
+    # dropped silently, in case the spec means it to gate something else.
     version: int = 0
 
 
@@ -953,8 +1007,9 @@ def note_card(conn: sqlite3.Connection, *, snap: Snapshot, occurred_at: str,
     live = read_live(conn)
     if not live.open:
         # S-10: a card event does not itself open a session. A session
-        # opens on credit (S-16). A card in an idle machine is a card in
-        # an idle machine.
+        # opens on money in or on a game played (S-16), never on a card
+        # and never on standing credit. A card in an idle machine is a
+        # card in an idle machine.
         return None
     event_id = write_session_event(
         conn, session_seq=live.session_seq,
@@ -1019,7 +1074,8 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     governed by the same card-absent rules... as any carded session with
     the card out":
 
-      S-16  open on first credit
+      S-16  open on a game played, or on money in (the latter from
+            `record_movement`). NEVER on standing credit
       S-01  credit reaches zero -> close
       S-02  Timer_Out / Timer_Out_High, chosen by Threshold_Out
       S-12  parked machine: credit sitting unplayed -> close anyway
@@ -1046,6 +1102,27 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     live = read_live(conn)
     did: list[str] = []
 
+    # THE ACTIVITY BASELINE. Taken before any rule runs and recorded on
+    # EVERY cycle, including the ones that return early below -- a
+    # baseline that skipped a cycle would read the skipped movement as new
+    # on the following one, which is the reopen loop wearing another hat.
+    #
+    # STRICTLY GREATER, so a meter that went DOWN (a RAM clear) is not
+    # movement; it just becomes the new baseline. NULL baseline is not
+    # movement either: a gateway starting up beside a machine mid-play
+    # sees that number for the first time and must not invent a session
+    # out of it.
+    games_before, _ = read_activity(conn)
+    raw_games = snap.values.get(GAMES_PLAYED_COLUMN)
+    games_now = None if raw_games is None else int(raw_games)
+    games_moved = (games_before is not None and games_now is not None
+                   and games_now > games_before)
+    # An unavailable snapshot keeps the OLD baseline rather than blanking
+    # it, so the games played while C-7 was unanswerable are still caught
+    # by the first reading that comes back.
+    write_activity(conn, games=games_before if games_now is None else games_now,
+                   params_version=params.version, now=now)
+
     # Gap seconds accumulate on the working row whether or not anything
     # else happens, so the close row can freeze a true total.
     if live.open and gap_seconds:
@@ -1071,14 +1148,35 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
         # No credit reading this cycle. Not a reason to close anything:
         # S-10 again. The timers run on monotonic time and will fire on a
         # later cycle if the machine really is idle.
+        #
+        # AND IT IS DELIBERATELY BEFORE THE OPEN RULE, which was an
+        # accident of ordering until it was looked at on 2026-12-02 and
+        # kept on purpose. EVERY rule that CLOSES a session reads the
+        # credit gauge -- S-01 at zero, and S-02's choice between
+        # Timer_Out and Timer_Out_High by Threshold_Out -- so a gateway
+        # with no gauge could open sessions and never close one. An
+        # unbounded open session is a record that is wrong rather than
+        # absent, and the operator's rule on that is settled: *"i prefer
+        # false refusal than falsely accepting an outcome unknown"*. So
+        # with no gauge the rules refuse to open what they could not
+        # close, and the poller says so loudly at startup.
         return did
 
     if not live.open:
-        if credit > params.open_threshold_credits:
+        # S-16, AS THE OPERATOR STATED IT -- and the fix for the reopen
+        # loop. A session opens on a game being PLAYED, or (in
+        # `record_movement`) on money arriving. **Never on credit
+        # standing on the machine**, which is what the previous
+        # `credit > open_threshold_credits` did: after S-12 closed a
+        # parked machine the credit was still there, so the next cycle
+        # opened another session, and another, for as long as the credit
+        # sat untouched.
+        if games_moved:
             open_session(conn, snap=snap, occurred_at=occurred_at,
-                         credit=credit, params=params, rule="S-16",
+                         credit=credit, params=params, rule="S-16-games",
                          epoch_id=epoch_id, mono=mono, now=now)
-            did.append(f"session opened on first credit ({credit})")
+            did.append(f"session opened on a game being played "
+                       f"(games played {games_now})")
         return did
 
     # RESERVE: idle time does not accumulate. Implemented by moving the
@@ -1093,7 +1191,12 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
         return did + ["idle timers held: the cabinet is out of service by "
                       "the attendant"]
 
-    played = live.last_credit is not None and credit != live.last_credit
+    # Activity for the idle timers. The games-played meter moving is the
+    # operator's own measure of play, and it catches what a credit
+    # comparison misses: a spin whose win returns the credit to the same
+    # number between two cycles is a played game, not an idle machine.
+    played = (games_moved
+              or (live.last_credit is not None and credit != live.last_credit))
     if played:
         live.last_activity_mono = mono
 
@@ -1223,6 +1326,39 @@ def on_cycle(conn: sqlite3.Connection, *, values: dict, now: str,
 # happens on a cashout, and an RTE-derived count cannot be the yardstick
 # that RTE is later checked against.
 GAMES_PLAYED_COLUMN = "c7_games_played"
+
+
+def read_activity(conn: sqlite3.Connection) -> tuple[int | None, int | None]:
+    """(games played as of the last cycle, the params version then).
+
+    Either may be None on a gateway whose first cycle has not run. None is
+    NOT zero: a first reading is a baseline, never movement.
+    """
+    try:
+        row = conn.execute(
+            "SELECT last_games_played, params_version FROM activity_state "
+            "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return None, None
+    if row is None:
+        return None, None
+    return ((None if row[0] is None else int(row[0])),
+            (None if row[1] is None else int(row[1])))
+
+
+def write_activity(conn: sqlite3.Connection, *, games: int | None,
+                   params_version: int | None,
+                   now: str | None = None) -> None:
+    """Record this cycle's baseline. UPDATE, never INSERT OR REPLACE.
+
+    The same lesson as `segment_state`: a whole-row rewrite here would
+    discard whatever else the row carries the day another column is added
+    to it, and this row's whole purpose is to survive.
+    """
+    conn.execute(
+        "UPDATE activity_state SET last_games_played = ?, "
+        "params_version = ?, updated_at = ? WHERE id = 1",
+        (games, params_version, now or utc_now()))
 
 
 def read_segment(conn: sqlite3.Connection) -> tuple[int, int | None]:
@@ -1644,6 +1780,33 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
         else:
             snap = snapshot_from_current(conn)
         live = read_live(conn)
+        # THE SECOND OPEN TRIGGER (S-16), and it belongs here rather than
+        # in `evaluate` because this is where the gateway learns that
+        # money arrived. The operator, 2026-12-02: a session opens on a
+        # money-in row with none open, or on the games-played meter
+        # moving. Opened BEFORE the money row is written so the money
+        # lands inside the session it paid for, in the segment that
+        # session starts with -- a row written first and attributed after
+        # would carry session_seq NULL for ever, because it can never be
+        # updated.
+        #
+        # A `recovered` row is excluded: it is a record read back from the
+        # machine's history after a gateway was REPLACED, so its money
+        # moved while a previous unit was live. Opening a session now from
+        # a ticket printed last week would be a fiction. (It is a
+        # ticket_out in practice and so not a money-in at all; the
+        # exclusion is here to stay true if that ever changes.) A
+        # `meter_delta` row IS eligible: the money really did arrive and
+        # the event was simply never seen, which is the one case the net
+        # exists to catch.
+        if (not live.open and movement in MONEY_IN_MOVEMENTS
+                and origin != ORIGIN_RECOVERED):
+            _games, version = read_activity(conn)
+            live = open_session(
+                conn, snap=snap, occurred_at=occurred_at,
+                credit=live.last_credit,
+                params=SessionParams(version=version or 0),
+                rule="S-16-money-in", epoch_id=epoch_id, now=now)
         # A SAVEPOINT, and it is not ceremony. write_money_event ADVANCES
         # THE SEGMENT before it inserts, so without this a duplicate
         # rejected by the UNIQUE index would leave the segment advanced --
