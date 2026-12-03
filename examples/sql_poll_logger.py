@@ -1741,6 +1741,18 @@ CREATE TABLE IF NOT EXISTS machine_events (
     -- NULL under ordinary polling, where an exception is a bare code with
     -- no payload at all -- which is the whole reason RTE exists.
     rte_fields TEXT,
+    -- WHICH CABINET. `assign-range` cuts a hand-cut range at an event's
+    -- time and then looks for a meter reading before it, both by time
+    -- today (the other agent, 2026-12-06), so an event from the previous
+    -- cabinet can anchor this one's range. A gateway keeps its database
+    -- when it is moved between machines.
+    --
+    -- NULL when the poller has not resolved its epoch yet -- the first
+    -- cycle of a run reads identity before it polls, but an exception
+    -- drained by a heartbeat can reach here with `state` unset. NULL
+    -- means "unknown", which every reader on both sides treats as an
+    -- absence rather than as evidence of a change.
+    epoch_id INTEGER,
     synced_at TEXT
 );
 
@@ -2128,6 +2140,15 @@ CREATE TABLE IF NOT EXISTS stream_gaps (
     this_coin_in INTEGER,
     this_wager INTEGER,
     unexplained_credits INTEGER NOT NULL,
+    -- WHICH CABINET. The other agent's reader places each of these inside
+    -- a segment BY TIME to flag it (§12.9), so without this a gap from
+    -- one cabinet can flag the next one's segment. A gateway keeps its
+    -- database when it is moved, and the epoch is where that boundary is
+    -- recorded. Their note on `epoch_for` is why the row says it rather
+    -- than the server inferring it: the walk over `started_at` is the
+    -- only route without this column, and a gateway whose clock stepped
+    -- backwards wrote its epochs out of order -- which they have seen.
+    epoch_id INTEGER,
     synced_at TEXT
 );
 
@@ -3904,7 +3925,13 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # the new one's balance. Nothing else about the table changes, and
     # ALTER TABLE ADD COLUMN is metadata only -- measured at 1.5 ms and 0
     # bytes against a 400,000-row table, which matters on a 2 GB card.
-    for table in ("meters_current", "meters_history", "credit_samples"):
+    # `stream_gaps` and `machine_events` joined on 2026-12-06, and those two
+    # before the other ten because they are the ones the other agent's
+    # reader actually places BY TIME: a gap flagging a segment (§12.9) and
+    # `assign-range` anchoring a hand-cut range to an event. The rest of
+    # their list is read through the ledger rows instead, or not at all.
+    for table in ("meters_current", "meters_history", "credit_samples",
+                  "stream_gaps", "machine_events"):
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if columns and "epoch_id" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN epoch_id INTEGER")
@@ -3916,8 +3943,8 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
         # "never sent" -- correct, because they never were, and the drain
         # will pick them up on its first pass rather than skipping history
         # that predates the column.
-        if (table != "credit_samples" and columns
-                and "synced_at" not in columns):
+        if (table not in ("credit_samples", "stream_gaps", "machine_events")
+                and columns and "synced_at" not in columns):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN synced_at TEXT")
             print(f"migrated: added synced_at to {table} "
                   "(existing rows keep NULL -- they have never been sent)")
@@ -7174,8 +7201,10 @@ def _check_stream_continuity(conn: sqlite3.Connection, now: str,
     state.stream_credits_lost += unexplained
     conn.execute(
         "INSERT INTO stream_gaps (detected_at, previous_at, previous_coin_in, "
-        "this_coin_in, this_wager, unexplained_credits) VALUES (?,?,?,?,?,?)",
-        (now, previous_at, previous, coin_in, wager, unexplained))
+        "this_coin_in, this_wager, unexplained_credits, epoch_id) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (now, previous_at, previous, coin_in, wager, unexplained,
+         state.epoch_id))
     _safe_commit(conn, now)
     # SPINS, NOT CREDITS. The operator, 2026-11-09: "I would like to know
     # how many spins were undetected." A credit figure is the money, which
@@ -7372,11 +7401,28 @@ def _dispatch_exception(
                         # costs the row and nothing else, the same rule
                         # every other ledger call site follows.
                         pass
+        # THE EPOCH FROM `state` WHERE THERE IS ONE, which is the value the
+        # meter rows of this cycle carry, so an event and the meters around
+        # it agree. `state` is optional on this function (a heartbeat can
+        # dispatch an exception without it), and then the epoch is looked
+        # up from the database rather than left blank -- the same source
+        # `current_epoch` reads.
+        if state is not None:
+            event_epoch = state.epoch_id
+        else:
+            # The import is HERE and not above because the module-level
+            # name is bound only inside the guarded blocks further up this
+            # function: reaching for it at this level raised NameError on
+            # exactly the path this branch exists for (`state` unset),
+            # which is the heartbeat's. sys.modules makes the repeat free.
+            import play_sessions as _ps
+            event_epoch = _ps.current_epoch(conn)
         cur = conn.execute(
             "INSERT INTO machine_events (occurred_at, exception_code, description, "
-            "source, rte_fields) VALUES (?, ?, ?, ?, ?)",
+            "source, rte_fields, epoch_id) VALUES (?, ?, ?, ?, ?, ?)",
             (now, int(exception_code), describe_exception(int(exception_code)), source,
-             json.dumps(fields, sort_keys=True) if fields else None),
+             json.dumps(fields, sort_keys=True) if fields else None,
+             event_epoch),
         )
         # ACCUMULATE THE RTE WAGER AND WIN, if sessions are on. Operator,
         # 2026-12-02: "Let's accumulate RTE wager and win into the
