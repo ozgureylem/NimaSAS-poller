@@ -8502,6 +8502,34 @@ def crosscheck_single_against_c7(values: dict, previous: dict | None
         was = previous.get(single)
         if was is None or not isinstance(was, (int, float)):
             continue
+
+        # A WRAP MUST NOT BE READ AS MOVEMENT, and this check used to do
+        # exactly that. Found 2026-12-03, from the other agent's rollover
+        # question (HANDOVER §46 Q2), and it failed in BOTH directions:
+        #
+        #   different widths -> A FALSE DISAGREEMENT. The fixed-width poll
+        #     wraps at its own modulus while C-7's self-declared one may
+        #     not, so abs(a - b) jumps to about 10**8 against a tiny
+        #     `moved` and two truthful readings are reported as disagreeing.
+        #
+        #   the same width -> A BLIND TOLERANCE, which is the worse one
+        #     because it is silent. `moved` becomes about 10**8 itself, so
+        #     the allowance swells to the meter's whole range and EVERY
+        #     real disagreement on that meter passes unnoticed for that
+        #     cycle. A decoding error on the cycle of a wrap would have
+        #     been waved straight through.
+        #
+        # ABSTAINING NEEDS NO WIDTH, which is why it is done here and not
+        # waited on. A cumulative meter never goes down, so `a < was` is a
+        # wrap, a RAM clear or a cabinet swap -- and in all three the
+        # previous reading is no basis for an allowance. The decrease
+        # detector and `looks_cleared` own those events; this check's job
+        # is only to not invent an answer about them. It is the operator's
+        # own ruling applied one function down: *"blind to the correction,
+        # aware of the rollover"*.
+        if a < was:
+            continue
+
         moved = abs(a - was)
         if abs(a - b) > moved:
             found.append((single, a, b, moved))
