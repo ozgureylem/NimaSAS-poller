@@ -29,9 +29,20 @@ do. The name reaches the switch at the next lease renewal.
 
 AND IT WILL NOT SHOW ON A STATICALLY ADDRESSED BOX AT ALL, because a
 static box sends no DHCP request and so volunteers no name (DHCP option
-12). That is the operator's lab setup of 2026-12-06. For the switch view
-itself the answer is the server pushing a UniFi alias per MAC, which is
-`gateway/` work and not this program's job.
+12). That is the operator's lab setup of 2026-12-06.
+
+ON A DHCP BOX IT ASKS FOR A RENEWAL, so the switch page does not wait.
+He has decided every gateway will be on DHCP with a reservation per MAC
+and wants UniFi to show the hostnames. A client sends its name only when
+it asks for or renews a lease, so without this the port list shows the
+OLD name for up to half the lease -- twelve hours on a 24-hour lease.
+
+**A RENEWAL, NEVER A RELEASE, AND NEVER A RESTART.** A renewal is one
+DHCPREQUEST for the lease this box already holds: if the server does not
+answer, the box keeps the address until expiry and nothing is
+interrupted. A release (`dhclient -r`) or a networking restart would
+drop the link on a live cabinet to refresh a LABEL, which is the trade
+this whole feature refuses to make. See `renew_lease`.
 """
 from __future__ import annotations
 
@@ -96,6 +107,73 @@ def validate(name: str, request: dict) -> str | None:
     return name
 
 
+def default_route_interface() -> str | None:
+    """The interface carrying the default route, read from /proc.
+
+    No subprocess and no guess: the name is needed because `networkctl
+    renew` takes one. None when there is no default route, in which case
+    there is nothing to renew either.
+    """
+    try:
+        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+            parts = line.split()
+            # destination 00000000 is the default route
+            if len(parts) > 1 and parts[1] == "00000000":
+                return parts[0]
+    except OSError:
+        pass
+    return None
+
+
+def renew_lease(iface: str | None) -> str:
+    """Ask the DHCP client to renew, so the new hostname is announced now.
+
+    RETURNS A SENTENCE SAYING WHAT HAPPENED, always -- this is
+    best-effort decoration on a rename that has already succeeded, and it
+    never raises.
+
+    **ONLY THE CLIENTS WHOSE RENEWAL IS PROVABLY RELEASE-FREE.** The image
+    this runs on has never had its DHCP client written down -- the other
+    agent raised that on 2026-12-06 and a grep of the repository confirms
+    it -- so rather than guess at a command, this handles the two that
+    cannot drop a lease and says so for anything else:
+
+        systemd-networkd   `networkctl renew <iface>`: a renewal, and
+                           nothing else.
+        dhcpcd             `dhcpcd -n <iface>`: -n is REBIND. It does not
+                           release.
+
+    NOT dhclient and NOT NetworkManager, deliberately. `dhclient` without
+    `-r` still re-runs discovery and can reconfigure the interface, and
+    `nmcli con up` bounces the connection. Both risk the link, and the
+    worst case of doing nothing is a stale name on a switch page for half
+    a lease. COMMANDS §29 is the one command that settles which client
+    the image actually runs; until that is known this stays conservative.
+    """
+    if not iface:
+        return "no default route, so there is no lease to renew"
+    try:
+        networkd = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "systemd-networkd"],
+            timeout=10)
+        if networkd.returncode == 0:
+            subprocess.run(["networkctl", "renew", iface], check=True,
+                           timeout=15)
+            return f"asked systemd-networkd to renew {iface}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        if Path("/sbin/dhcpcd").exists() or Path("/usr/sbin/dhcpcd").exists():
+            # -n REBINDS. It is not -k (stop) and not a release.
+            subprocess.run(["dhcpcd", "-n", iface], check=True, timeout=15)
+            return f"asked dhcpcd to rebind {iface}"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ("no renewal: this image's DHCP client is not one whose renewal "
+            "is known to be release-free, so the switch page shows the new "
+            "name at the next lease renewal instead (COMMANDS §29)")
+
+
 def main() -> int:
     if not REQUEST.exists():
         return 0                      # the .path unit raced us; nothing to do
@@ -127,10 +205,10 @@ def main() -> int:
     except (OSError, subprocess.CalledProcessError) as e:
         print(f"FAILED to set the hostname to {name}: {e}", file=sys.stderr)
         return 1
+    renewed = renew_lease(default_route_interface())
     print(f"hostname {live} -> {name} "
           f"(asset {request.get('asset_number')}); no reboot needed. "
-          "The switch page shows it at the next DHCP lease renewal, and "
-          "not at all while this box is statically addressed.")
+          f"{renewed}.")
     return 0
 
 
