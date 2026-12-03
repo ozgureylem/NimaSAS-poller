@@ -1690,7 +1690,25 @@ CREATE TABLE IF NOT EXISTS machine_epochs (
     asset_number INTEGER,
     sas_version TEXT,
     detail TEXT,
-    acknowledged_at TEXT           -- set by the CMS, never by the gateway
+    acknowledged_at TEXT,          -- set by the CMS, never by the gateway
+    -- WHEN THIS ROW'S NAME WAS LAST CONFIRMED BY A READ, not when the row
+    -- was written. The other agent's finding, 2026-12-03, and the operator
+    -- authorised the field on both sides the same day.
+    --
+    -- identity_changed() compares only fields BOTH readings carry, so a
+    -- cabinet that answers meter polls and gives NO serial and NO asset
+    -- produces "no change": the open epoch goes on claiming the PREVIOUS
+    -- cabinet, with live meters under it. looks_cleared() does not catch
+    -- that (meters differ, they do not go to zero) and the meter-decrease
+    -- check only arms a history burst. A host that addresses a cabinet by
+    -- its ASSET NUMBER then resolves it to the gateway that has LEFT that
+    -- asset, because it is the only one claiming it -- which puts an AFT
+    -- credit transfer on the wrong cabinet, and can expel a swap pair.
+    --
+    -- So the claim carries its own age. A name not re-read since the last
+    -- boot or link recovery is NOT a claim, and the server is free to
+    -- refuse to act on it. NULL means never confirmed.
+    identity_read_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_machine_epochs_unack
@@ -2027,6 +2045,14 @@ CREATE TABLE IF NOT EXISTS ticket_out_history (
     expiration TEXT,
     pool_id INTEGER,
     synced_at TEXT,
+    -- STAMPED AT FIRST SIGHT AND NEVER RESTAMPED, which his lab test
+    -- settled on 2026-12-03: tickets printed while the old gateway was off
+    -- the network reached the server through the NEW gateway about 20 s
+    -- after its interrogation, showed Open, and were redeemed. The 0x4D
+    -- buffer lives in the CABINET, so a row first read after a swap was
+    -- printed by the cabinet the gateway is on now. `INSERT OR IGNORE`
+    -- gives "never restamped" for nothing: a row already held is skipped.
+    epoch_id INTEGER,
     UNIQUE(validation_number, ticket_date, ticket_time)
 );
 
@@ -2041,7 +2067,8 @@ CREATE TABLE IF NOT EXISTS ticket_in_events (
     -- decision is not recoverable from the meters afterwards, because a
     -- denied ticket moves nothing at all.
     authority_decision TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 
 CREATE TABLE IF NOT EXISTS ticket_in_completions (
@@ -2051,7 +2078,8 @@ CREATE TABLE IF NOT EXISTS ticket_in_completions (
     amount_cents INTEGER,
     parsing_code INTEGER,
     validation_data_hex TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 
 -- The most recent reading that actually ran the Table C-7 sweep.
@@ -2106,7 +2134,8 @@ CREATE TABLE IF NOT EXISTS aft_transfer_completions (
     transaction_time TEXT,
     asset_number INTEGER,
     note TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 
 CREATE TABLE IF NOT EXISTS handpay_queue (
@@ -2118,7 +2147,20 @@ CREATE TABLE IF NOT EXISTS handpay_queue (
     partial_pay INTEGER,
     reset_id INTEGER,
     all_zeros INTEGER NOT NULL,
-    synced_at TEXT
+    synced_at TEXT,
+    -- WHICH CABINET THIS ROW CAME FROM. His rule, 2026-12-03: "all tables
+    -- should have the same current epoch numbers written into every raw
+    -- that's being written", and on being shown that five money tables had
+    -- no column at all: "yes my rule should still be applied to those
+    -- tables, because it replaces a guess with a recorded fact."
+    --
+    -- The guess it replaces is the SERVER's. Until now these rows reached
+    -- `ingest` with no epoch and were placed BY TIME, from captured_at
+    -- against the epochs the gateway had reported -- wrong for any row
+    -- captured between a cable moving and the new epoch opening. Resolved
+    -- here from machine_epochs at the moment of the insert, so the row
+    -- carries the fact instead.
+    epoch_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS stream_gaps (
@@ -2190,7 +2232,11 @@ CREATE TABLE IF NOT EXISTS validation_pool (
     -- one top-up shares a timestamp to the second -- so ordering by it
     -- alone falls through to validation_number, i.e. numeric order, the one
     -- order §11.2 forbids. Spec change 2026-11-12, rule 3.
-    issue_seq INTEGER
+    issue_seq INTEGER,
+    -- WHICH CABINET'S GATEWAY MINTED THIS NUMBER. A pool travels with the
+    -- gateway, not the cabinet, so this says where it was issued and never
+    -- where it was spent.
+    epoch_id INTEGER
 );
 
 -- THE INBOUND COMMAND CHANNEL. Every other table in this schema is
@@ -3752,12 +3798,119 @@ def open_epoch(conn, now: str, reason: str, identity: dict, detail: str) -> int:
     """Close the open epoch, start a new one, return its id."""
     conn.execute(
         "UPDATE machine_epochs SET ended_at = ? WHERE ended_at IS NULL", (now,))
+    # THE NAME IS ONLY FRESH IF THERE IS A NAME. An epoch that opens with
+    # both fields blank has confirmed nothing, so identity_read_at stays
+    # NULL rather than recording the moment we failed to learn anything --
+    # which is the whole point of the column.
+    named = any(identity.get(f) is not None
+                for f in ("serial_number", "asset_number"))
     cursor = conn.execute(
         "INSERT INTO machine_epochs (started_at, reason, serial_number, "
-        "asset_number, sas_version, detail) VALUES (?, ?, ?, ?, ?, ?)",
+        "asset_number, sas_version, detail, identity_read_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (now, reason, identity.get("serial_number"), identity.get("asset_number"),
-         identity.get("sas_version"), detail))
+         identity.get("sas_version"), detail, now if named else None))
     return int(cursor.lastrowid)
+
+
+def current_epoch_id(conn: sqlite3.Connection) -> int | None:
+    """The epoch open RIGHT NOW, from the table rather than from `state`.
+
+    HIS RULE, 2026-12-03, relayed through the other agent and overruling a
+    convention this author argued for the same day:
+
+        "All tables should have the same current epoch numbers written into
+         every raw that's being written. But this is also a new rule, old
+         data might have them missing, some even don't have the column for
+         the epoch."
+
+    `state.epoch_id` is None until the run resolves its epoch, which is why
+    42 of 46 interrogations in the lab record carry no epoch and all 41
+    `first_connect` rows are among them. §43 argued the NULL was correct,
+    because stamping the open epoch on the interrogation that DISCOVERS a
+    machine change would label it with the epoch it is about to end.
+
+    **He asked for the current epoch, and that reading is defensible on its
+    own terms:** the row records something that happened WHILE that epoch
+    was open, `machine_epochs` carries the change itself, and since
+    2026-12-03 `identity_read_at` records separately whether the name was
+    confirmed -- which is what the §43 objection was really about. So the
+    stamp no longer has to carry the weight of asserting continuity.
+
+    Same mechanism as `play_sessions.current_epoch`: the row with no
+    `ended_at`. None only when no epoch exists at all, which is his own
+    "old data might have them missing".
+    """
+    try:
+        row = conn.execute(
+            "SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else int(row[0])
+
+
+def confirm_identity_read(conn: sqlite3.Connection, now: str,
+                          identity: dict) -> bool:
+    """Stamp the open epoch's name as RE-READ, if this read confirms it.
+
+    Called only where a read actually named the cabinet. A read that named
+    nothing must never refresh the claim -- that is the case the column
+    exists for, and refreshing on a blank read would make a stale claim
+    look fresh for ever.
+
+    The read also has to AGREE. A contradicting read is a machine change
+    and `maintain_epoch` opens an epoch for it; refreshing the old row's
+    freshness on the way past would date a name that is about to be
+    replaced.
+    """
+    named = any(identity.get(f) is not None
+                for f in ("serial_number", "asset_number"))
+    if not named:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT id, serial_number, asset_number FROM machine_epochs "
+            "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return False
+    epoch_id, serial, asset = row
+    read_serial = usable_serial(identity)
+    read_asset = usable_asset(identity)
+    if serial is not None and read_serial is not None and serial != read_serial:
+        return False
+    if asset is not None and read_asset is not None and int(asset) != read_asset:
+        return False
+    try:
+        conn.execute(
+            "UPDATE machine_epochs SET identity_read_at = ? WHERE id = ?",
+            (now, epoch_id))
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def identity_claim(conn: sqlite3.Connection) -> dict | None:
+    """The open epoch's name and HOW OLD that name is. One read, for the
+    server client.
+
+    `stale` is the answer the caller usually wants: the name has not been
+    confirmed since this run began, so nothing may be routed on it.
+    """
+    try:
+        row = conn.execute(
+            "SELECT id, serial_number, asset_number, started_at, "
+            "identity_read_at FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {"epoch_id": row[0], "serial_number": row[1],
+            "asset_number": row[2], "epoch_started_at": row[3],
+            "identity_read_at": row[4], "stale": row[4] is None}
 
 
 
@@ -3962,6 +4115,43 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # and the INSERT naming these columns would fail on every
     # interrogation. Existing rows keep NULL, which reads as "never
     # asked" -- exactly true, because nothing asked before today.
+    # THE IDENTITY CLAIM'S AGE, added 2026-12-03 on the operator's
+    # authorisation after the other agent found that a gateway moved onto a
+    # cabinet which gives no serial and no asset goes on claiming the
+    # previous one. Existing rows keep NULL, which reads as "never
+    # confirmed" -- and that is the honest answer for a row written before
+    # anything recorded the read, not a reason to backfill a freshness we
+    # cannot vouch for. A running gateway re-stamps it on its next
+    # successful identity read, which is at most IDENTITY_CHECK_CYCLES away
+    # and immediately on the first cycle of a run.
+    # THE SIX MONEY AND TICKET TABLES, 2026-12-03, on his ruling: "yes my
+    # rule should still be applied to those tables, because it replaces a
+    # guess with a recorded fact." Existing rows keep NULL, and NULL is not
+    # a gap to be filled later -- the server places such a row by time, as
+    # it always has, and only a row written from here on carries the fact.
+    # ALTER TABLE ADD COLUMN is metadata only, which is what makes this
+    # affordable on a 2 GB card against a soak database that is days long.
+    for table in ("handpay_queue", "ticket_in_events",
+                  "ticket_in_completions", "aft_transfer_completions",
+                  "validation_pool", "ticket_out_history"):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if columns and "epoch_id" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN epoch_id INTEGER")
+            print(f"migrated: added epoch_id to {table} "
+                  "(existing rows keep NULL -- which cabinet wrote them is "
+                  "genuinely unknown, and the server still places those by "
+                  "time)")
+
+    columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(machine_epochs)")}
+    if columns and "identity_read_at" not in columns:
+        conn.execute(
+            "ALTER TABLE machine_epochs ADD COLUMN identity_read_at TEXT")
+        print("migrated: added identity_read_at to machine_epochs "
+              "(existing rows keep NULL -- the name was never confirmed by "
+              "a recorded read, so the server must treat it as no claim "
+              "until the next read)")
+
     columns = {row[1] for row in conn.execute(
         "PRAGMA table_info(interrogations)")}
     for column, kind in (("accounting_denomination", "INTEGER"),
@@ -4339,6 +4529,25 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
                           f"{FORCE_IDENTITY_MAX_ATTEMPTS} cycles after the "
                           "link came back. Whatever is on this cable is "
                           "being logged under the open epoch.")
+                    # AND THE NAME IS NOW A STALE CLAIM, SAID OUT LOUD.
+                    #
+                    # Nothing here is cleared: the epoch keeps its serial
+                    # and asset, because they are still the best guess and
+                    # erasing them would lose the commissioning path
+                    # learn_identity exists for. What does NOT happen is
+                    # the refresh -- identity_read_at keeps the moment the
+                    # name was last actually confirmed, so the server can
+                    # see that this claim predates the link recovery and
+                    # refuse to route an AFT push on it.
+                    claim = identity_claim(conn)
+                    if claim is not None:
+                        print(f"[{now}] the open epoch still claims serial "
+                              f"{claim['serial_number']}, asset "
+                              f"{claim['asset_number']}, last CONFIRMED "
+                              f"{claim['identity_read_at'] or 'never'}. "
+                              "That claim is now older than the link "
+                              "recovery, so the server should treat it as "
+                              "no claim rather than route anything on it.")
                 else:
                     # SAY THAT IT RAN, AND WHAT IT FOUND.
                     #
@@ -4374,6 +4583,12 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
             print(f"[{now}] epoch {state.epoch_id} learned its {gained} "
                   f"(it opened without one). Same cabinet, same epoch -- "
                   f"a name arriving late is not a machine change.")
+        # THE CLAIM'S AGE. Only a read that NAMED the cabinet refreshes it,
+        # and only if it agrees with the open epoch -- see
+        # confirm_identity_read. A blank read leaves the claim stale, which
+        # is exactly the signal the server needs when a gateway has been
+        # moved onto a cabinet that will not say what it is.
+        confirm_identity_read(conn, now, identity)
         changed = identity_changed(state.identity, identity)
         # A READ THAT NAMED NOTHING MUST NOT ERASE WHAT WE KNEW.
         #
@@ -5028,8 +5243,8 @@ def _insert_ticket_out_record(conn: sqlite3.Connection, record: EnhancedValidati
     cur = conn.execute(
         "INSERT OR IGNORE INTO ticket_out_history "
         "(captured_at, buffer_index, validation_type, ticket_date, ticket_time, validation_number, "
-        " amount_cents, ticket_number, validation_system_id, expiration, pool_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " amount_cents, ticket_number, validation_system_id, expiration, pool_id, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             captured_at,
             record.index_number,
@@ -5042,6 +5257,10 @@ def _insert_ticket_out_record(conn: sqlite3.Connection, record: EnhancedValidati
             record.validation_system_id,
             record.expiration,
             record.pool_id,
+            # STAMPED AT FIRST SIGHT ONLY. INSERT OR IGNORE skips a row this
+            # database already holds, so a re-read of the 31-slot buffer
+            # never restamps -- the rule his lab test settled.
+            current_epoch_id(conn),
         ),
     )
     # THE MONEY LEDGER, and ONLY IF THE ROW WAS ACTUALLY
@@ -5185,9 +5404,11 @@ def seed_validation_pool(
         candidate = random_fn(53) % 10**16
         try:
             conn.execute(
-                "INSERT INTO validation_pool (validation_number, validation_system_id, status, issued_at, issue_seq) "
-                "VALUES (?, ?, 'available', ?, ?)",
-                (candidate, validation_system_id, now, base_seq + added + 1),
+                "INSERT INTO validation_pool (validation_number, "
+                "validation_system_id, status, issued_at, issue_seq, epoch_id) "
+                "VALUES (?, ?, 'available', ?, ?, ?)",
+                (candidate, validation_system_id, now, base_seq + added + 1,
+                 current_epoch_id(conn)),
             )
         except sqlite3.IntegrityError:
             continue  # collided with an existing validation_number (primary key) — try another
@@ -5685,10 +5906,12 @@ def _capture_ticket_in(client, conn: sqlite3.Connection, now: str,
                 "will hold it for §15.12's thirty seconds and hand it back.")
         conn.execute(
             "INSERT INTO ticket_in_events (captured_at, amount_cents, parsing_code, "
-            "validation_data_hex, authority_decision) VALUES (?, ?, ?, ?, ?)",
+            "validation_data_hex, authority_decision, epoch_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (now, getattr(ticket, "amount_cents", None),
              getattr(ticket, "parsing_code", None),
-             ticket.validation_data.hex() if ticket is not None else None, note),
+             ticket.validation_data.hex() if ticket is not None else None, note,
+             current_epoch_id(conn)),
         )
         _safe_commit(conn, now)
         print(f"[{now}] {note}")
@@ -5703,9 +5926,10 @@ def _capture_ticket_in(client, conn: sqlite3.Connection, now: str,
 
     conn.execute(
         "INSERT INTO ticket_in_events (captured_at, amount_cents, parsing_code, "
-        "validation_data_hex, authority_decision) VALUES (?, ?, ?, ?, ?)",
+        "validation_data_hex, authority_decision, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
         (now, ticket.amount_cents, ticket.parsing_code,
-         ticket.validation_data.hex(), decision),
+         ticket.validation_data.hex(), decision, current_epoch_id(conn)),
     )
     _safe_commit(conn, now)
     if decision is None:
@@ -6012,13 +6236,14 @@ def _acknowledge_aft_transfer(client, conn: sqlite3.Connection, now: str,
         "INSERT INTO aft_transfer_completions (captured_at, buffer_position, "
         "transfer_status, receipt_status, transfer_type, cashable_amount, "
         "restricted_amount, nonrestricted_amount, transaction_id, "
-        "transaction_date, transaction_time, asset_number, note) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "transaction_date, transaction_time, asset_number, note, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (now, result.transaction_buffer_position, result.transfer_status,
          result.receipt_status, result.transfer_type, result.cashable_amount,
          result.restricted_amount, result.nonrestricted_amount,
          result.transaction_id, result.transaction_date,
-         result.transaction_time, result.asset_number, note))
+         result.transaction_time, result.asset_number, note,
+         current_epoch_id(conn)))
     # THE MONEY LEDGER. Only a SUCCESSFUL completion is money -- an AFT
     # requested is not, and a failed transfer moved nothing. Direction
     # comes from the spec's own bit: §8.3's transfer types with 0x80 set
@@ -6071,9 +6296,11 @@ def _capture_ticket_in_completion(client, conn: sqlite3.Connection, now: str,
         _safe_commit(conn, now)
         return
     conn.execute(
-        "INSERT INTO ticket_in_completions (captured_at, machine_status, amount_cents, parsing_code, validation_data_hex) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (now, result.machine_status, result.amount_cents, result.parsing_code, result.validation_data.hex()),
+        "INSERT INTO ticket_in_completions (captured_at, machine_status, "
+        "amount_cents, parsing_code, validation_data_hex, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (now, result.machine_status, result.amount_cents, result.parsing_code,
+         result.validation_data.hex(), current_epoch_id(conn)),
     )
     # THE MONEY LEDGER. Here rather than at the 0x67 that announced the
     # ticket, because a ticket INSERTED is not money and a ticket
@@ -6362,9 +6589,10 @@ def _capture_handpay(client, conn: sqlite3.Connection, now: str,
                      or info.progressive_group)
     cur = conn.execute(
         "INSERT INTO handpay_queue (captured_at, progressive_group, level, amount, "
-        "partial_pay, reset_id, all_zeros) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "partial_pay, reset_id, all_zeros, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (now, info.progressive_group, info.level, info.amount, info.partial_pay,
-         info.reset_id, int(all_zeros)),
+         info.reset_id, int(all_zeros), current_epoch_id(conn)),
     )
     # THE MONEY LEDGER. Never for an all-zeros read: §7.8.1 reissues 0x51
     # every fifteen seconds until acknowledged, so the same lockup is
@@ -7826,7 +8054,13 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
         "identity_note, enabled_features, accounting_denomination, "
         "machine_max_bet, machine_game_id, machine_paytable_id) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (now, reason, gap_seconds, state.epoch_id,
+        # NOT `state.epoch_id` ALONE -- it is None until the run resolves
+        # its epoch, and a first_connect interrogation always runs before
+        # that. See current_epoch_id for his rule and why §43's convention
+        # gave way to it.
+        (now, reason, gap_seconds,
+         state.epoch_id if state.epoch_id is not None
+         else current_epoch_id(conn),
          identity.get("serial_number"), identity.get("asset_number"),
          identity.get("sas_version"),
          1 if (changed and changed[0] == "machine_changed") else 0,
