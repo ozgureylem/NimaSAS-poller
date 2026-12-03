@@ -3785,6 +3785,43 @@ def open_epoch(conn, now: str, reason: str, identity: dict, detail: str) -> int:
     return int(cursor.lastrowid)
 
 
+def current_epoch_id(conn: sqlite3.Connection) -> int | None:
+    """The epoch open RIGHT NOW, from the table rather than from `state`.
+
+    HIS RULE, 2026-12-03, relayed through the other agent and overruling a
+    convention this author argued for the same day:
+
+        "All tables should have the same current epoch numbers written into
+         every raw that's being written. But this is also a new rule, old
+         data might have them missing, some even don't have the column for
+         the epoch."
+
+    `state.epoch_id` is None until the run resolves its epoch, which is why
+    42 of 46 interrogations in the lab record carry no epoch and all 41
+    `first_connect` rows are among them. §43 argued the NULL was correct,
+    because stamping the open epoch on the interrogation that DISCOVERS a
+    machine change would label it with the epoch it is about to end.
+
+    **He asked for the current epoch, and that reading is defensible on its
+    own terms:** the row records something that happened WHILE that epoch
+    was open, `machine_epochs` carries the change itself, and since
+    2026-12-03 `identity_read_at` records separately whether the name was
+    confirmed -- which is what the §43 objection was really about. So the
+    stamp no longer has to carry the weight of asserting continuity.
+
+    Same mechanism as `play_sessions.current_epoch`: the row with no
+    `ended_at`. None only when no epoch exists at all, which is his own
+    "old data might have them missing".
+    """
+    try:
+        row = conn.execute(
+            "SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else int(row[0])
+
+
 def confirm_identity_read(conn: sqlite3.Connection, now: str,
                           identity: dict) -> bool:
     """Stamp the open epoch's name as RE-READ, if this read confirms it.
@@ -7958,7 +7995,13 @@ def interrogate(client, conn: sqlite3.Connection, state: "PollState", now: str,
         "identity_note, enabled_features, accounting_denomination, "
         "machine_max_bet, machine_game_id, machine_paytable_id) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (now, reason, gap_seconds, state.epoch_id,
+        # NOT `state.epoch_id` ALONE -- it is None until the run resolves
+        # its epoch, and a first_connect interrogation always runs before
+        # that. See current_epoch_id for his rule and why §43's convention
+        # gave way to it.
+        (now, reason, gap_seconds,
+         state.epoch_id if state.epoch_id is not None
+         else current_epoch_id(conn),
          identity.get("serial_number"), identity.get("asset_number"),
          identity.get("sas_version"),
          1 if (changed and changed[0] == "machine_changed") else 0,
