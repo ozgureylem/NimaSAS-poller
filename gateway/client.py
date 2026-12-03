@@ -736,6 +736,30 @@ def sas_link_status(conn: sqlite3.Connection) -> dict | None:
     }
 
 
+def identity_freshness(conn: sqlite3.Connection) -> dict:
+    """When the open epoch's name was last confirmed by a read that named
+    the cabinet, and when this poller run began.
+
+    `read_at` is null when the name has never been confirmed, and on a
+    database from before the column existed. Null is reported as null:
+    the server reads it as "no claim", which is the safe reading.
+    """
+    row = None
+    try:
+        row = conn.execute(
+            "SELECT id, identity_read_at FROM machine_epochs "
+            "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        pass
+    return {
+        "epoch_id": row[0] if row else None,
+        "read_at": row[1] if row else None,
+        "poller_started_at": _optional(
+            conn, "SELECT at FROM poller_lifecycle WHERE event = 'started' "
+                  "ORDER BY id DESC LIMIT 1"),
+    }
+
+
 # The systemd unit whose timer maintains THIS gateway's database. A floor
 # unit has one; the lab box has two databases and therefore two units, which
 # is why this is a flag rather than a constant. The maintenance PARAMETERS
@@ -900,6 +924,12 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
         # the serial and asset number the poller read off the wire. null
         # until the poller has identified one -- never a guess.
         "machine": machine.current(machine.read_epochs(conn)),
+        # WHEN THAT NAME WAS LAST READ OFF THE CABINET. The open epoch
+        # keeps its serial and asset when the poller is moved onto a
+        # cabinet that gives neither, so the name alone can be the
+        # previous cabinet's. The server decides what a stale name is
+        # worth; this only reports the three times it needs.
+        "identity": identity_freshness(conn),
     }
 
 
