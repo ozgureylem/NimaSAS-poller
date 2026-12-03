@@ -49,6 +49,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from saspy.constants import HOSTNAME_PREFIX, gateway_hostname  # noqa: E402
 
 REQUEST = Path("/var/lib/nimasas/poller/hostname/request.json")
+GATEWAY_DB = Path("/var/lib/nimasas/poller/gateway.sqlite3")
+
+# How recent a ticket insert has to be to count as still in flight. Two
+# minutes: §15.7 gives the host 10 s to answer a validation request, and a
+# machine that has heard nothing gives the ticket back long before this --
+# so anything older is finished, however it finished.
+IN_FLIGHT_SECONDS = 120
 
 # A DNS label: letters, digits and hyphens, not starting or ending with a
 # hyphen, 63 characters at most. The same expression commission_machine.py
@@ -125,6 +133,62 @@ def default_route_interface() -> str | None:
     return None
 
 
+def money_in_flight() -> str | None:
+    """A reason not to touch the network, or None.
+
+    **WHY A RELEASE NEEDS THIS AND A RENEWAL DOES NOT.** The operator
+    accepted the cost of a release, 2026-12-06: *"we're talking about
+    seconds of disconnection; customers are used to retry pushing a
+    rejected ticket (also bill). By the time second attempt arrives,
+    network connection will already be established."* That is right, and
+    it covers a ticket that is REFUSED -- the customer pushes it again.
+
+    **It does not cover a ticket whose outcome is UNKNOWN.** If the link
+    drops between the gateway asking the server to authorise an insert and
+    the answer coming back, nobody knows whether that ticket was redeemed.
+    A refused ticket is retryable; an unknown one is a dispute. His own
+    standing rule is the sharpest statement of why that distinction
+    matters: *"i prefer false refusal than falsely accepting an outcome
+    unknown ticket being used on a machine."*
+
+    So the rename always happens -- it is local and instant -- and only
+    the ANNOUNCEMENT waits. The new name then reaches the switch at the
+    next natural lease renewal, which is exactly what happens on a client
+    we cannot renew anyway. **We lose a label refresh rather than risk
+    money.**
+
+    Read-only, and it never raises: no database, an old schema or a locked
+    file all mean "cannot tell", and cannot-tell is treated as in flight.
+    Refusing to announce a hostname costs nothing.
+    """
+    if not GATEWAY_DB.exists():
+        return None             # no poller database here; nothing to risk
+    try:
+        conn = sqlite3.connect(f"file:{GATEWAY_DB}?mode=ro&immutable=0",
+                               uri=True, timeout=5)
+    except sqlite3.Error:
+        return "the poller database could not be read, so nothing is known"
+    try:
+        row = conn.execute(
+            "SELECT e.captured_at FROM ticket_in_events e "
+            "WHERE e.captured_at >= datetime('now', ?) "
+            "  AND NOT EXISTS (SELECT 1 FROM ticket_in_completions c "
+            "                  WHERE c.validation_data_hex = "
+            "                        e.validation_data_hex "
+            "                    AND c.validation_data_hex <> '' "
+            "                    AND c.captured_at >= e.captured_at) "
+            "ORDER BY e.id DESC LIMIT 1",
+            (f"-{IN_FLIGHT_SECONDS} seconds",)).fetchone()
+        if row:
+            return (f"a ticket inserted at {row[0]} has no completion yet, "
+                    "so its outcome would be unknown if the link dropped")
+    except sqlite3.Error as e:
+        return f"the poller database could not be asked ({e})"
+    finally:
+        conn.close()
+    return None
+
+
 def renew_lease(iface: str | None) -> str:
     """Ask the DHCP client to renew, so the new hostname is announced now.
 
@@ -169,9 +233,36 @@ def renew_lease(iface: str | None) -> str:
             return f"asked dhcpcd to rebind {iface}"
     except (OSError, subprocess.SubprocessError):
         pass
-    return ("no renewal: this image's DHCP client is not one whose renewal "
-            "is known to be release-free, so the switch page shows the new "
-            "name at the next lease renewal instead (COMMANDS §29)")
+    # NO RENEWAL IS POSSIBLE, so a RELEASE is the only way to announce the
+    # name now. He accepted that cost on 2026-12-06 -- but not while money
+    # is in the air, which is the one case his "customers just retry"
+    # reasoning does not reach.
+    blocked = money_in_flight()
+    if blocked:
+        return (f"no announcement: {blocked}. The rename stands; the switch "
+                "page shows it at the next lease renewal")
+    try:
+        if Path("/sbin/dhclient").exists() or Path("/usr/sbin/dhclient").exists():
+            # RELEASE then request. The only client here that gets one,
+            # and only because nothing gentler exists for it. dhclient does
+            # NOT drop the carrier, so MAC authentication is not
+            # re-consulted and the switch port keeps its authorised
+            # session -- which is what keeps this to seconds rather than to
+            # however long RADIUS takes.
+            subprocess.run(["dhclient", "-r", iface], check=True, timeout=20)
+            subprocess.run(["dhclient", iface], check=True, timeout=30)
+            return (f"released and re-requested {iface} with dhclient so the "
+                    "name is announced now")
+    except (OSError, subprocess.SubprocessError) as e:
+        return (f"the dhclient release did not complete ({e}); the rename "
+                "stands and the switch page shows it at the next renewal")
+    return ("no announcement: this image's DHCP client is not one this "
+            "program knows how to renew or release safely, so the switch "
+            "page shows the new name at the next lease renewal instead "
+            "(COMMANDS §29). NetworkManager is deliberately not attempted: "
+            "`nmcli` needs a CONNECTION NAME nobody has written down, and "
+            "guessing one on a floor gateway is the mistake this program "
+            "exists to avoid")
 
 
 def main() -> int:
