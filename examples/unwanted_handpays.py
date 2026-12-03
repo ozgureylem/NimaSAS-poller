@@ -309,6 +309,42 @@ def find_unwanted(conn, since=None, until=None,
 # Only the third is an unwanted handpay. The first two are policy working,
 # and a detector that cannot tell them apart will either excuse real faults
 # or report a correctly-enforced limit as a defect.
+#
+# AND A FIFTH SHAPE, WHICH WEARS THE FIRST ONE'S CLOTHES.
+#
+# The first case is believed on the ABSENCE of a 0x57, and an absence is
+# exactly what event loss produces. So a host-silent fault whose 0x57 was
+# dropped arrives looking like a cabinet limit, and this tool would call it
+# policy working. Operator, 2026-12-03: "You'll see events got lost."
+#
+# It is falsifiable, and the operator is the one who made it so:
+#
+#   "Ticket printer limit can be changed without ram clear; ONLY IF THERE'S
+#    NO CREDIT LEFT ON THE MACHINE."
+#
+# A ticket that PRINTED proves the limit was at least that amount at that
+# moment. A limit cannot move while credit is on the machine. So a no-0x57
+# handpay for LESS than a ticket printed earlier, with the credit meter
+# never reaching zero in between, CANNOT be the cabinet's limit -- the
+# limit had no opportunity to drop that far.
+#
+#   limit-impossible
+#       0x66 -> 0x51, no 0x57             but a LARGER ticket printed
+#       earlier in the same credit        earlier and credit never hit
+#       continuity window                 zero, so no limit explains it.
+#                                         A FAULT WEARING A LIMIT'S SHAPE.
+#
+# MEASURED, not hypothetical. A lockup with no validation request landed
+# thirty-one seconds after a ticket for nearly three times its amount
+# printed on the same cabinet. The old taxonomy scores that
+# "machine-limit" and moves on; it had to be reasoned out by hand.
+#
+# WHY THIS MATTERS MORE ON A FLOOR THAN IN A LAB. A lab bench is usually
+# configured with a ticket-out limit far above anything the machine will
+# ever hold, so the cabinet-limit shape is nearly unreachable and the
+# disguise has nowhere to hide. A property running a working limit makes
+# real limit handpays routine -- and every dropped 0x57 below that figure
+# then gets excused as one. The lower the limit, the more this check earns.
 WHERE = {
     # THE GATEWAY WAS NOT THERE TO FAIL.
     #
@@ -345,6 +381,18 @@ WHERE = {
                      "could not print this. That is its own ticket-out "
                      "limit, and it is the limit doing its job",
 
+    # A FAULT WEARING A LIMIT'S SHAPE -- see the fifth case in the taxonomy.
+    "limit-impossible": "NO VALIDATION REQUEST, WHICH NORMALLY MEANS THE "
+                        "CABINET'S OWN LIMIT -- BUT A LARGER TICKET PRINTED "
+                        "EARLIER AND THE CREDIT METER NEVER REACHED ZERO IN "
+                        "BETWEEN. A ticket-out limit can only be changed "
+                        "with no credit on the machine (operator, "
+                        "2026-12-03), so the limit had no opportunity to "
+                        "drop that far. The absence of the 0x57 is "
+                        "therefore the event being LOST, not the cabinet "
+                        "declining to ask -- a host-silent fault in "
+                        "disguise. Measured on 2026-11-11, section 14f",
+
     "host-declined": "THE HOST answered and the ticket still did not print: "
                      "a number was assigned from the pool. A server-side "
                      "ticket-out limit looks exactly like this, and so does "
@@ -355,7 +403,7 @@ WHERE = {
                    "communication, the network, the CMS, or a blocked "
                    "gateway",
 }
-UNWANTED = ("host-silent", "pool-empty")
+UNWANTED = ("host-silent", "pool-empty", "limit-impossible")
 # Never counted as a defect and never counted as policy working either: it
 # is evidence about the mechanism with the host removed from the question.
 EXCLUDED = ("outage",)
@@ -439,12 +487,91 @@ def where_it_went_wrong(conn, item: dict, window: float) -> str:
         # that AFT is why this became a handpay. An earlier draft made it a
         # separate cause and would have blamed the network for a correctly
         # enforced limit.
+        # ...UNLESS THE CABINET'S LIMIT CANNOT HAVE BEEN THE REASON.
+        # An absent 0x57 is also what a LOST 0x57 looks like, and his rule
+        # that a limit only moves at zero credit makes the difference
+        # checkable rather than arguable.
+        impossible = limit_is_impossible(conn, item["at"],
+                                         amount_near(conn, item["at"]))
+        if impossible is not None:
+            item["printed_larger_at"] = impossible[0]
+            item["printed_larger_amount"] = impossible[1]
+            return "limit-impossible"
         return "machine-limit"
     if pool_was_empty(conn, item["at"]):
         return "pool-empty"
     if answered_near(conn, item["requested_at"]) is not None:
         return "host-declined"
     return "host-silent"
+
+
+def printed_larger_before(conn, at: str, amount, window: float = 86400.0):
+    """The newest ticket BEFORE `at` whose amount exceeds `amount`.
+
+    A printed ticket is a FLOOR under the cabinet's ticket-out limit at the
+    moment it printed: the machine would not have printed it otherwise.
+    Returns (captured_at, amount_cents) or None.
+    """
+    if amount is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT captured_at, amount_cents FROM ticket_out_history "
+            "WHERE amount_cents IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        return None
+    best = None
+    for captured, printed in rows:
+        if printed is None or printed <= amount:
+            continue
+        gap = _seconds(captured, at)            # positive: printed first
+        if gap is None or gap <= 0 or gap > window:
+            continue
+        if best is None or gap < best[0]:
+            best = (gap, captured, printed)
+    return None if best is None else (best[1], best[2])
+
+
+def credit_reached_zero_between(conn, a: str, b: str):
+    """Did the credit meter read ZERO between `a` and `b`?
+
+    True / False / None, and NONE IS THE IMPORTANT ONE. The operator's rule
+    is that a ticket-out limit can only be changed with no credit on the
+    machine, so a zero reading in the window is the licence for the limit to
+    have moved. No samples covering the window means WE CANNOT TELL, and
+    this tool will not convert "cannot tell" into an accusation.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT sampled_at, credits FROM credit_samples").fetchall()
+    except sqlite3.Error:
+        return None
+    covered = False
+    for sampled, credits in rows:
+        before = _seconds(a, sampled)
+        after = _seconds(sampled, b)
+        if before is None or after is None or before < 0 or after < 0:
+            continue
+        covered = True
+        if credits == 0:
+            return True
+    return False if covered else None
+
+
+def limit_is_impossible(conn, at: str, amount, window: float = 86400.0):
+    """Can the cabinet's own limit NOT explain this no-0x57 lockup?
+
+    Returns (printed_at, printed_amount) when a larger ticket printed
+    earlier AND the credit meter is known never to have reached zero in
+    between -- so the limit had no opportunity to drop. None otherwise,
+    including whenever the credit history cannot answer.
+    """
+    larger = printed_larger_before(conn, at, amount, window)
+    if larger is None:
+        return None
+    if credit_reached_zero_between(conn, larger[0], at) is not False:
+        return None                     # it could have moved, or we cannot tell
+    return larger
 
 
 def amount_near(conn, at: str, window: float = 120.0):
