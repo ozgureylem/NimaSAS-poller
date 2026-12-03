@@ -1704,6 +1704,21 @@ CREATE TABLE IF NOT EXISTS credit_samples (
     -- samples means the sampler was suppressing itself, which is the
     -- design working rather than a gap in the data.
     heartbeats INTEGER NOT NULL,
+    -- WHICH CABINET'S CREDIT THIS IS. `play_sessions.credit_now()` prefers
+    -- this gauge to C-7's because it is the fresher of the two, so without
+    -- this column the preference survives a cabinet swap -- MEASURED
+    -- 2026-12-03: 247 was pulled with 38,000 credits on the clock, 244 was
+    -- wheeled in reporting 0, and `credit_now()` answered 38,000 until the
+    -- sampler next fired. A money-in on 244 would then have opened a
+    -- session believing there was money on the machine, and S-01 could not
+    -- have closed it.
+    --
+    -- Deriving it from `sampled_at` against `machine_epochs.started_at`
+    -- was the cheaper option and was rejected: an A9126 has no
+    -- battery-backed clock, so a gateway that boots, samples, and then
+    -- takes an NTP step has timestamps that do not order. An explicit
+    -- epoch is immune to the clock.
+    epoch_id INTEGER,
     -- Operator, 2026-11-18: every table that CAN be drained and pruned
     -- should be. Without this the ACK rule has nothing to attach to and the
     -- table can never be bounded, however much it holds.
@@ -3883,7 +3898,13 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     taken before continuity was tracked, so which epoch they belong to is
     genuinely unknown rather than epoch 1.
     """
-    for table in ("meters_current", "meters_history"):
+    # `credit_samples` joined them on 2026-12-03, for the measured reason in
+    # its column comment: `credit_now()` prefers this gauge to C-7's, so a
+    # sample taken on the cabinet that was just wheeled out is answered as
+    # the new one's balance. Nothing else about the table changes, and
+    # ALTER TABLE ADD COLUMN is metadata only -- measured at 1.5 ms and 0
+    # bytes against a 400,000-row table, which matters on a 2 GB card.
+    for table in ("meters_current", "meters_history", "credit_samples"):
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if columns and "epoch_id" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN epoch_id INTEGER")
@@ -3895,7 +3916,8 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
         # "never sent" -- correct, because they never were, and the drain
         # will pick them up on its first pass rather than skipping history
         # that predates the column.
-        if columns and "synced_at" not in columns:
+        if (table != "credit_samples" and columns
+                and "synced_at" not in columns):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN synced_at TEXT")
             print(f"migrated: added synced_at to {table} "
                   "(existing rows keep NULL -- they have never been sent)")
@@ -8678,7 +8700,8 @@ def decide_c7_support(state: "PollState", values: dict, now: str,
             pass
 
 
-def _make_credit_sampler(client, conn: sqlite3.Connection, every: int):
+def _make_credit_sampler(client, conn: sqlite3.Connection, every: int,
+                         state=None):
     """LP 0x1A on an EMPTY queue only, so the credit gauge costs no event.
 
     WHY THIS EXISTS. Detector 7 in rte_reconcile.py is the operator's
@@ -8731,8 +8754,11 @@ def _make_credit_sampler(client, conn: sqlite3.Connection, every: int):
             return
         try:
             conn.execute(
-                "INSERT INTO credit_samples (sampled_at, credits, heartbeats) "
-                "VALUES (?, ?, ?)", (utc_now(), int(credits), sample.beats))
+                "INSERT INTO credit_samples "
+                "(sampled_at, credits, heartbeats, epoch_id) "
+                "VALUES (?, ?, ?, ?)",
+                (utc_now(), int(credits), sample.beats,
+                 None if state is None else state.epoch_id))
         except sqlite3.Error:
             # A sample is diagnostics. It must never abort a cycle.
             sample.failed += 1
@@ -9964,7 +9990,8 @@ def poll_and_log(
     # Only the main sweep's heartbeat samples credits. The interrogation
     # heartbeats deliberately do not: an interrogation is already ~150 long
     # polls and the one thing it must not do is get longer.
-    credit_sampler = (_make_credit_sampler(client, conn, credit_poll_every)
+    credit_sampler = (_make_credit_sampler(client, conn, credit_poll_every,
+                                           state=state)
                       if credit_poll_every > 0 else None)
     request_servicer = (_make_request_servicer(
                             client, conn, state,

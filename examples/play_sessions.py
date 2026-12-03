@@ -585,6 +585,37 @@ CREATE TABLE IF NOT EXISTS activity_state (
     -- which SAS never tells the gateway about, and which the poller's
     -- own sticky flag deliberately never un-sets.
     reserve_games_mark INTEGER,
+    -- WHICH CABINET EACH OF THE TWO PER-CABINET VALUES ABOVE BELONGS TO.
+    -- The same guard as `segment_state.baseline_epoch`, and this row was
+    -- simply missed when that one was written. A gateway carries its
+    -- database across a swap, so a value taken against 247 is still
+    -- sitting here when 244 is wheeled into the same slot.
+    --
+    -- MEASURED 2026-12-03, both of them, on this build:
+    --
+    --   * a reserve marked at games 50,000 on 247 still held on 244 at
+    --     games 900. `_reserve_is_over` compares the live count against
+    --     the mark, so 244 would have had to play 50,001 games of its
+    --     own before ANY idle timer could close a session on it. The
+    --     operator's *"days if necessary"* is about a RESERVED cabinet;
+    --     a cabinet that has left the floor is not a reserved one.
+    --   * the card recorded as standing in the reader belonged to a
+    --     cabinet that is no longer connected, so it cannot be in this
+    --     one's reader whatever became of the customer holding it.
+    --
+    -- TWO COLUMNS AND NOT ONE, which is the whole point. A single
+    -- row-level stamp would be refreshed by whichever value was written
+    -- last: a card inserted on 244 would relabel 247's reserve mark as
+    -- 244's and freeze the timers all over again. A stamp is only ever
+    -- true of the value it was taken with.
+    --
+    -- `last_games_played` deliberately has no stamp. It is self-righting:
+    -- movement there is STRICTLY GREATER, so a lower reading becomes the
+    -- new baseline rather than movement, and a higher one can only make
+    -- `played` true for the single cycle in which A3 closes the session
+    -- anyway.
+    reserve_epoch INTEGER,
+    card_epoch INTEGER,
     updated_at TEXT
 );
 
@@ -789,9 +820,10 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
         if column not in have:
             conn.execute(f"ALTER TABLE activity_state ADD COLUMN "
                          f"{column} TEXT")
-    if "reserve_games_mark" not in have:
-        conn.execute("ALTER TABLE activity_state ADD COLUMN "
-                     "reserve_games_mark INTEGER")
+    for column in ("reserve_games_mark", "reserve_epoch", "card_epoch"):
+        if column not in have:
+            conn.execute(f"ALTER TABLE activity_state ADD COLUMN "
+                         f"{column} INTEGER")
     # The same for `segment_state`'s extra boundary marks. A gateway that
     # ran yesterday's build has the table with games_at_boundary only.
     have = {row[1] for row in conn.execute(
@@ -1687,14 +1719,47 @@ def latest_credit(conn: sqlite3.Connection) -> int | None:
     yet. None is a real answer and `evaluate` treats it as "no reading
     this cycle", never as zero credit -- which would close every session
     on a gateway with the sampler disabled.
+
+    AND NONE WHEN THE ONLY SAMPLES ARE ANOTHER CABINET'S. A gateway keeps
+    its database across a swap, so the newest row in this table can be
+    the balance of the machine that was just wheeled out -- MEASURED
+    2026-12-03: 247 pulled with 38,000 credits on the clock, 244 wheeled
+    in reporting 0, and this answered 38,000. `credit_now` then falls
+    through to C-7's own gauge, which is this cycle's reading of the
+    cabinet actually in front of it, so the fix costs nothing but the
+    freshness the sampler was buying, and only until it fires again.
+
+    A row whose epoch is NULL is still accepted: that is a database from
+    before the column, not evidence of a swap.
+
+    THE NEWEST ROW, AND THEN JUDGED -- never a filter that reaches PAST
+    a refused row to an older one. An older row is older AND of unknown
+    provenance, so skipping back to it would answer with something worse
+    than the row just rejected.
     """
     try:
         row = conn.execute(
-            "SELECT credits FROM credit_samples ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+            "SELECT credits, epoch_id FROM credit_samples "
+            "ORDER BY id DESC LIMIT 1").fetchone()
     except sqlite3.OperationalError:
+        # NO SUCH COLUMN is not the same as no sample, and conflating them
+        # would silently disable the sampler on any gateway the poller's
+        # migration has not reached yet -- which is worse than the bug
+        # this guard is for. Fall back to the old query: an unmigrated
+        # table has no epochs to compare, which is an ABSENCE, and this
+        # module refuses only on a KNOWN change.
+        try:
+            row = conn.execute(
+                "SELECT credits, NULL FROM credit_samples "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            return None            # no credit_samples table at all
+    if row is None or row[0] is None:
         return None
-    return None if row is None or row[0] is None else int(row[0])
+    live = current_epoch(conn)
+    if row[1] is not None and live is not None and int(row[1]) != live:
+        return None
+    return int(row[0])
 
 
 def credit_now(conn: sqlite3.Connection, snap: Snapshot) -> int | None:
@@ -1982,6 +2047,31 @@ def write_activity(conn: sqlite3.Connection, *, games: int | None,
 _RESERVE_OVER = -1
 
 
+def stamp_is_current(conn: sqlite3.Connection, table: str,
+                     column: str) -> bool:
+    """Was the value this stamp was taken with read from THIS cabinet?
+
+    Every stamp in this module is read through here, so the rule is
+    written once: REFUSE ONLY ON A KNOWN CHANGE -- both epochs read, and
+    different. An unknown epoch on either side is not evidence of a swap
+    (a database from before the column, or a gateway that has not
+    resolved its epoch yet), and treating unknown as "different" would
+    stop the net working and stop every segment advancing for ever. A
+    first version did exactly that and broke three tests that had no
+    epoch set up. The danger is a change that is KNOWN, not an absence.
+    """
+    try:
+        row = conn.execute(f"SELECT {column} FROM {table} "
+                           "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return True
+    stored = None if row is None or row[0] is None else int(row[0])
+    live = current_epoch(conn)
+    if stored is None or live is None:
+        return True
+    return stored == live
+
+
 def baselines_are_this_machines(conn: sqlite3.Connection) -> bool:
     """Do `segment_state`'s baselines belong to the cabinet in front of us?
 
@@ -1998,16 +2088,7 @@ def baselines_are_this_machines(conn: sqlite3.Connection) -> bool:
     version did exactly that and broke three tests that had no epoch set
     up; the danger is a change that is KNOWN, not an absence.
     """
-    try:
-        row = conn.execute("SELECT baseline_epoch FROM segment_state "
-                           "WHERE id = 1").fetchone()
-    except sqlite3.Error:
-        return True
-    stored = None if row is None or row[0] is None else int(row[0])
-    live = current_epoch(conn)
-    if stored is None or live is None:
-        return True
-    return stored == live
+    return stamp_is_current(conn, "segment_state", "baseline_epoch")
 
 
 def _stamp_baseline_epoch(conn: sqlite3.Connection) -> None:
@@ -2028,6 +2109,12 @@ def _reserve_is_over(conn: sqlite3.Connection,
     hold stands, which is the conservative answer and keeps his *"days if
     necessary"* intact.
     """
+    if not stamp_is_current(conn, "activity_state", "reserve_epoch"):
+        # THE MARK IS ANOTHER CABINET'S. Not "the reserve is still on",
+        # which is what a missing mark means: this cabinet was never
+        # reserved, so its timers must run normally. Returning False here
+        # is what froze a session on 244 against 247's mark of 50,000.
+        return True
     try:
         row = conn.execute("SELECT reserve_games_mark FROM activity_state "
                            "WHERE id = 1").fetchone()
@@ -2044,9 +2131,9 @@ def mark_reserve_start(conn: sqlite3.Connection, games_now: int | None,
     `reserve_on` row, so the two cannot disagree."""
     try:
         conn.execute("UPDATE activity_state SET reserve_games_mark = ?, "
-                     "updated_at = ? WHERE id = 1",
+                     "reserve_epoch = ?, updated_at = ? WHERE id = 1",
                      (None if games_now is None else int(games_now),
-                      now or utc_now()))
+                      current_epoch(conn), now or utc_now()))
     except sqlite3.Error:
         pass
 
@@ -2058,6 +2145,13 @@ def read_standing_card(conn: sqlite3.Connection) -> tuple[str | None,
     Machine-level and outside any session, because that is what physical
     presence is.
     """
+    if not stamp_is_current(conn, "activity_state", "card_epoch"):
+        # A card cannot be standing in the reader of a cabinet that was
+        # not here when it went in. Whatever became of the customer
+        # holding it, this is not the machine it was inserted into, and
+        # the carve-out that claims leftover credits for the previous
+        # owner must not fire on it.
+        return None, None
     try:
         row = conn.execute(
             "SELECT card_number, card_in_at FROM activity_state "
@@ -2073,8 +2167,8 @@ def write_standing_card(conn: sqlite3.Connection, *, card_number: str | None,
     """Record or clear the card in the reader. UPDATE, never a rewrite."""
     conn.execute(
         "UPDATE activity_state SET card_number = ?, card_in_at = ?, "
-        "updated_at = ? WHERE id = 1",
-        (card_number, card_in_at, now or utc_now()))
+        "card_epoch = ?, updated_at = ? WHERE id = 1",
+        (card_number, card_in_at, current_epoch(conn), now or utc_now()))
 
 
 # Which column holds each play meter's value as of the last boundary.
@@ -2973,15 +3067,46 @@ def accounting_denomination(conn: sqlite3.Connection) -> int | None:
     not been read is not a one-cent cabinet, and treating it as one would
     make a 25c machine's money look like small change. Every caller here
     has to say what it does without this number.
+
+    AND NEVER ANOTHER CABINET'S. `interrogations` has carried `epoch_id`
+    since epochs existed and this function read straight past it --
+    MEASURED 2026-12-03: after a swap, 247's 25c accounting denomination
+    was still being returned as 244's, because 244 had answered no LP
+    0x1F (§4.4 lets a machine ignore a long poll it does not support) and
+    the newest non-NULL row in the table was the old cabinet's.
+    Everything downstream converts credits to money with this number --
+    the 49-cent close threshold, the idle timer's choice, and the
+    reconciliation net's credits-against-cents comparison -- so a stale
+    one does not fail, it silently prices a 1c cabinet's credits at 25c.
+    The docstring above already said the rule; the query did not
+    implement it.
+
+    A row whose epoch is NULL is still accepted: that is a database from
+    before the column, not evidence of a swap. Only a KNOWN different
+    epoch is refused -- and the NEWEST row that has a denomination is the
+    one judged, never a filter that reaches past it to an older one.
     """
     try:
         row = conn.execute(
-            "SELECT accounting_denomination FROM interrogations "
+            "SELECT accounting_denomination, epoch_id FROM interrogations "
             "WHERE accounting_denomination IS NOT NULL "
             "ORDER BY id DESC LIMIT 1").fetchone()
     except sqlite3.Error:
-        return None
+        # The same reasoning as `latest_credit`: a table without the
+        # column is an ABSENCE of epoch information, not a swap, and
+        # returning None here instead would make a 25c cabinet's money
+        # unpriceable on any gateway the migration has not reached.
+        try:
+            row = conn.execute(
+                "SELECT accounting_denomination, NULL FROM interrogations "
+                "WHERE accounting_denomination IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return None
     if row is None or row[0] is None:
+        return None
+    live = current_epoch(conn)
+    if row[1] is not None and live is not None and int(row[1]) != live:
         return None
     value = int(row[0])
     return value if value > 0 else None
