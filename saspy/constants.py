@@ -1608,6 +1608,22 @@ def is_placeholder_identifier(value: str | None) -> bool:
 # asset number) So; ie RamSys000246". Was RamSYS and five digits.
 HOSTNAME_PREFIX = "RamSys"
 HOSTNAME_ASSET_DIGITS = 6
+# The MAC fallback's width, and it is the SAME six on purpose: an
+# uncommissioned box should sort beside the commissioned ones on a switch
+# page, not stand out by being three times as long. Operator, 2026-12-06.
+HOSTNAME_MAC_DIGITS = 5
+# THE MARKER, and it is what makes the MAC fallback unambiguous. An
+# asset-derived name is `prefix` + six DECIMAL digits, always, because the
+# asset is formatted with `int(asset):06d`. A MAC tail is HEX, and nothing
+# requires a hex tail to contain a letter -- measured 2026-12-06: 1,000,000
+# of the 16,777,216 possible six-digit tails are all decimal, one in
+# seventeen, so `RamSys123456` could be asset 123456 or a MAC ending
+# 12:34:56. The operator's first instinct was that a MAC always carries a
+# letter; it does not, and his fix is better than either of the options put
+# to him: a marker that an all-digit name can never start with, plus five
+# digits, so MARKER + DIGITS IS STILL THE ASSET'S WIDTH and the two kinds
+# of name still sort together.
+HOSTNAME_MAC_MARKER = "M"
 HOSTNAME_RE = __import__("re").compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 
 
@@ -1661,7 +1677,28 @@ def gateway_hostname(prefix: str = HOSTNAME_PREFIX, *, asset=None,
     if not is_placeholder_identifier(mac):
         # Dashes and colons both appear depending on where a MAC is read
         # from; neither belongs in the label.
+        #
+        # "M" + THE LAST FIVE HEX DIGITS, not the whole MAC. The operator,
+        # 2026-12-06: *"let's use M and last 5 digits of the mac id, i.e.
+        # 00:1B:EB:00:00:01 -> RamSysM00001."*
+        #
+        # SIX CHARACTERS EITHER WAY, which is the point: an uncommissioned
+        # box sorts and reads beside the commissioned ones instead of being
+        # three times as long -- the same argument that put the zero-padding
+        # on the asset -- while the M makes it impossible to mistake one for
+        # the other, because an asset-derived name is all digits.
+        #
+        # The LAST five and not the first: the leading digits are the
+        # vendor's OUI, identical on every box of the same model, so a name
+        # built from the front would be the same name on all of them.
+        #
+        # The cost of five instead of six, measured: the space falls from
+        # 16.7M to 1.05M, so the collision chance across ninety SIMULTANEOUSLY
+        # UNCOMMISSIONED boxes goes from 0.024% to 0.19%. These names are
+        # temporary by definition, so the number that matters is how many are
+        # uncommissioned AT ONCE -- ten during an installation is 0.004%.
         cleaned = "".join(ch for ch in str(mac) if ch.isalnum()).upper()
+        cleaned = HOSTNAME_MAC_MARKER + cleaned[-HOSTNAME_MAC_DIGITS:]
         candidate = f"{prefix}{cleaned}"
         if cleaned and HOSTNAME_RE.match(candidate):
             return candidate

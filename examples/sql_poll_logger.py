@@ -4053,6 +4053,12 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
 # same rule twice.
 HOSTNAME_REQUEST = Path("/var/lib/nimasas/poller/hostname/request.json")
 
+# How many times to ask for the SAME name before giving up on it. Three,
+# because the only reasons a request fails are permanent ones -- no unit
+# enabled, no `hostnamectl`, a read-only /etc -- and none of them is fixed
+# by asking a fourth time. Reset as soon as the live name matches.
+HOSTNAME_ATTEMPTS = 3
+
 
 def desired_hostname(identity: dict) -> str | None:
     """The hostname this cabinet's asset number asks for, or None.
@@ -4097,6 +4103,16 @@ def note_hostname(state, now: str,
     polling this gateway exists to do. The new name reaches the switch at
     the next lease renewal instead.
 
+    **IT GIVES UP AFTER `HOSTNAME_ATTEMPTS` TRIES AT THE SAME NAME**, and
+    the other agent found the reason on review (2026-12-06): the applier
+    removes the request BEFORE acting, so one request is one attempt -- but
+    nothing stopped the next cycle writing another. If `hostnamectl` ever
+    fails, or is missing, the live name never changes, so this would ask
+    again two seconds later and for ever: a unit start every cycle and a
+    journal full of the same failure. A cosmetic feature must not become a
+    loop. The unit carries a systemd rate limit as well, so neither side
+    depends on the other to stop.
+
     Returns the name requested, or None. Never raises: a rename is cosmetic
     and must not cost a cycle.
     """
@@ -4108,7 +4124,29 @@ def note_hostname(state, now: str,
     except OSError:
         return None
     if live == want:
+        # It worked, or it was already right. Forget the attempts so a
+        # LATER change to the same name starts with a fresh budget.
+        try:
+            getattr(state, "hostname_attempts", {}).pop(want, None)
+        except AttributeError:
+            pass
         return None
+    tried = getattr(state, "hostname_attempts", None)
+    if tried is None:
+        tried = {}
+        try:
+            state.hostname_attempts = tried
+        except AttributeError:
+            pass                    # a caller with no room for it; no budget
+    seen = tried.get(want, 0)
+    if seen >= HOSTNAME_ATTEMPTS:
+        return None                 # said once below, then silent
+    tried[want] = seen + 1
+    if tried[want] == HOSTNAME_ATTEMPTS:
+        print(f"[{now}] hostname: asked for {want} {HOSTNAME_ATTEMPTS} times "
+              f"and this box is still {live}. Not asking again -- check "
+              "`systemctl status nimasas-hostname.service`. Polling is "
+              "unaffected; only the name on the switch page is wrong.")
     target = path or HOSTNAME_REQUEST
     try:
         if target.exists():

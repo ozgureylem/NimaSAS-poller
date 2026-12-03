@@ -17,8 +17,16 @@
 # Started by nimasas-hostname.path, never by hand and never by a timer.
 # Paths are the image's layout (deploy/install_gateway.py); this unit is
 # not for a gateway installed any other way.
+# RATE LIMITED, because the poller's request is a FILE and a .path unit
+# re-fires on every new one. If `hostnamectl` fails for a permanent reason
+# -- not installed, read-only /etc -- the name never changes and the
+# poller would keep asking. It backs off after three tries of its own; this
+# is the belt to that braces, so neither side depends on the other to stop.
+# Five starts in ten minutes, then systemd holds it until a reset.
 [Unit]
 Description=NimaSAS: take the hostname the poller asked for
+StartLimitIntervalSec=600
+StartLimitBurst=5
 ConditionPathExists=/var/lib/nimasas/poller/hostname/request.json
 
 [Service]
