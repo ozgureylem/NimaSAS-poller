@@ -280,6 +280,7 @@ import json
 import os
 import signal
 import random
+import socket
 import sqlite3
 import sys
 import time
@@ -3092,7 +3093,11 @@ def read_identity(client) -> dict:
 # reporting asset 7 with serial "7") were paid for once already in
 # survey_store.py, so the sibling directory is on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from saspy.constants import is_placeholder_identifier  # noqa: E402
+from saspy.constants import (  # noqa: E402
+    HOSTNAME_PREFIX,
+    gateway_hostname,
+    is_placeholder_identifier,
+)
 
 
 # Table A-1 defines exception 0x00 ("no activity") and then jumps to 0x11, so
@@ -4036,6 +4041,99 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
         print(f"migrated: added issue_seq to validation_pool ({stamped} "
               "existing rows stamped in their current issue order)")
     conn.commit()
+
+
+# WHERE THE POLLER ASKS FOR ITS HOSTNAME TO BE CHANGED, and it is a FILE
+# rather than a call, for the reason the release path exists: this process is
+# unprivileged and must stay that way. `hostnamectl` needs root; a sudoers
+# entry with the name as an argument is an option-injection surface on a
+# floor box. So the poller writes what it wants, a root `.path` unit notices,
+# and `deploy/apply_hostname.py` validates the name again before applying it.
+# One fixed action, nothing from this file but a string that has to pass the
+# same rule twice.
+HOSTNAME_REQUEST = Path("/var/lib/nimasas/poller/hostname/request.json")
+
+
+def desired_hostname(identity: dict) -> str | None:
+    """The hostname this cabinet's asset number asks for, or None.
+
+    None whenever the machine has not given us something to name it after.
+    A box whose asset is unreadable KEEPS THE NAME IT HAS -- renaming it to
+    its MAC on a cabinet that merely failed to answer LP 0x54 once would
+    make a commissioned gateway look uncommissioned. The MAC fallback
+    belongs to commissioning, where a human is present.
+    """
+    if not isinstance(identity, dict):
+        # `state.identity` is None before the first read and a dict after,
+        # but a caller is not the place to find out: an AttributeError here
+        # would escape, and this function's whole contract is that a
+        # rename never costs a cycle. Caught by its own test.
+        return None
+    try:
+        return gateway_hostname(HOSTNAME_PREFIX,
+                                asset=identity.get("asset_number"),
+                                serial=identity.get("serial_number"))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def note_hostname(state, now: str,
+                  path: Path | None = None,
+                  current: str | None = None) -> str | None:
+    """Ask for a rename when the asset number says this box has a new name.
+
+    Called ONCE PER CYCLE with whatever identity the epoch bookkeeping last
+    read, which is why it is idempotent: it compares against the live
+    hostname and writes nothing when they agree. A swap and a retyped asset
+    number both land here, because both change `asset_number` and both are
+    exactly when the name on the switch page has gone stale.
+
+    **NO REBOOT, AND NO RESTART.** `hostnamectl set-hostname` takes effect
+    at once for every process started after it, and nothing in this project
+    reads the hostname for correctness -- `client_id` is derived from the
+    MAC and the HMAC key is bound to `client_id`, not to the name. What a
+    reboot would buy is a fresh DHCP announcement, and a reboot on a live
+    cabinet to refresh a LABEL is a self-inflicted outage: it stops the
+    polling this gateway exists to do. The new name reaches the switch at
+    the next lease renewal instead.
+
+    Returns the name requested, or None. Never raises: a rename is cosmetic
+    and must not cost a cycle.
+    """
+    want = desired_hostname(state.identity or {})
+    if not want:
+        return None
+    try:
+        live = current if current is not None else socket.gethostname()
+    except OSError:
+        return None
+    if live == want:
+        return None
+    target = path or HOSTNAME_REQUEST
+    try:
+        if target.exists():
+            # A request already waiting for the same name is not a second
+            # request. The applier removes it whatever the outcome, so a
+            # file that is still here means the unit has not run yet.
+            try:
+                if json.loads(target.read_text()).get("hostname") == want:
+                    return None
+            except (ValueError, OSError):
+                pass            # unreadable: overwrite it below
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(
+            {"hostname": want, "was": live, "at": now,
+             "asset_number": (state.identity or {}).get("asset_number"),
+             "serial_number": (state.identity or {}).get("serial_number")},
+            sort_keys=True))
+    except OSError:
+        # No image layout here (the lab gateway is a home-directory
+        # checkout), or no permission. Not a fault, and not worth a line
+        # every cycle.
+        return None
+    print(f"[{now}] hostname: asked for {want} (was {live}); "
+          "nimasas-hostname.path applies it, no reboot")
+    return want
 
 
 def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
@@ -10757,6 +10855,10 @@ def poll_and_log(
     # immediately rather than at the usual history interval.
     try:
         maintain_epoch(conn, client, state, values, now)
+        # AFTER the epoch bookkeeping, because that is what refreshes
+        # state.identity, and inside the same guard: a rename is cosmetic
+        # and must never be the reason a gateway stops logging.
+        note_hostname(state, now)
     except Exception as e:  # noqa: BLE001
         # Continuity bookkeeping must never be the reason a gateway stops
         # logging. A missed epoch boundary is recoverable at the CMS; a poller

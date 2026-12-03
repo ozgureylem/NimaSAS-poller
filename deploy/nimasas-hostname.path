@@ -1,0 +1,20 @@
+# Watches for the poller's request to rename this gateway, and starts
+# nimasas-hostname.service when one appears. The service removes the
+# request whatever the outcome, so one request is one attempt.
+#
+# The same shape as nimasas-release-apply.path, and for the same reason:
+# the poller is unprivileged, `hostnamectl` is not, and a sudoers entry
+# taking the name as an argument would be an option-injection surface.
+#
+# Enabled by deploy/install_gateway.py; it does nothing until a poller
+# notices that the cabinet's asset number no longer matches this box's
+# name.
+[Unit]
+Description=NimaSAS: watch for a hostname the poller wants this gateway to take
+
+[Path]
+PathExists=/var/lib/nimasas/poller/hostname/request.json
+Unit=nimasas-hostname.service
+
+[Install]
+WantedBy=multi-user.target

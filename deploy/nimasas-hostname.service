@@ -1,0 +1,31 @@
+# Renames this gateway after the cabinet it is on, when the poller sees
+# that the asset number has changed -- a swap, or an asset retyped during
+# a RAM clear. The operator's instruction, 2026-12-06: the switch page is
+# where he reads which gateway is on which machine.
+#
+# The poller is unprivileged and sandboxed. It can ask for a rename by
+# writing /var/lib/nimasas/poller/hostname/request.json; it cannot rename
+# anything. This unit is the part that can. It runs one fixed action as
+# root, TAKES NO ARGUMENTS, and checks the name against this project's own
+# naming rule again before applying it.
+#
+# NO REBOOT, and not an omission: `hostnamectl set-hostname` takes effect
+# at once, nothing here reads the hostname for correctness, and rebooting
+# a live cabinet to refresh a label would stop the polling the gateway
+# exists to do. See the module docstring of deploy/apply_hostname.py.
+#
+# Started by nimasas-hostname.path, never by hand and never by a timer.
+# Paths are the image's layout (deploy/install_gateway.py); this unit is
+# not for a gateway installed any other way.
+[Unit]
+Description=NimaSAS: take the hostname the poller asked for
+ConditionPathExists=/var/lib/nimasas/poller/hostname/request.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/nimasas/current
+ExecStart=/usr/bin/python3 /opt/nimasas/current/deploy/apply_hostname.py
+TimeoutStartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nimasas-hostname
