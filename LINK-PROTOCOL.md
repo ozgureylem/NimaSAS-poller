@@ -148,6 +148,14 @@ proposals, and RamSys should treat them as open until agreed.
              "asset_number": 246, "sas_version": "602"}}
 ```
 
+`disk` gives the same disk as numbers, where `disk_critical` only
+speaks under 32 MB free: `{"free_bytes", "total_bytes", "db_bytes"}`,
+for the filesystem the gateway's database is on and the database file
+with its journal. `null` if it could not be read. A server can then see
+a gateway filling days ahead -- one cut off from it, for instance, which
+prunes nothing, because a gateway only deletes rows the server has
+confirmed.
+
 Two more fields say what code the gateway is running: `release`, the
 name in the `VERSION` file at the top of the installed tree, and
 `release_digest`, one SHA-256 over every file in that tree (sorted
