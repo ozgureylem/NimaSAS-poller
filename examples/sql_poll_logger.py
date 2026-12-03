@@ -4061,13 +4061,31 @@ HOSTNAME_ATTEMPTS = 3
 
 
 def desired_hostname(identity: dict) -> str | None:
-    """The hostname this cabinet's asset number asks for, or None.
+    """The hostname this cabinet's ASSET NUMBER asks for, or None.
 
-    None whenever the machine has not given us something to name it after.
-    A box whose asset is unreadable KEEPS THE NAME IT HAS -- renaming it to
-    its MAC on a cabinet that merely failed to answer LP 0x54 once would
-    make a commissioned gateway look uncommissioned. The MAC fallback
-    belongs to commissioning, where a human is present.
+    **THE ASSET AND NOTHING ELSE.** `gateway_hostname` falls back to the
+    serial and then the MAC, and this deliberately uses neither: those
+    fallbacks are for COMMISSIONING, where a human is standing at the box
+    and an unnamed gateway needs some name. A running poller is the
+    opposite situation, and passing them here was a bug -- measured
+    2026-12-06, in the exact case the operator asked about:
+
+        a RAM CLEAR WIPES THE TYPED ASSET NUMBER and the serial often
+        survives it, so a commissioned `RamSys000246` was renamed after
+        its own cabinet's serial -- a different name for the same box --
+        the moment that cabinet was cleared.
+
+    His rule, and it is the right one: *"if already assigned gateway's egm
+    has a ram clear, gateway will know that there's a ram clear on the egm
+    and won't need to change the hostname"*, and the MAC name is only for
+    *"gateways that still didn't get the asset number"* -- which is a
+    commissioning state, not a polling one.
+
+    So: an asset gives a name, and ANYTHING ELSE KEEPS THE NAME THE BOX
+    HAS. That also covers a cabinet part-way through a boot, which can
+    answer the serial poll before the asset is readable -- an EGM takes
+    minutes to come up after a power loss, and none of those minutes may
+    rename anything.
     """
     if not isinstance(identity, dict):
         # `state.identity` is None before the first read and a dict after,
@@ -4076,9 +4094,10 @@ def desired_hostname(identity: dict) -> str | None:
         # rename never costs a cycle. Caught by its own test.
         return None
     try:
+        # No `serial=` and no `mac=`: see above. If this ever grows one,
+        # test_a_RAM_CLEAR_does_not_rename_a_commissioned_gateway fails.
         return gateway_hostname(HOSTNAME_PREFIX,
-                                asset=identity.get("asset_number"),
-                                serial=identity.get("serial_number"))
+                                asset=identity.get("asset_number"))
     except (ValueError, TypeError, AttributeError):
         return None
 
