@@ -630,6 +630,69 @@ def _seconds_since(iso: str | None) -> float | None:
     return (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
 
 
+def credits_on_this_machine(conn):
+    """The credit on the cabinet THIS gateway is on now, or None.
+
+    A gateway carries its database from one cabinet to the next. The
+    newest credit sample is then the PREVIOUS cabinet's until the poller
+    takes one here, and until 2026-12-06 both readers of it -- the
+    heartbeat's `credit_meter` and the client's "is the machine empty
+    yet?" before maintenance -- used it as this machine's. Measured on
+    the poller's side with the same query: a cabinet pulled with 38,000
+    on the clock, its replacement reporting 0, the answer 38,000. The
+    direction that costs money is the other one: old cabinet empty, a
+    customer playing the new one, and maintenance started on a "zero".
+
+    The rule, the same one the poller's session code uses
+    (`stamp_is_current`):
+
+      * take the NEWEST reading and judge it. Never filter by epoch: a
+        filter reaches PAST the refused row to an older one, which is
+        older and of unknown provenance;
+      * refuse it only on a KNOWN change -- its epoch and the current
+        epoch both read, and different. An unknown epoch on either side
+        is an absence of information, not evidence of a swap.
+
+    Table C-7's own credit gauge in `meters_current` is the fallback,
+    then the single-meter one; that row is rewritten every sweep and is
+    judged the same way. None means "not known for this machine", and a
+    caller must not read it as zero.
+    """
+    live = None
+    for sql in ("SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+                "ORDER BY id DESC LIMIT 1",
+                "SELECT epoch_id FROM meters_current WHERE id = 1"):
+        live = _optional(conn, sql)
+        if live is not None:
+            break
+
+    def judged(with_epoch: str, without_epoch: str):
+        try:
+            row = conn.execute(with_epoch).fetchone()
+        except sqlite3.OperationalError:
+            # A database from before the epoch column: nothing to judge by.
+            value = _optional(conn, without_epoch)
+            return value, True
+        if row is None or row[0] is None:
+            return None, True
+        known_change = (row[1] is not None and live is not None
+                        and int(row[1]) != int(live))
+        return (None, False) if known_change else (row[0], True)
+
+    credits, mine = judged(
+        "SELECT credits, epoch_id FROM credit_samples ORDER BY id DESC LIMIT 1",
+        "SELECT credits FROM credit_samples ORDER BY id DESC LIMIT 1")
+    if credits is not None:
+        return credits
+    for column in ("c7_current_credits", "sm_current_credits"):
+        value, _ = judged(
+            f"SELECT {column}, epoch_id FROM meters_current WHERE id = 1",
+            f"SELECT {column} FROM meters_current WHERE id = 1")
+        if value is not None:
+            return value
+    return None
+
+
 def _optional(conn, sql: str):
     """A read that answers None when the table or column is not there. The
     client may start against a database the poller has not created yet, and
@@ -762,10 +825,7 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
     sent as null, never as a plausible-looking default: `last_poll_ms` and
     `headroom_pct` are not recorded anywhere the client can read."""
     age = _seconds_since(_optional(conn, "SELECT polled_at FROM meters_current"))
-    credits = _optional(conn, "SELECT credits FROM credit_samples "
-                              "ORDER BY id DESC LIMIT 1")
-    if credits is None:
-        credits = _optional(conn, "SELECT sm_current_credits FROM meters_current")
+    credits = credits_on_this_machine(conn)
     try:
         stat = os.statvfs(os.path.dirname(os.path.abspath(db_path)))
         disk_critical = stat.f_bavail * stat.f_frsize < 32 * 1024 * 1024
@@ -1753,12 +1813,9 @@ class Link:
         the tool again. It is not the gate: the tool checks for itself,
         including how old the figure is, and its answer is the one that
         counts."""
-        credits = _optional(self.conn, "SELECT credits FROM credit_samples "
-                                       "ORDER BY id DESC LIMIT 1")
-        if credits is None:
-            credits = _optional(self.conn,
-                                "SELECT sm_current_credits FROM meters_current")
-        return credits == 0
+        # None (not known for THIS machine, e.g. just after a swap) is not
+        # zero, so maintenance waits for a reading taken here.
+        return credits_on_this_machine(self.conn) == 0
 
     def _pump_maintenance_wait(self, clock) -> None:
         wait = self.maintenance_wait

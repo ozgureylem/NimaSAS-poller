@@ -324,18 +324,52 @@ def current_credits(conn: sqlite3.Connection, *,
 
     None means this database cannot say -- no sample and no meter row. That
     is not the same as zero and must never be treated as it.
+
+    AND IT MUST BE THIS CABINET'S FIGURE (2026-12-06). A gateway keeps its
+    database when it is moved to another cabinet, so the newest sample
+    can be the previous machine's: an empty old cabinet would read as
+    zero while a customer plays the new one, and this is the gate that
+    lets maintenance start. Same rule as gateway/client.py
+    `credits_on_this_machine` and the poller's `stamp_is_current`: judge
+    the NEWEST reading, never filter past it to an older one, and refuse
+    it only on a KNOWN change of epoch. A refused reading falls through
+    to the next source; if none is this machine's, the answer is None.
     """
     now = now or utc_now()
-    for sql in (
-            "SELECT credits, sampled_at FROM credit_samples "
-            "ORDER BY id DESC LIMIT 1",
-            "SELECT sm_current_credits, polled_at FROM meters_current"):
+    live = None
+    for sql in ("SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+                "ORDER BY id DESC LIMIT 1",
+                "SELECT epoch_id FROM meters_current WHERE id = 1"):
         try:
-            row = conn.execute(sql).fetchone()
+            found = conn.execute(sql).fetchone()
         except sqlite3.Error:
             continue
+        if found is not None and found[0] is not None:
+            live = int(found[0])
+            break
+    for with_epoch, plain in (
+            ("SELECT credits, sampled_at, epoch_id FROM credit_samples "
+             "ORDER BY id DESC LIMIT 1",
+             "SELECT credits, sampled_at FROM credit_samples "
+             "ORDER BY id DESC LIMIT 1"),
+            ("SELECT c7_current_credits, polled_at, epoch_id "
+             "FROM meters_current",
+             "SELECT c7_current_credits, polled_at FROM meters_current"),
+            ("SELECT sm_current_credits, polled_at, epoch_id "
+             "FROM meters_current",
+             "SELECT sm_current_credits, polled_at FROM meters_current")):
+        try:
+            row = conn.execute(with_epoch).fetchone()
+        except sqlite3.Error:
+            try:      # a database from before the epoch column
+                row = conn.execute(plain).fetchone()
+            except sqlite3.Error:
+                continue
         if row is None or row[0] is None or row[1] is None:
             continue
+        if (len(row) > 2 and row[2] is not None and live is not None
+                and int(row[2]) != live):
+            continue                    # a KNOWN other cabinet's figure
         age = conn.execute(
             "SELECT (julianday(?) - julianday(datetime(?))) * 86400.0",
             (now, row[1])).fetchone()[0]
