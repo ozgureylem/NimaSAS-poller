@@ -51,12 +51,19 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 UNITS = ("nimasas-poller.service", "nimasas-gateway-client.service",
          "nimasas-db-maintain.service", "nimasas-db-maintain.timer",
-         "nimasas-release-apply.service", "nimasas-release-apply.path")
+         "nimasas-release-apply.service", "nimasas-release-apply.path",
+         "nimasas-hostname.service", "nimasas-hostname.path")
 # Enabled by `install` itself, on a master image too. It is not a service
 # that polls or connects: it watches for one file, which only a
 # commissioned client told by its server ever writes. Without it the
 # server cannot update this gateway (gateway/update.py).
-ALWAYS_ON = ("nimasas-release-apply.path",)
+#
+# The hostname watcher is the same kind of thing (2026-12-06): it watches
+# for one file, which the poller writes when the cabinet's asset number
+# gives this gateway a different name (RamSys + the asset padded to six).
+# A root-owned step with no arguments then sets it. Without the watcher
+# the poller's request is written and nothing ever reads it.
+ALWAYS_ON = ("nimasas-release-apply.path", "nimasas-hostname.path")
 # What commissioning enables, in the order it should.
 ENABLE = ("nimasas-poller.service", "nimasas-gateway-client.service",
           "nimasas-db-maintain.timer")
