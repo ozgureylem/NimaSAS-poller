@@ -1690,7 +1690,25 @@ CREATE TABLE IF NOT EXISTS machine_epochs (
     asset_number INTEGER,
     sas_version TEXT,
     detail TEXT,
-    acknowledged_at TEXT           -- set by the CMS, never by the gateway
+    acknowledged_at TEXT,          -- set by the CMS, never by the gateway
+    -- WHEN THIS ROW'S NAME WAS LAST CONFIRMED BY A READ, not when the row
+    -- was written. The other agent's finding, 2026-12-03, and the operator
+    -- authorised the field on both sides the same day.
+    --
+    -- identity_changed() compares only fields BOTH readings carry, so a
+    -- cabinet that answers meter polls and gives NO serial and NO asset
+    -- produces "no change": the open epoch goes on claiming the PREVIOUS
+    -- cabinet, with live meters under it. looks_cleared() does not catch
+    -- that (meters differ, they do not go to zero) and the meter-decrease
+    -- check only arms a history burst. A host that addresses a cabinet by
+    -- its ASSET NUMBER then resolves it to the gateway that has LEFT that
+    -- asset, because it is the only one claiming it -- which puts an AFT
+    -- credit transfer on the wrong cabinet, and can expel a swap pair.
+    --
+    -- So the claim carries its own age. A name not re-read since the last
+    -- boot or link recovery is NOT a claim, and the server is free to
+    -- refuse to act on it. NULL means never confirmed.
+    identity_read_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_machine_epochs_unack
@@ -3752,12 +3770,82 @@ def open_epoch(conn, now: str, reason: str, identity: dict, detail: str) -> int:
     """Close the open epoch, start a new one, return its id."""
     conn.execute(
         "UPDATE machine_epochs SET ended_at = ? WHERE ended_at IS NULL", (now,))
+    # THE NAME IS ONLY FRESH IF THERE IS A NAME. An epoch that opens with
+    # both fields blank has confirmed nothing, so identity_read_at stays
+    # NULL rather than recording the moment we failed to learn anything --
+    # which is the whole point of the column.
+    named = any(identity.get(f) is not None
+                for f in ("serial_number", "asset_number"))
     cursor = conn.execute(
         "INSERT INTO machine_epochs (started_at, reason, serial_number, "
-        "asset_number, sas_version, detail) VALUES (?, ?, ?, ?, ?, ?)",
+        "asset_number, sas_version, detail, identity_read_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (now, reason, identity.get("serial_number"), identity.get("asset_number"),
-         identity.get("sas_version"), detail))
+         identity.get("sas_version"), detail, now if named else None))
     return int(cursor.lastrowid)
+
+
+def confirm_identity_read(conn: sqlite3.Connection, now: str,
+                          identity: dict) -> bool:
+    """Stamp the open epoch's name as RE-READ, if this read confirms it.
+
+    Called only where a read actually named the cabinet. A read that named
+    nothing must never refresh the claim -- that is the case the column
+    exists for, and refreshing on a blank read would make a stale claim
+    look fresh for ever.
+
+    The read also has to AGREE. A contradicting read is a machine change
+    and `maintain_epoch` opens an epoch for it; refreshing the old row's
+    freshness on the way past would date a name that is about to be
+    replaced.
+    """
+    named = any(identity.get(f) is not None
+                for f in ("serial_number", "asset_number"))
+    if not named:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT id, serial_number, asset_number FROM machine_epochs "
+            "WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return False
+    epoch_id, serial, asset = row
+    read_serial = usable_serial(identity)
+    read_asset = usable_asset(identity)
+    if serial is not None and read_serial is not None and serial != read_serial:
+        return False
+    if asset is not None and read_asset is not None and int(asset) != read_asset:
+        return False
+    try:
+        conn.execute(
+            "UPDATE machine_epochs SET identity_read_at = ? WHERE id = ?",
+            (now, epoch_id))
+    except sqlite3.Error:
+        return False
+    return True
+
+
+def identity_claim(conn: sqlite3.Connection) -> dict | None:
+    """The open epoch's name and HOW OLD that name is. One read, for the
+    server client.
+
+    `stale` is the answer the caller usually wants: the name has not been
+    confirmed since this run began, so nothing may be routed on it.
+    """
+    try:
+        row = conn.execute(
+            "SELECT id, serial_number, asset_number, started_at, "
+            "identity_read_at FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {"epoch_id": row[0], "serial_number": row[1],
+            "asset_number": row[2], "epoch_started_at": row[3],
+            "identity_read_at": row[4], "stale": row[4] is None}
 
 
 
@@ -3962,6 +4050,25 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # and the INSERT naming these columns would fail on every
     # interrogation. Existing rows keep NULL, which reads as "never
     # asked" -- exactly true, because nothing asked before today.
+    # THE IDENTITY CLAIM'S AGE, added 2026-12-03 on the operator's
+    # authorisation after the other agent found that a gateway moved onto a
+    # cabinet which gives no serial and no asset goes on claiming the
+    # previous one. Existing rows keep NULL, which reads as "never
+    # confirmed" -- and that is the honest answer for a row written before
+    # anything recorded the read, not a reason to backfill a freshness we
+    # cannot vouch for. A running gateway re-stamps it on its next
+    # successful identity read, which is at most IDENTITY_CHECK_CYCLES away
+    # and immediately on the first cycle of a run.
+    columns = {row[1] for row in conn.execute(
+        "PRAGMA table_info(machine_epochs)")}
+    if columns and "identity_read_at" not in columns:
+        conn.execute(
+            "ALTER TABLE machine_epochs ADD COLUMN identity_read_at TEXT")
+        print("migrated: added identity_read_at to machine_epochs "
+              "(existing rows keep NULL -- the name was never confirmed by "
+              "a recorded read, so the server must treat it as no claim "
+              "until the next read)")
+
     columns = {row[1] for row in conn.execute(
         "PRAGMA table_info(interrogations)")}
     for column, kind in (("accounting_denomination", "INTEGER"),
@@ -4339,6 +4446,25 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
                           f"{FORCE_IDENTITY_MAX_ATTEMPTS} cycles after the "
                           "link came back. Whatever is on this cable is "
                           "being logged under the open epoch.")
+                    # AND THE NAME IS NOW A STALE CLAIM, SAID OUT LOUD.
+                    #
+                    # Nothing here is cleared: the epoch keeps its serial
+                    # and asset, because they are still the best guess and
+                    # erasing them would lose the commissioning path
+                    # learn_identity exists for. What does NOT happen is
+                    # the refresh -- identity_read_at keeps the moment the
+                    # name was last actually confirmed, so the server can
+                    # see that this claim predates the link recovery and
+                    # refuse to route an AFT push on it.
+                    claim = identity_claim(conn)
+                    if claim is not None:
+                        print(f"[{now}] the open epoch still claims serial "
+                              f"{claim['serial_number']}, asset "
+                              f"{claim['asset_number']}, last CONFIRMED "
+                              f"{claim['identity_read_at'] or 'never'}. "
+                              "That claim is now older than the link "
+                              "recovery, so the server should treat it as "
+                              "no claim rather than route anything on it.")
                 else:
                     # SAY THAT IT RAN, AND WHAT IT FOUND.
                     #
@@ -4374,6 +4500,12 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
             print(f"[{now}] epoch {state.epoch_id} learned its {gained} "
                   f"(it opened without one). Same cabinet, same epoch -- "
                   f"a name arriving late is not a machine change.")
+        # THE CLAIM'S AGE. Only a read that NAMED the cabinet refreshes it,
+        # and only if it agrees with the open epoch -- see
+        # confirm_identity_read. A blank read leaves the claim stale, which
+        # is exactly the signal the server needs when a gateway has been
+        # moved onto a cabinet that will not say what it is.
+        confirm_identity_read(conn, now, identity)
         changed = identity_changed(state.identity, identity)
         # A READ THAT NAMED NOTHING MUST NOT ERASE WHAT WE KNEW.
         #
