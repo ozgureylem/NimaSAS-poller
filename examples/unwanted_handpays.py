@@ -97,6 +97,9 @@ TICKET_PRINTED = 0x3D
 AFT_CASHOUT_REQUEST = 0x6A       # §8.7 stage 1, runs on EVERY cashout
 AFT_WIN_CASHOUT_REQUEST = 0x6B
 
+OPTIONS_CHANGED = 0x3C           # "operator changed options" (§8b's only signal)
+OPERATOR_MENU_ENTERED = 0x84     # someone is in the menu where limits live
+
 PRINTER_FAULTS = (0x60, 0x61, 0x75, 0x77, 0x78)
 
 # Recorded, never treated as a fault. Worth knowing which cabinets are
@@ -319,20 +322,29 @@ def find_unwanted(conn, since=None, until=None,
 #
 # It is falsifiable, and the operator is the one who made it so:
 #
-#   "Ticket printer limit can be changed without ram clear; ONLY IF THERE'S
-#    NO CREDIT LEFT ON THE MACHINE."
+#   "Printer limits are set on the machine, management discretion ...
+#    Ticket printer limit can be changed without ram clear; only if
+#    there's no credit left on the machine."
 #
 # A ticket that PRINTED proves the limit was at least that amount at that
-# moment. A limit cannot move while credit is on the machine. So a no-0x57
-# handpay for LESS than a ticket printed earlier, with the credit meter
-# never reaching zero in between, CANNOT be the cabinet's limit -- the
-# limit had no opportunity to drop that far.
+# moment. A limit lives in the machine's own menu, so moving one needs a
+# person at the cabinet -- which raises 0x3C "operator changed options",
+# inside an 0x84/0x85 menu pair. So a no-0x57 handpay for LESS than a
+# ticket printed earlier, with NOBODY having touched the options in
+# between, CANNOT be the cabinet's limit: it had no opportunity to drop.
 #
 #   limit-impossible
 #       0x66 -> 0x51, no 0x57             but a LARGER ticket printed
-#       earlier in the same credit        earlier and credit never hit
-#       continuity window                 zero, so no limit explains it.
-#                                         A FAULT WEARING A LIMIT'S SHAPE.
+#       and no 0x3C or 0x84 between       earlier, so no limit explains
+#       that print and this lockup        it. A FAULT WEARING A LIMIT'S
+#                                         SHAPE.
+#
+# THE FIRST VERSION OF THIS GATED ON THE CREDIT METER AND WAS WRONG.
+# Zero credit is NECESSARY for a limit change and useless as a gate,
+# because printing a ticket IS cashing out: a zero reading follows almost
+# every print, so the gate stood open almost always and would have missed
+# the one case below. The licence had to be the operator's ACTION, not the
+# meter's value. The reading is still worth printing; it decides nothing.
 #
 # MEASURED, not hypothetical. A lockup with no validation request landed
 # thirty-one seconds after a ticket for nearly three times its amount
@@ -384,11 +396,12 @@ WHERE = {
     # A FAULT WEARING A LIMIT'S SHAPE -- see the fifth case in the taxonomy.
     "limit-impossible": "NO VALIDATION REQUEST, WHICH NORMALLY MEANS THE "
                         "CABINET'S OWN LIMIT -- BUT A LARGER TICKET PRINTED "
-                        "EARLIER AND THE CREDIT METER NEVER REACHED ZERO IN "
-                        "BETWEEN. A ticket-out limit can only be changed "
-                        "with no credit on the machine (operator, "
-                        "2026-12-03), so the limit had no opportunity to "
-                        "drop that far. The absence of the 0x57 is "
+                        "EARLIER AND NOBODY TOUCHED THE MACHINE'S OPTIONS "
+                        "IN BETWEEN -- no 0x3C and no operator menu. A "
+                        "ticket-out limit lives in the cabinet's own menu "
+                        "and needs a person there to move it (operator, "
+                        "2026-12-03), so it had no opportunity to drop that "
+                        "far. The absence of the 0x57 is "
                         "therefore the event being LOST, not the cabinet "
                         "declining to ask -- a host-silent fault in "
                         "disguise. Measured on 2026-11-11, section 14f",
@@ -535,11 +548,13 @@ def printed_larger_before(conn, at: str, amount, window: float = 86400.0):
 def credit_reached_zero_between(conn, a: str, b: str):
     """Did the credit meter read ZERO between `a` and `b`?
 
-    True / False / None, and NONE IS THE IMPORTANT ONE. The operator's rule
-    is that a ticket-out limit can only be changed with no credit on the
-    machine, so a zero reading in the window is the licence for the limit to
-    have moved. No samples covering the window means WE CANNOT TELL, and
-    this tool will not convert "cannot tell" into an accusation.
+    True / False / None. **NOT the licence, and the first version of this
+    tool wrongly used it as one.** The operator's rule -- a ticket-out limit
+    can only be changed with no credit on the machine -- is NECESSARY and
+    not discriminating: printing a ticket IS cashing out, so a zero reading
+    follows almost every print and the gate it produced was open almost
+    always. It would have missed the one case this check was built for.
+    Kept because the reading is worth reporting, never consulted to decide.
     """
     try:
         rows = conn.execute(
@@ -558,18 +573,54 @@ def credit_reached_zero_between(conn, a: str, b: str):
     return False if covered else None
 
 
+def someone_changed_options_between(conn, a: str, b: str):
+    """Was the limit free to move between `a` and `b`? True / False / None.
+
+    THIS IS THE LICENCE, and it is an event rather than a meter. A limit
+    lives in the machine's own menu, so changing one needs a person at the
+    cabinet -- which raises `0x3C` "operator changed options", and sits
+    inside an `0x84`/`0x85` menu pair. §8b: *"The 0x3C at 20:11:07 was this
+    change."* Both codes are accepted, because a 0x3C can be lost and the
+    menu pair is the wider net.
+
+    None means the event stream cannot answer, and nothing is claimed then.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT occurred_at, exception_code FROM machine_events "
+            "WHERE exception_code IN (?, ?)",
+            (OPTIONS_CHANGED, OPERATOR_MENU_ENTERED)).fetchall()
+    except sqlite3.Error:
+        return None
+    for at, _code in rows:
+        before = _seconds(a, at)
+        after = _seconds(at, b)
+        if before is None or after is None:
+            continue
+        if before >= 0 and after >= 0:
+            return True
+    return False
+
+
 def limit_is_impossible(conn, at: str, amount, window: float = 86400.0):
     """Can the cabinet's own limit NOT explain this no-0x57 lockup?
 
     Returns (printed_at, printed_amount) when a larger ticket printed
-    earlier AND the credit meter is known never to have reached zero in
-    between -- so the limit had no opportunity to drop. None otherwise,
-    including whenever the credit history cannot answer.
+    earlier AND nobody touched the machine's options in between -- so the
+    limit had no opportunity to drop. None otherwise, including whenever the
+    event stream cannot answer.
+
+    THE RESIDUAL RISK, named rather than hidden: a LOST 0x3C would license a
+    change this check cannot see, and produce a false accusation. That is
+    the acceptable direction here, because the verdict is "look at this",
+    not "money is wrong" -- and 0x3C is queued in non-volatile storage
+    (§2.2.1) and re-interrogated, so it is far harder to lose than the 0x66
+    this whole check exists to compensate for.
     """
     larger = printed_larger_before(conn, at, amount, window)
     if larger is None:
         return None
-    if credit_reached_zero_between(conn, larger[0], at) is not False:
+    if someone_changed_options_between(conn, larger[0], at) is not False:
         return None                     # it could have moved, or we cannot tell
     return larger
 
