@@ -574,6 +574,17 @@ CREATE TABLE IF NOT EXISTS activity_state (
     -- the carve-out could never have fired.
     card_number TEXT,
     card_in_at TEXT,
+    -- THE GAMES COUNT WHEN A RESERVE BEGAN, or NULL when none is
+    -- standing. The idle-timer hold ends only on play that postdates
+    -- this mark, never on play that merely arrived in the same cycle.
+    --
+    -- Operator, 2026-12-05: *"a session open when a cabinet is reserved
+    -- never closes by any timer. It can be reserved for days if
+    -- necessary."* The mark is what keeps that true while still letting
+    -- the timers resume once the attendant has cleared the reserve --
+    -- which SAS never tells the gateway about, and which the poller's
+    -- own sticky flag deliberately never un-sets.
+    reserve_games_mark INTEGER,
     updated_at TEXT
 );
 
@@ -760,6 +771,9 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
         if column not in have:
             conn.execute(f"ALTER TABLE activity_state ADD COLUMN "
                          f"{column} TEXT")
+    if "reserve_games_mark" not in have:
+        conn.execute("ALTER TABLE activity_state ADD COLUMN "
+                     "reserve_games_mark INTEGER")
     # The same for `segment_state`'s extra boundary marks. A gateway that
     # ran yesterday's build has the table with games_at_boundary only.
     have = {row[1] for row in conn.execute(
@@ -1493,11 +1507,55 @@ def evaluate(conn: sqlite3.Connection, *, snap: Snapshot, credit: int | None,
     # point 3 of the decided rule -- instead of resuming a count that had
     # been running all along. Done before the timers are considered, and
     # it holds all three at once because they all measure from this mark.
-    if out_of_service:
+    if out_of_service and not _reserve_is_over(conn, games_now):
         live.last_activity_mono = mono
         write_live(conn, live, now=now)
         return did + ["idle timers held: the cabinet is out of service by "
                       "the attendant"]
+    if out_of_service:
+        # THE HOLD ENDS ONLY ON PLAY THAT POSTDATES THE RESERVE, and the
+        # mark is what makes that safe.
+        #
+        # HIS RULING FIRST, because it governs: *"a session open when a
+        # cabinet is reserved never closes by any timer. It can be
+        # reserved for days if necessary."* So nothing here may shorten a
+        # reserve, and a reserve of days is correct.
+        #
+        # WHAT IS NOT COVERED BY THAT. The poller's
+        # `state.attendant_out_of_service` is STICKY FOR THE RUN by
+        # design: `send_startup` re-enables a machine disabled "by any
+        # other means", so a gateway that cleared it on a timer would put
+        # a locked-out cabinet back on the floor against the attendant,
+        # and SAS gives no "back in service" event. Correct for that
+        # purpose. But it means that once a cabinet has EVER been
+        # reserved in a run, the hold moves the activity mark forward on
+        # every later cycle -- so after the attendant clears the reserve
+        # and a customer plays and leaves, no idle timer can ever fire
+        # again and only S-01 at zero credit can close the session.
+        #
+        # A CABINET OUT OF SERVICE CANNOT BE PLAYED, so a game played
+        # after the reserve began is positive evidence it has ended. It
+        # is measured against the games count AT THE RESERVE'S START, not
+        # against the previous cycle: a first version compared cycles, and
+        # a games jump arriving in the SAME cycle as the reserve would
+        # have ended the hold at the very start of a genuine reserve --
+        # against his ruling, at the worst moment.
+        #
+        # IT WRITES NO ROW. His other ruling: *"A reserve left standing
+        # too long is the SERVER's reminder to raise, from the reserve_on
+        # row, not a close here."* The gateway never sees the attendant
+        # clear it, so it does not claim to.
+        # THE MARK IS NOT CLEARED HERE, and a first version did clear it.
+        # `_reserve_is_over` answers False for a mark of NULL -- which has
+        # to mean "no reserve start was recorded, so hold", the
+        # conservative reading of his *"days if necessary"*. Clearing the
+        # mark therefore made the NEXT cycle hold all over again, with the
+        # sticky flag still set: the resume lasted exactly one cycle.
+        # Leaving it, the count stays above it and the reserve stays over
+        # until a new one re-marks it.
+        did.append("idle timers resumed: a game was played AFTER the "
+                   "reserve began, so the cabinet is back in service "
+                   "whatever the sticky out-of-service flag still says")
 
     # Activity for the idle timers. The games-played meter moving is the
     # operator's own measure of play, and it catches what a credit
@@ -1900,6 +1958,44 @@ def write_activity(conn: sqlite3.Connection, *, games: int | None,
         (games, params_version, now or utc_now()))
 
 
+# A mark below any possible games count: the reserve is over. Distinct
+# from NULL, which means no reserve start was recorded and so holds.
+_RESERVE_OVER = -1
+
+
+def _reserve_is_over(conn: sqlite3.Connection,
+                     games_now: int | None) -> bool:
+    """Has a game been played since the reserve began?
+
+    A cabinet out of service cannot be played, so a game ABOVE the mark
+    taken when the reserve started is positive evidence that the reserve
+    has ended. No mark means nothing recorded a reserve start -- then the
+    hold stands, which is the conservative answer and keeps his *"days if
+    necessary"* intact.
+    """
+    try:
+        row = conn.execute("SELECT reserve_games_mark FROM activity_state "
+                           "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None or row[0] is None or games_now is None:
+        return False
+    return int(games_now) > int(row[0])
+
+
+def mark_reserve_start(conn: sqlite3.Connection, games_now: int | None,
+                       now: str | None = None) -> None:
+    """Record the games count a reserve began at. Called beside the
+    `reserve_on` row, so the two cannot disagree."""
+    try:
+        conn.execute("UPDATE activity_state SET reserve_games_mark = ?, "
+                     "updated_at = ? WHERE id = 1",
+                     (None if games_now is None else int(games_now),
+                      now or utc_now()))
+    except sqlite3.Error:
+        pass
+
+
 def read_standing_card(conn: sqlite3.Connection) -> tuple[str | None,
                                                            str | None]:
     """(the card in the reader now, when it went in), or (None, None).
@@ -2138,6 +2234,19 @@ def note_reserve(conn: sqlite3.Connection, *, snap: Snapshot,
     server's job, from these rows; the gateway only says what it saw.
     """
     live = read_live(conn)
+    if on:
+        # The mark the idle-timer hold is measured against, taken from the
+        # SAME reading the row carries, so a games jump arriving in this
+        # cycle cannot look like play that postdates the reserve.
+        mark_reserve_start(conn, snap.values.get(GAMES_PLAYED_COLUMN),
+                           now=now)
+    else:
+        # An explicit reserve_off -- which the gateway never writes itself,
+        # but the server can push through `take_inbox`. The mark goes
+        # BELOW any possible count rather than to NULL, because NULL means
+        # "no reserve recorded" and would hold the timers instead of
+        # releasing them.
+        mark_reserve_start(conn, _RESERVE_OVER, now=now)
     return write_session_event(
         conn, session_seq=live.session_seq if live.open else None,
         kind="reserve_on" if on else "reserve_off",
@@ -2503,6 +2612,11 @@ def record_movement(conn: sqlite3.Connection, *, movement: str,
         # `meter_delta` row IS eligible: the money really did arrive and
         # the event was simply never seen, which is the one case the net
         # exists to catch.
+        # THE EPOCH, when the caller did not name one. See `current_epoch`:
+        # the poller's five money paths have no `state` in scope, so
+        # without this every ledger row is attached to no epoch at all.
+        if epoch_id is None:
+            epoch_id = current_epoch(conn)
         standing = credit_now(conn, snap)
         # A credit reading must exist from SOME source before a session can
         # be opened here -- `credit_now` takes the LP 0x1A sampler or C-7's
@@ -2674,6 +2788,24 @@ def reconcile_to_meters(conn: sqlite3.Connection, values: dict, *,
                 # detection owns that; inventing a movement from it would
                 # book money that never moved.
                 continue
+            unpriced = _unpriced_since(conn, movement, since)
+            if unpriced:
+                # AN EVENT ROW EXISTS AND ITS AMOUNT IS UNKNOWN, so this
+                # net cannot tell how much of the meter movement that row
+                # already explains -- and anything it infers here is a
+                # SECOND row for money that moved once. It stands down and
+                # says so, which is the operator's rule applied to a
+                # ledger: *"i prefer false refusal than falsely accepting
+                # an outcome unknown"*. A missed event is a row late; a
+                # double row is money that never moved.
+                said.append(
+                    f"net stood down on {movement}: the meter moved "
+                    f"{moved} credits and {unpriced} row(s) in this window "
+                    f"carry no amount, so how much they explain is not "
+                    f"known. No meter_delta row -- a second row for one "
+                    f"movement is worse than a late one. This clears when "
+                    f"the movement's amount is known (LAB-PENDING 43).")
+                continue
             ledgered = _ledgered_since(conn, movement, since)
             residual = moved - ledgered
             if residual < MIN_RESIDUAL_CREDITS:
@@ -2703,6 +2835,39 @@ def _meters_at_last_check_at(conn: sqlite3.Connection) -> str | None:
     row = conn.execute(
         "SELECT meters_at_check_at FROM segment_state WHERE id = 1").fetchone()
     return None if row is None else row[0]
+
+
+def current_epoch(conn: sqlite3.Connection) -> int | None:
+    """The machine epoch this gateway is in now, or None. A local SELECT.
+
+    WHY THIS EXISTS, found by Fable running their reader on real rows
+    (2026-12-04): none of the five `record_movement` call sites in the
+    poller passes an `epoch_id`, because `state` is not in scope at any of
+    them -- they are called from ticket, handpay, bill and AFT handlers
+    several frames below the cycle. So every ledger row, and the `open`
+    row a money-in writes, was stored attached to NO epoch. Their reader
+    papered over it from `ingest.epoch_id`, which the server resolves; the
+    gateway's own record -- the witness of last resort -- had the hole.
+
+    Threading `state` through five call chains would have fixed the five
+    and missed the sixth the next time somebody added one. The epoch is
+    MACHINE-LEVEL state the gateway already owns, so the fix belongs here:
+    `machine_epochs` defines the current epoch as the row that has not
+    ended, and `meters_current` carries what the last cycle stamped as a
+    second source. No poll, no new argument, and a caller that DOES know
+    its epoch still overrides it.
+    """
+    for sql in (
+            "SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            "SELECT epoch_id FROM meters_current WHERE id = 1"):
+        try:
+            row = conn.execute(sql).fetchone()
+        except sqlite3.Error:
+            continue
+        if row is not None and row[0] is not None:
+            return int(row[0])
+    return None
 
 
 def accounting_denomination(conn: sqlite3.Connection) -> int | None:
@@ -2744,6 +2909,32 @@ def _ledgered_since(conn: sqlite3.Connection, movement: str,
         "WHERE movement = ? AND amount_cents IS NOT NULL "
         "AND occurred_at > COALESCE(?, '')", (movement, since)).fetchone()
     return int(total[0] // denom) if total else 0
+
+
+def _unpriced_since(conn: sqlite3.Connection, movement: str,
+                    since: str | None) -> int:
+    """Rows of this movement in the window whose AMOUNT is unknown.
+
+    THIS IS WHY THE NET USED TO DOUBLE-RECORD EVERY BILL. The 0x4F event
+    path writes `amount_cents` NULL, because the face value behind a
+    denomination code is not known on this floor yet (LAB-PENDING 43).
+    `_ledgered_since` sums only non-NULL amounts, so a bill the event
+    path had ALREADY ledgered contributed zero, the net saw the whole
+    meter movement as unexplained, and a second `meter_delta` row went in
+    beside the first.
+
+    Fable found it on 2026-12-04 and read it as an ordering race -- the
+    sweep seeing a bill before its event -- and therefore rare, since
+    0x4F normally comes first. **It is not a race.** Reproduced
+    2026-12-05 in the OTHER order too: event first, sweep second, two
+    rows. Every bill, every cabinet, in either order, with sessions now on
+    by default on both gateways.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) FROM money_events "
+        "WHERE movement = ? AND amount_cents IS NULL "
+        "AND occurred_at > COALESCE(?, '')", (movement, since)).fetchone()
+    return int(row[0]) if row else 0
 
 
 def reconcile_ready(conn: sqlite3.Connection) -> bool:

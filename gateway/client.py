@@ -47,6 +47,7 @@ import getpass
 import json
 import os
 import select
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -770,6 +771,24 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
         disk_critical = stat.f_bavail * stat.f_frsize < 32 * 1024 * 1024
     except (AttributeError, OSError):      # no statvfs on Windows
         disk_critical = None
+    # THE SAME DISK AS NUMBERS. `disk_critical` only speaks under 32 MB
+    # free, which is too late to do anything about. With the figures the
+    # server can see a gateway filling weeks ahead -- one that has been
+    # cut off from it, say, and so is pruning nothing, because a gateway
+    # only deletes rows the server has confirmed it holds.
+    disk = None
+    try:
+        usage = shutil.disk_usage(os.path.dirname(os.path.abspath(db_path)))
+        size = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                size += os.path.getsize(db_path + suffix)
+            except OSError:
+                pass
+        disk = {"free_bytes": usage.free, "total_bytes": usage.total,
+                "db_bytes": size}
+    except OSError:
+        pass
     try:
         pool = pool_status(conn, low_water=POOL_LOW_WATER)
     except sqlite3.OperationalError:
@@ -808,6 +827,7 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
         # hears about a dead poller from a live client.
         "sas_link": sas_link_status(conn),
         "disk_critical": disk_critical,
+        "disk": disk,
         # IS THIS GATEWAY BEING MAINTAINED, and if not, why not. Added
         # 2026-11-26 after the lab gateway ran six days with no maintenance
         # timer installed -- service active, link up, heartbeat green, and

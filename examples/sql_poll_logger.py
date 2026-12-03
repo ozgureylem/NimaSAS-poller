@@ -5277,6 +5277,36 @@ POOL_STALE_ROW_INTERVAL_S = 3600.0
 POOL_STALE_PRINT_INTERVAL_S = 900.0
 
 
+# Never more than half the card. Operator, 2026-12-05: *"I don't want to
+# use more than %50 of the available capacity of the SD card."*
+DB_SHARE_OF_CARD_WARNING = 0.50
+
+
+def _db_bytes_and_capacity(conn) -> tuple[int | None, int | None]:
+    """(bytes the database occupies, bytes the filesystem holds in all).
+
+    The database plus its `-wal` and `-shm`, because those are on the same
+    card and a WAL can be large. (None, None) if it cannot be read -- a
+    guard that cannot measure says nothing rather than guessing.
+    """
+    import os
+    import shutil
+    try:
+        row = conn.execute("PRAGMA database_list").fetchall()
+        path = next((r[2] for r in row if r[1] == "main" and r[2]), None)
+        if not path:
+            return None, None
+        used = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                used += os.path.getsize(path + suffix)
+            except OSError:
+                pass
+        return used, shutil.disk_usage(os.path.dirname(path) or ".").total
+    except Exception:                                           # noqa: BLE001
+        return None, None
+
+
 def _check_pool_age(conn: sqlite3.Connection, now: str, *, max_age_hours: float,
                     state: "PollState | None" = None,
                     monotonic_fn=time.monotonic) -> None:
@@ -7285,7 +7315,41 @@ def _dispatch_exception(
             # un-lock it, and SAS gives us no "back in service" event to
             # clear it with.
             if int(exception_code) == ATTENDANT_OUT_OF_SERVICE_EXCEPTION:
+                already = state.attendant_out_of_service
                 state.attendant_out_of_service = True
+                # THE RESERVE ROW, which is what the server's reminder
+                # reads. Asked for repeatedly by the other agent from
+                # 2026-12-02: `note_reserve()` existed with no caller, so
+                # the reserve PAUSE worked and no `reserve_on` row was
+                # ever written -- their `reserve_long` sweep had nothing
+                # to read, and it was the only thing between the operator
+                # and the reminder he asked for.
+                #
+                # ONLY ON THE TRANSITION, not on every repeat of the
+                # exception: a cabinet can announce it more than once and
+                # a reminder counts rows.
+                #
+                # There is no `reserve_off` here, and that is his ruling:
+                # *"A reserve left standing too long is the SERVER's
+                # reminder to raise, from the reserve_on row, not a close
+                # here."* SAS gives the gateway no "back in service"
+                # event, so it does not claim one.
+                if not already:
+                    try:
+                        import play_sessions
+                        if play_sessions.snapshot_fields(conn):
+                            play_sessions.note_reserve(
+                                conn,
+                                snap=play_sessions.snapshot_from_current(conn),
+                                occurred_at=now, on=True,
+                                epoch_id=play_sessions.current_epoch(conn),
+                                credit=play_sessions.latest_credit(conn),
+                                now=now)
+                    except Exception:                       # noqa: BLE001
+                        # Bookkeeping beside a machine event. A fault here
+                        # costs the row and nothing else, the same rule
+                        # every other ledger call site follows.
+                        pass
         cur = conn.execute(
             "INSERT INTO machine_events (occurred_at, exception_code, description, "
             "source, rte_fields) VALUES (?, ?, ?, ?, ?)",
@@ -9574,6 +9638,45 @@ def poll_and_log(
                 f"--db-size-warning-mb {db_size_warning_mb} — check available space on its partition. "
                 "This tool never deletes ticket/event rows to free space; see the module docstring."
             )
+        # THE SECOND GUARD, AND IT IS THE ONE THAT FIRES ON A SMALL CARD.
+        #
+        # His decision, 2026-12-05, when asked whether 750 MB means
+        # anything on a 2 GB card: *"I am not willing to take any risks,
+        # also I don't want to use more than %50 of the available capacity
+        # of the SD card. I prefer loud warnings when database exceeds 750
+        # MB, because it's a sign that something isn't working properly.
+        # Otherwise maintenance would have pruned, vacuumed and shrunk the
+        # db size already. So yes, even the SD card is 16GB, i still
+        # prefer 750MB size warning."*
+        #
+        # So the 750 MB figure is NOT a function of card size: it is a
+        # tripwire that says MAINTENANCE IS NOT WORKING, and it stays
+        # fixed. But his other sentence is a second rule -- never more
+        # than half the card -- and on a small card the absolute tripwire
+        # can be UNREACHABLE: the other agent's arithmetic, which is what
+        # prompted this, is that a 2 GB card with ~600 MB free fills
+        # before the database can ever reach 750 MB, so the only warning
+        # would be a failed write.
+        #
+        # Half the card is therefore checked as well, from the real
+        # filesystem rather than from an assumed image size. Both fire
+        # independently: whichever is crossed first is the one that
+        # matters, and on a 2 GB card that is this one at ~1 GB.
+        used, total = _db_bytes_and_capacity(conn)
+        if used is not None and total:
+            share = used / total
+            if share >= DB_SHARE_OF_CARD_WARNING:
+                print(
+                    f"[{now}] WARNING: the database is "
+                    f"{used / (1024 * 1024):.1f} MB of a "
+                    f"{total / (1024 * 1024 * 1024):.2f} GB filesystem "
+                    f"({share * 100:.0f}%), at or above the "
+                    f"{DB_SHARE_OF_CARD_WARNING * 100:.0f}% of card "
+                    f"capacity the operator set as the limit. On a small "
+                    f"card this fires BEFORE "
+                    f"--db-size-warning-mb {db_size_warning_mb}, which "
+                    f"such a card may never reach at all."
+                )
 
     _check_pool_age(conn, now, max_age_hours=pool_age_alert_hours,
                     state=state, monotonic_fn=monotonic_fn)
