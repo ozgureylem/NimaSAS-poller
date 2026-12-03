@@ -604,6 +604,24 @@ CREATE TABLE IF NOT EXISTS segment_state (
     -- next one. See PLAY_METERS for what is in and what is kept out.
     coin_in_at_boundary INTEGER,
     coin_out_at_boundary INTEGER,
+    -- WHICH MACHINE EPOCH EVERY BASELINE ON THIS ROW BELONGS TO, and it
+    -- is here because of a gateway SWAP.
+    --
+    -- The operator asked on 2026-12-05 what happens when a working
+    -- gateway is swapped between two cabinets. Run, not reasoned: the
+    -- session CLOSES correctly on A3 and both its rows name their own
+    -- epoch -- but the gateway keeps its own database, so every baseline
+    -- on this row was still the PREVIOUS cabinet's. Differencing a new
+    -- cabinet's lifetime meters against them produced, on the first cycle
+    -- after a swap to a busier machine, a single `meter_delta` bill_in of
+    -- **324,000 credits that never moved**.
+    --
+    -- `reconcile_to_meters` already refuses to difference against nothing
+    -- on the first sweep of a run, for exactly this reason: *"a delta
+    -- from zero would invent the machine's whole life as one movement"*.
+    -- A new epoch is the same situation and was not treated as one. A
+    -- RAM clear opens an epoch too, so this covers that as well.
+    baseline_epoch INTEGER,
     -- The RTE accumulators. Freely updated, because this table is never
     -- drained; the drained rows take a copy at insert and never change.
     -- NULLABLE, and NULL until RTE is known to be running. Fable's
@@ -778,7 +796,8 @@ def install_schema(conn: sqlite3.Connection, c7_fields,
     # ran yesterday's build has the table with games_at_boundary only.
     have = {row[1] for row in conn.execute(
         "PRAGMA table_info(segment_state)")}
-    for column in ("coin_in_at_boundary", "coin_out_at_boundary"):
+    for column in ("coin_in_at_boundary", "coin_out_at_boundary",
+                   "baseline_epoch"):
         if column not in have:
             conn.execute(f"ALTER TABLE segment_state ADD COLUMN "
                          f"{column} INTEGER")
@@ -1963,6 +1982,42 @@ def write_activity(conn: sqlite3.Connection, *, games: int | None,
 _RESERVE_OVER = -1
 
 
+def baselines_are_this_machines(conn: sqlite3.Connection) -> bool:
+    """Do `segment_state`'s baselines belong to the cabinet in front of us?
+
+    A gateway carries its database across a swap, so the answer is no the
+    first time it polls a different cabinet. Everything differenced
+    against those baselines -- the reconciliation net and the segment
+    boundary marks -- has to stand down and re-baseline instead.
+
+    IT REFUSES ONLY ON A KNOWN CHANGE: both epochs read, and different.
+    An UNKNOWN epoch on either side is not evidence of a swap -- it is a
+    database from before this column, or a gateway that has not resolved
+    its epoch yet -- and treating unknown as "different" would stop the
+    net working and stop every segment advancing for ever. A first
+    version did exactly that and broke three tests that had no epoch set
+    up; the danger is a change that is KNOWN, not an absence.
+    """
+    try:
+        row = conn.execute("SELECT baseline_epoch FROM segment_state "
+                           "WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return True
+    stored = None if row is None or row[0] is None else int(row[0])
+    live = current_epoch(conn)
+    if stored is None or live is None:
+        return True
+    return stored == live
+
+
+def _stamp_baseline_epoch(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("UPDATE segment_state SET baseline_epoch = ? "
+                     "WHERE id = 1", (current_epoch(conn),))
+    except sqlite3.Error:
+        pass
+
+
 def _reserve_is_over(conn: sqlite3.Connection,
                      games_now: int | None) -> bool:
     """Has a game been played since the reserve began?
@@ -2038,6 +2093,16 @@ def read_boundary_marks(conn: sqlite3.Connection) -> dict[str, int | None]:
     votes with the one meter it has.
     """
     out: dict[str, int | None] = {meter: None for meter in PLAY_METERS}
+    if not baselines_are_this_machines(conn):
+        # A SWAP OR A RAM CLEAR. These marks are the previous cabinet's
+        # lifetime counters, and a vote against them is meaningless in
+        # both directions: against a BUSIER cabinet every meter looks to
+        # have leapt, and against a QUIETER one no meter can ever rise
+        # above the mark again -- so every money movement would collapse
+        # into one segment until the new cabinet outlived the old one.
+        # No marks, so no votes, and `advance_segment` re-marks from this
+        # reading.
+        return out
     for meter, column in BOUNDARY_MARKS.items():
         try:
             row = conn.execute(
@@ -2199,6 +2264,8 @@ def advance_segment(conn: sqlite3.Connection, snap: Snapshot,
             continue
         sets.append(f"{column} = ?")
         binds.append(value)
+    sets.append("baseline_epoch = ?")
+    binds.append(current_epoch(conn))
     sets.append("updated_at = ?")
     binds.append(now or utc_now())
     try:
@@ -2765,14 +2832,43 @@ def reconcile_to_meters(conn: sqlite3.Connection, values: dict, *,
                    if col and isinstance(values.get(col), int)}
         if not current:
             return []
-        if not previous:
+        same_machine = baselines_are_this_machines(conn)
+        if not previous or not same_machine:
             # First sweep of the run: nothing to difference against, and
             # a delta from zero would invent the machine's whole life as
             # one movement. Record the baseline and say nothing.
+            #
+            # AND THE SAME FOR A NEW EPOCH, which is what a gateway SWAP
+            # looks like from here. The gateway keeps its database, so the
+            # baseline is the PREVIOUS cabinet's lifetime meters; measured
+            # 2026-12-05, differencing a busier cabinet against them
+            # invented a single bill_in of 324,000 credits that never
+            # moved. A RAM clear opens an epoch too, so it is covered by
+            # the same test.
             conn.execute(
                 "UPDATE segment_state SET meters_at_check = ?, "
                 "meters_at_check_at = ? WHERE id = 1",
                 (json.dumps(current, sort_keys=True), now or utc_now()))
+            if previous and not same_machine:
+                # THE BOUNDARY MARKS GO TOO, and they have to go HERE.
+                # One `baseline_epoch` column covers every baseline on this
+                # row, and the net re-baselines on the cycle of the swap
+                # while the marks are only re-taken at the next money
+                # movement. So stamping the epoch here without clearing
+                # them left the PREVIOUS cabinet's marks looking current --
+                # my own fix's hole, caught by the test for it. Cleared,
+                # they are re-taken from the new cabinet's own reading.
+                conn.execute(
+                    "UPDATE segment_state SET games_at_boundary = NULL, "
+                    "coin_in_at_boundary = NULL, "
+                    "coin_out_at_boundary = NULL WHERE id = 1")
+            _stamp_baseline_epoch(conn)
+            if previous and not same_machine:
+                return ["the meters belong to a different machine epoch "
+                        "than the last check's baseline -- a gateway swap "
+                        "or a RAM clear. Re-baselined, and NOTHING "
+                        "inferred: a delta across that boundary is another "
+                        "cabinet's lifetime, not money that moved."]
             return []
 
         said: list[str] = []
