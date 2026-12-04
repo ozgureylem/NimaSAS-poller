@@ -4016,6 +4016,18 @@ def meter_modulus(conn: sqlite3.Connection, epoch_id: int | None,
     machine declared wider, which is the fault this table exists to
     prevent -- so the honest answer when the declaration is missing is no
     answer.
+
+    READ THIS BEFORE WIRING IT INTO ANYTHING. Nothing calls this
+    function, by design and not by neglect. This gateway corrects no
+    rollover: it records the declared widths and drains them, and the
+    remote reader corrects, reading `digits` out of the drained rows
+    rather than through here. The operator has ruled that an UNDECLARED
+    width is inferred from the reading before the drop, with a floor of
+    eight digits, and corrected -- not refused. So the refusal above is
+    this function's own contract for a caller that does not exist, and
+    putting it in a correction path here would import a policy the
+    operator has ruled against. Correct in one place or the other, never
+    in both, and never with two different rules.
     """
     if epoch_id is None:
         return None
