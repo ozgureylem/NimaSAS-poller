@@ -1704,6 +1704,18 @@ CREATE TABLE IF NOT EXISTS meter_capacities (
     -- EPOCH-KEYED, because a RAM clear or a different cabinet may declare
     -- differently, and a width read off the machine that was wheeled out
     -- is exactly the class of error epochs exist to stop.
+    -- AN id AND A synced_at, BECAUSE THE SERVER IS THE ONLY CONSUMER AND
+    -- THIS TABLE COULD NOT REACH IT. The other agent's finding, 2026-12-04,
+    -- and it was a plain design error here: `drain_tables` picks every
+    -- table with BOTH an `id` and a `synced_at`, read from the database
+    -- rather than a list -- and this one had neither, so the width was
+    -- recorded on the gateway and never sent to the side that does the
+    -- arithmetic. A table built for a remote reader and made local-only.
+    --
+    -- The composite key becomes a UNIQUE constraint so "once per (epoch,
+    -- meter)" still holds.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    synced_at TEXT,
     epoch_id INTEGER NOT NULL,
     meter_code INTEGER NOT NULL,
     bcd_bytes INTEGER NOT NULL,
@@ -1712,7 +1724,7 @@ CREATE TABLE IF NOT EXISTS meter_capacities (
     digits INTEGER NOT NULL,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    PRIMARY KEY (epoch_id, meter_code)
+    UNIQUE (epoch_id, meter_code)
 );
 
 CREATE TABLE IF NOT EXISTS machine_epochs (
@@ -3935,6 +3947,12 @@ def record_meter_capacities(conn: sqlite3.Connection, now: str,
                 "INSERT INTO meter_capacities (epoch_id, meter_code, "
                 "bcd_bytes, digits, first_seen_at, last_seen_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) "
+                # A TOUCH MUST NOT CLEAR synced_at, and that is the whole
+                # reason this clause names one column. Resetting it would
+                # re-queue every capacity on every sweep -- a drain storm
+                # for a value that cannot change -- and the server needs
+                # the WIDTH, which it already has. `last_seen_at` is for a
+                # reader here, not a fact to re-send.
                 "ON CONFLICT (epoch_id, meter_code) DO UPDATE SET "
                 "last_seen_at = excluded.last_seen_at",
                 (epoch_id, meter_code, size, size * 2, now, now))
@@ -4286,6 +4304,35 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # and the INSERT naming these columns would fail on every
     # interrogation. Existing rows keep NULL, which reads as "never
     # asked" -- exactly true, because nothing asked before today.
+    # meter_capacities GAINED AN id AND A synced_at ON 2026-12-04, hours
+    # after it was created, because without them the drain never took it and
+    # the server never saw a declared width. SQLite cannot ALTER a table
+    # into having a rowid primary key, so a database carrying the first
+    # shape is rebuilt rather than migrated.
+    #
+    # DROPPING THE ROWS IS SAFE HERE AND ALMOST NOWHERE ELSE: every width is
+    # re-declared by the machine on every C-7 sweep, so the table refills
+    # within one cycle. Nothing was on hardware between the two shapes
+    # either. If that stops being true, this needs a real migration.
+    try:
+        cols = {row[1] for row in conn.execute(
+            "PRAGMA table_info(meter_capacities)")}
+    except sqlite3.Error:
+        cols = set()
+    if cols and not {"id", "synced_at"} <= cols:
+        conn.execute("DROP TABLE meter_capacities")
+        # AND RECREATE IT, which the first version of this forgot. The
+        # startup path runs executescript(SCHEMA) BEFORE this function, so
+        # `CREATE TABLE IF NOT EXISTS` had already been a no-op on the old
+        # shape -- dropping here and stopping left the table GONE, and a
+        # test caught it. Re-running SCHEMA is safe precisely because every
+        # statement in it is IF NOT EXISTS: it creates this one and touches
+        # nothing else.
+        conn.executescript(SCHEMA)
+        print("migrated: rebuilt meter_capacities with an id and a "
+              "synced_at so the drain can take it (the machine re-declares "
+              "every width on the next C-7 sweep)")
+
     # THE IDENTITY CLAIM'S AGE, added 2026-12-03 on the operator's
     # authorisation after the other agent found that a gateway moved onto a
     # cabinet which gives no serial and no asset goes on claiming the
