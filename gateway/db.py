@@ -166,7 +166,8 @@ CREATE TABLE IF NOT EXISTS pool_fills (
     available_after INTEGER NOT NULL,  -- THE POOL SIZE, counted after the fill
     pool_epoch INTEGER,
     batch_uuid TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 -- KEEP IN STEP WITH examples/sql_poll_logger.py's SCHEMA, which defines
 -- pool_fills too because either process may reach a fresh database first.

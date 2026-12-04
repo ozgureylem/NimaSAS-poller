@@ -1214,10 +1214,12 @@ def _persist_lockout(conn, now: str, held: bool, reason: str = "") -> None:
         return
     try:
         conn.execute(
-            "INSERT INTO play_lockout (id, locked_at, pid, reason) "
-            "VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+            "INSERT INTO play_lockout (id, locked_at, pid, reason, epoch_id) "
+            "VALUES (1, ?, ?, ?, "
+            "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)) ON CONFLICT(id) DO UPDATE SET "
             "locked_at = excluded.locked_at, pid = excluded.pid, "
-            "reason = excluded.reason",
+            "reason = excluded.reason, epoch_id = excluded.epoch_id",
             (now if held else None, os.getpid(), reason or None))
         _safe_commit(conn, now)
     except sqlite3.Error:
@@ -1645,7 +1647,8 @@ POOL_FILLS_DDL = """CREATE TABLE IF NOT EXISTS pool_fills (
     available_after INTEGER NOT NULL,  -- THE POOL SIZE, counted after the fill
     pool_epoch INTEGER,
     batch_uuid TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );"""
 
 SCHEMA = f"""
@@ -1679,6 +1682,37 @@ CREATE TABLE IF NOT EXISTS meters_history (
     -- back, which is the hole in the disaster-recovery argument the
     -- retention spec rests on.
     synced_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS meter_capacities (
+    -- WHAT THE MACHINE SAYS EACH METER'S CAPACITY IS, which is the only
+    -- statement of it anybody gets. Built 2026-12-03 on his instruction,
+    -- after the other agent found they could not correct a rollover
+    -- per-meter without it.
+    --
+    -- §7.21: a meter rolling over at 99,999,999 "would therefore always
+    -- have a size byte of 04 ... A meter with a maximum capacity of 12
+    -- digits would always have a size byte of 06". So the modulus is
+    -- 10 ** digits, PER METER, and never a constant 100,000,000 -- which
+    -- is his own "remember not all meters are same length".
+    --
+    -- LP 0x2F has no size byte at all (fixed widths from Table C-7), so
+    -- LP 0x6F is the only place this is visible and the gateway is the
+    -- only thing that sees it. It was parsed and discarded on every sweep
+    -- until today.
+    --
+    -- EPOCH-KEYED, because a RAM clear or a different cabinet may declare
+    -- differently, and a width read off the machine that was wheeled out
+    -- is exactly the class of error epochs exist to stop.
+    epoch_id INTEGER NOT NULL,
+    meter_code INTEGER NOT NULL,
+    bcd_bytes INTEGER NOT NULL,
+    -- 2 * bcd_bytes, stored rather than computed so a reader needing the
+    -- modulus never has to know the encoding.
+    digits INTEGER NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (epoch_id, meter_code)
 );
 
 CREATE TABLE IF NOT EXISTS machine_epochs (
@@ -1806,7 +1840,12 @@ CREATE TABLE IF NOT EXISTS sas_link_status (
     updated_at TEXT NOT NULL,
     attempt INTEGER,              -- reconnect attempt, when reconnecting
     max_attempts INTEGER,
-    detail TEXT
+    detail TEXT,
+    -- A SINGLE-ROW STATE TABLE, so this says which cabinet the state is
+    -- ABOUT, and it is refreshed on conflict rather than kept from the
+    -- first write -- keeping the first would pin a swapped-out cabinet
+    -- for ever.
+    epoch_id INTEGER
 );
 
 -- What a full interrogation found, on first connect and after a comms gap
@@ -1884,6 +1923,11 @@ CREATE TABLE IF NOT EXISTS interrogation_games (
     paytable_name TEXT,
     progressive_levels INTEGER,
     wager_categories INTEGER,
+    -- REDUNDANT BY NORMALISATION, and carried anyway on his rule that every
+    -- row written carries the current epoch. `interrogations` is the
+    -- AUTHORITY if the two ever disagree: this row's parent is one join away
+    -- and was stamped in the same cycle.
+    epoch_id INTEGER,
     PRIMARY KEY (interrogation_id, game_number)
 );
 
@@ -1896,6 +1940,28 @@ CREATE TABLE IF NOT EXISTS poll_errors (
     -- This table spikes: handover §1 records 1,302 rows in one hour when the
     -- pool-age alert wrote one every cycle. Nothing bounded it.
     synced_at TEXT
+    -- NO epoch_id HERE YET, AND THAT IS DELIBERATE. His rule reaches this
+    -- table too; the column is withheld until it can be WRITTEN, because a
+    -- column nobody fills is worse than none -- a reader cannot tell "this
+    -- table does not track epochs" from "this row's epoch was forgotten",
+    -- which is §35's ambiguity with the sign flipped. The guard test holds
+    -- poll_errors as the one remaining gap.
+    --
+    -- Measured 2026-12-04, and the reason is worth keeping because this
+    -- looked like the easy table and was the hard one. A subquery in the
+    -- INSERT was tried first, since 31 sites in nine indentation shapes
+    -- made rewriting the SQL alone attractive. It is WRONG here: a
+    -- statement naming machine_epochs fails to PREPARE wherever that table
+    -- is absent, `_record_poll_error` swallows sqlite3.Error by design, and
+    -- a diagnostic was therefore silently LOST rather than written without
+    -- its epoch. Two tests caught it. That is exactly the failure the
+    -- helper's own docstring warns about: "a diagnostic that raises while
+    -- recording a fault turns one problem into two".
+    --
+    -- The right answer is a Python value from current_epoch_id(), which
+    -- returns None on a missing table instead of raising, and reaching it
+    -- means routing the 30 inline copies through _record_poll_error -- the
+    -- refactor that docstring already asks for. A refactor, not a column.
 );
 
 -- WHY A RUN ENDED, written to the DATABASE rather than to stdout.
@@ -1989,7 +2055,12 @@ CREATE TABLE IF NOT EXISTS play_lockout (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     locked_at TEXT,               -- NULL: no lockout is held by this gateway
     pid INTEGER,
-    reason TEXT
+    reason TEXT,
+    -- A SINGLE-ROW STATE TABLE, so this says which cabinet the state is
+    -- ABOUT, and it is refreshed on conflict rather than kept from the
+    -- first write -- keeping the first would pin a swapped-out cabinet
+    -- for ever.
+    epoch_id INTEGER
 );
 
 -- THE FRAMING STATE, ACROSS RESTARTS, because the fault IS a restart loop.
@@ -2012,7 +2083,12 @@ CREATE TABLE IF NOT EXISTS rte_framing (
     first_stuck_at TEXT,          -- when the current run of stuck starts began
     last_stuck_at TEXT,
     last_code INTEGER,            -- the general-poll byte that gave it away
-    escalated_at TEXT             -- set once, so the alert is raised not repeated per start
+    escalated_at TEXT,            -- set once, so the alert is raised not repeated per start
+    -- A SINGLE-ROW STATE TABLE, so this says which cabinet the state is
+    -- ABOUT, and it is refreshed on conflict rather than kept from the
+    -- first write -- keeping the first would pin a swapped-out cabinet
+    -- for ever.
+    epoch_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS poller_lifecycle (
@@ -2028,7 +2104,8 @@ CREATE TABLE IF NOT EXISTS poller_lifecycle (
     -- only that something restarted; this says what killed it and how it was
     -- configured, which is the difference between "the gateway is flapping"
     -- and "the gateway is flapping on a NameError in the meter sweep".
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 
 CREATE TABLE IF NOT EXISTS ticket_out_history (
@@ -2213,7 +2290,8 @@ CREATE TABLE IF NOT EXISTS lab_auto_actions (
     action TEXT NOT NULL,          -- 'handpay_reset' | 'aft_credit'
     detail TEXT,
     outcome TEXT,
-    synced_at TEXT
+    synced_at TEXT,
+    epoch_id INTEGER           -- which cabinet; see handpay_queue's note
 );
 -- pool_fills, injected from POOL_FILLS_DDL. pool_replace.py has to create
 -- it too, on a database that predates it, and one definition is the only
@@ -3334,10 +3412,13 @@ def record_rte_framing_ok(conn, now: str) -> None:
     try:
         conn.execute(
             "INSERT INTO rte_framing (id, consecutive_stuck, first_stuck_at, "
-            "last_stuck_at, last_code, escalated_at) "
-            "VALUES (1, 0, NULL, NULL, NULL, NULL) "
+            "last_stuck_at, last_code, escalated_at, epoch_id) "
+            "VALUES (1, 0, NULL, NULL, NULL, NULL, "
+            "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)) "
             "ON CONFLICT (id) DO UPDATE SET consecutive_stuck = 0, "
-            "first_stuck_at = NULL, escalated_at = NULL")
+            "first_stuck_at = NULL, escalated_at = NULL, "
+            "epoch_id = excluded.epoch_id")
         _safe_commit(conn, now)
     except sqlite3.Error:
         pass
@@ -3358,12 +3439,15 @@ def record_rte_framing_stuck(conn, now: str, code: int | None,
     try:
         conn.execute(
             "INSERT INTO rte_framing (id, consecutive_stuck, first_stuck_at, "
-            "last_stuck_at, last_code) VALUES (1, 1, ?, ?, ?) "
+            "last_stuck_at, last_code, epoch_id) VALUES (1, 1, ?, ?, ?, "
+            "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)) "
             "ON CONFLICT (id) DO UPDATE SET "
             "consecutive_stuck = consecutive_stuck + 1, "
             "first_stuck_at = COALESCE(first_stuck_at, excluded.first_stuck_at), "
             "last_stuck_at = excluded.last_stuck_at, "
-            "last_code = excluded.last_code",
+            "last_code = excluded.last_code, "
+            "epoch_id = excluded.epoch_id",
             (now, now, int(code) if code is not None else None))
         _safe_commit(conn, now)
     except sqlite3.Error:
@@ -3813,6 +3897,82 @@ def open_epoch(conn, now: str, reason: str, identity: dict, detail: str) -> int:
     return int(cursor.lastrowid)
 
 
+def record_meter_capacities(conn: sqlite3.Connection, now: str,
+                            epoch_id: int | None, sizes: dict) -> int:
+    """Store what the machine declared each meter's capacity to be.
+
+    Returns how many capacities were newly recorded. Once per (epoch,
+    meter): a later sweep touches `last_seen_at` only, because a width is
+    a property of the cabinet and not an event. `first_seen_at` therefore
+    answers "since when have we known this", which is the question a
+    reader correcting an old reading has.
+
+    A SIZE OF ZERO IS NOT A CAPACITY. §7.21b uses size 0 to say the meter
+    is unsupported, and `send_extended_meters` already drops those codes --
+    but this guards it anyway, because a zero stored here would give a
+    modulus of 1 and silently correct every reading to nothing.
+
+    WITH NO EPOCH THERE IS NO ROW. The width belongs to a cabinet, and
+    before the first epoch opens we cannot say which cabinet. Dropping it
+    costs one sweep; the next one is at most IDENTITY_CHECK_CYCLES away and
+    the sizes are re-declared on every sweep anyway.
+    """
+    if epoch_id is None or not sizes:
+        return 0
+    added = 0
+    for code, bcd_bytes in sizes.items():
+        try:
+            size = int(bcd_bytes)
+            meter_code = int(code)
+        except (TypeError, ValueError):
+            continue
+        if size <= 0:
+            continue
+        try:
+            cur = conn.execute(
+                "INSERT INTO meter_capacities (epoch_id, meter_code, "
+                "bcd_bytes, digits, first_seen_at, last_seen_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (epoch_id, meter_code) DO UPDATE SET "
+                "last_seen_at = excluded.last_seen_at",
+                (epoch_id, meter_code, size, size * 2, now, now))
+        except sqlite3.Error:
+            continue
+        # rowcount is 1 for both the insert and the update, so the count
+        # comes from asking whether first_seen_at is this reading.
+        if cur.rowcount:
+            row = conn.execute(
+                "SELECT first_seen_at FROM meter_capacities WHERE "
+                "epoch_id = ? AND meter_code = ?",
+                (epoch_id, meter_code)).fetchone()
+            if row is not None and row[0] == now:
+                added += 1
+    return added
+
+
+def meter_modulus(conn: sqlite3.Connection, epoch_id: int | None,
+                  meter_code: int) -> int | None:
+    """10 ** digits for this meter in this epoch, or None if undeclared.
+
+    None means "do not correct", never "assume eight digits". A host
+    correcting against an assumed 10 ** 8 is wrong on any meter the
+    machine declared wider, which is the fault this table exists to
+    prevent -- so the honest answer when the declaration is missing is no
+    answer.
+    """
+    if epoch_id is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT digits FROM meter_capacities WHERE epoch_id = ? AND "
+            "meter_code = ?", (epoch_id, int(meter_code))).fetchone()
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    if row is None or not row[0]:
+        return None
+    return 10 ** int(row[0])
+
+
 def current_epoch_id(conn: sqlite3.Connection) -> int | None:
     """The epoch open RIGHT NOW, from the table rather than from `state`.
 
@@ -3976,10 +4136,19 @@ def record_pool_fill(conn: sqlite3.Connection, now: str, *, source: str,
         "SELECT COUNT(*) FROM validation_pool WHERE status = 'available'"
     ).fetchone()[0]
     conn.execute(
+        # A PYTHON VALUE HERE, NOT A SUBQUERY, and the difference matters.
+        # `pool_replace` is a standalone tool that writes this table against
+        # a gateway database it does not own, creating `pool_fills` on
+        # demand and nothing else -- so a subquery naming `machine_epochs`
+        # fails to prepare wherever that table is absent, and a pool refill
+        # would die on a table it has no business needing.
+        # `current_epoch_id` swallows that and answers None, which is the
+        # honest reading: no epochs recorded, so no cabinet to name.
         "INSERT INTO pool_fills (filled_at, source, issued, revoked, "
-        "available_after, pool_epoch, batch_uuid) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "available_after, pool_epoch, batch_uuid, epoch_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (now, source, int(issued), int(revoked), int(available),
-         pool_epoch, batch_uuid))
+         pool_epoch, batch_uuid, current_epoch_id(conn)))
     return int(available)
 
 
@@ -4131,9 +4300,17 @@ def migrate_epoch_columns(conn: sqlite3.Connection) -> None:
     # it always has, and only a row written from here on carries the fact.
     # ALTER TABLE ADD COLUMN is metadata only, which is what makes this
     # affordable on a 2 GB card against a soak database that is days long.
+    # THE EIGHT DIAGNOSTIC TABLES joined on 2026-12-03 as well, on his
+    # "do stage two as well". Same metadata-only ALTER, same NULL for rows
+    # that predate it. Lower value than the money six by his own ranking,
+    # and the reason to do them anyway is that a diagnostic read against
+    # the wrong cabinet is how a false conclusion gets drawn.
     for table in ("handpay_queue", "ticket_in_events",
                   "ticket_in_completions", "aft_transfer_completions",
-                  "validation_pool", "ticket_out_history"):
+                  "validation_pool", "ticket_out_history",
+                  "poller_lifecycle", "pool_fills",
+                  "rte_framing", "interrogation_games", "play_lockout",
+                  "lab_auto_actions", "sas_link_status"):
         columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if columns and "epoch_id" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN epoch_id INTEGER")
@@ -4637,7 +4814,7 @@ def maintain_epoch(conn, client, state, values: dict, now: str) -> None:
                   "fault, not a RAM clear. No epoch opened.")
             conn.execute(
                 "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
-                "message) VALUES (?, ?, ?, ?)",
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "meter_continuity", "TransientZeroes",
                  f"{state.clear_candidate_cycles} cycle(s) read as zeroed, "
                  "then recovered"))
@@ -5157,8 +5334,9 @@ def _record_lifecycle(conn, event: str, reason: str | None) -> None:
     """
     try:
         conn.execute(
-            "INSERT INTO poller_lifecycle (at, event, reason, pid, argv) "
-            "VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO poller_lifecycle (at, event, reason, pid, argv, "
+            "epoch_id) VALUES (?, ?, ?, ?, ?, " "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)" ")",
             (utc_now(), event, reason, os.getpid(), " ".join(sys.argv[1:])))
         conn.commit()
     except Exception as e:  # noqa: BLE001 - see docstring
@@ -5316,8 +5494,8 @@ def backfill_ticket_out_history(client, conn: sqlite3.Connection, *, now_fn=utc_
             consecutive_timeouts += 1
             if consecutive_timeouts == 1:
                 conn.execute(
-                    "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                     (now, "send_enhanced_validation_information(backfill)", type(e).__name__,
                      f"{e} -- no response at buffer index {index}"),
                 )
@@ -5333,7 +5511,8 @@ def backfill_ticket_out_history(client, conn: sqlite3.Connection, *, now_fn=utc_
             # whatever the machine supports, and worth a row of its own.
             consecutive_timeouts = 0
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "send_enhanced_validation_information(backfill)", type(e).__name__, str(e)),
             )
             _safe_commit(conn, now)
@@ -5361,7 +5540,8 @@ def _drain_ticket_out_history(client, conn: sqlite3.Connection, now: str) -> Non
             record = client.send_enhanced_validation_information(function_code=0x00)
         except SASError as e:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "send_enhanced_validation_information(drain)", type(e).__name__, str(e)),
             )
             _safe_commit(conn, now)
@@ -5453,7 +5633,8 @@ def _handle_cashout_request(client, conn: sqlite3.Connection, now: str) -> None:
         info = client.send_pending_cashout_info()
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "send_pending_cashout_info", type(e).__name__, str(e)),
         )
         _safe_commit(conn, now)
@@ -5497,7 +5678,7 @@ def _handle_cashout_request(client, conn: sqlite3.Connection, now: str) -> None:
         except SASError as e:
             conn.execute(
                 "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
-                "message) VALUES (?, ?, ?, ?)",
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "send_validation_number", type(e).__name__, str(e)))
             _safe_commit(conn, now)
             return
@@ -5548,7 +5729,8 @@ def _handle_cashout_request(client, conn: sqlite3.Connection, now: str) -> None:
     ).fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "validation_pool", "PoolExhausted", f"no available validation number for amount_cents={info.amount_cents}"),
         )
         _safe_commit(conn, now)
@@ -5562,7 +5744,8 @@ def _handle_cashout_request(client, conn: sqlite3.Connection, now: str) -> None:
         )
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "send_validation_number", type(e).__name__, str(e)),
         )
         _safe_commit(conn, now)
@@ -5617,7 +5800,7 @@ def check_pool_depth(conn: sqlite3.Connection, now: str, *,
         if state is not None and state.pool_low_since is not None:
             conn.execute(
                 "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
-                "message) VALUES (?, ?, ?, ?)",
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "validation_pool", "PoolLowCleared",
                  f"low since {state.pool_low_since}; {available} available now"))
             _safe_commit(conn, now)
@@ -5760,8 +5943,8 @@ def _check_pool_age(conn: sqlite3.Connection, now: str, *, max_age_hours: float,
         # the alert exists to ask for.
         if state is not None and state.pool_stale_since is not None:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "validation_pool", "PoolStaleCleared",
                  f"stale since {state.pool_stale_since}; the oldest available "
                  f"number is now {age if age is None else round(age, 1)}h old"),
@@ -5797,7 +5980,8 @@ def _check_pool_age(conn: sqlite3.Connection, now: str, *, max_age_hours: float,
         # No state to track an episode with: keep the old behaviour rather
         # than silently dropping the alert.
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "validation_pool", "PoolStale", message))
         _safe_commit(conn, now)
         print(f"[{now}] ALERT: validation_pool's oldest available number is "
@@ -5814,8 +5998,8 @@ def _check_pool_age(conn: sqlite3.Connection, now: str, *, max_age_hours: float,
     if first or state.pool_stale_last_row is None or (
             mono - state.pool_stale_last_row) >= POOL_STALE_ROW_INTERVAL_S:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "validation_pool", "PoolStale",
              message if first else f"{message}; still stale since {state.pool_stale_since}"))
         _safe_commit(conn, now)
@@ -5889,7 +6073,8 @@ def _capture_ticket_in(client, conn: sqlite3.Connection, now: str,
             ticket = client.send_ticket_validation_data()
         except SASError as e:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "send_ticket_validation_data", type(e).__name__, str(e)),
             )
             _safe_commit(conn, now)
@@ -6220,8 +6405,8 @@ def _acknowledge_aft_transfer(client, conn: sqlite3.Connection, now: str,
         result = client.aft_interrogate_transfer(0x00, acknowledge=True)
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "aft_interrogate_transfer", type(e).__name__, str(e)))
         _safe_commit(conn, now)
         print(f"[{now}] exception 0x69 (AFT transfer complete) could NOT be "
@@ -6290,7 +6475,8 @@ def _capture_ticket_in_completion(client, conn: sqlite3.Connection, now: str,
         result = client.redeem_ticket_status()
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "redeem_ticket_status", type(e).__name__, str(e)),
         )
         _safe_commit(conn, now)
@@ -6580,7 +6766,8 @@ def _capture_handpay(client, conn: sqlite3.Connection, now: str,
         info = client.send_handpay_information()
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "send_handpay_information", type(e).__name__, str(e)),
         )
         _safe_commit(conn, now)
@@ -6768,8 +6955,10 @@ AFT_PUSH_MIN_INTERVAL_S = 120.0
 def _record_lab_action(conn: sqlite3.Connection, now: str, action: str,
                        detail: str, outcome: str) -> None:
     conn.execute(
-        "INSERT INTO lab_auto_actions (occurred_at, action, detail, outcome) "
-        "VALUES (?, ?, ?, ?)", (now, action, detail, outcome))
+        "INSERT INTO lab_auto_actions (occurred_at, action, detail, outcome, "
+        "epoch_id) VALUES (?, ?, ?, ?, "
+        "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+        "ORDER BY id DESC LIMIT 1))", (now, action, detail, outcome))
     _safe_commit(conn, now)
     print(f"[{now}] LAB AUTO {action}: {detail} -> {outcome}")
 
@@ -6863,6 +7052,11 @@ def _poll_all_meters(
     c7_money_fallback: bool = False,
     c7_said: dict | None = None,
     c7_from_fallback: set | None = None,
+    # FILLED, NOT READ: meter code -> the BCD byte count the MACHINE
+    # declared for it (§7.21b's size byte). Same out-parameter shape as
+    # c7_said, because this function takes no database and must not start
+    # to -- the caller persists it.
+    c7_sizes: dict | None = None,
     validation_meters_sweep: bool = True,
     last_accepted_bill_poll: bool = True,
     heartbeat=None,
@@ -7300,6 +7494,11 @@ def _poll_all_meters(
             # failure, garbled response) aborts the cycle, same as everywhere
             # else in this function.
             values.update((column, result.meters.get(code)) for column, code in zip(chunk_columns, chunk_codes))
+            # THE DECLARED CAPACITIES, which this sweep has always received
+            # and always thrown away. Collected across every chunk; the
+            # caller stores them against the open epoch.
+            if c7_sizes is not None:
+                c7_sizes.update(getattr(result, "sizes", None) or {})
     else:
         for column in TABLE_C7_EXTENDED_COLUMNS:
             values[column] = None
@@ -7473,8 +7672,8 @@ def _decline_aft_cashout(client, conn: sqlite3.Connection, now: str,
         asset = _current_asset_number(conn)
         if not asset:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, "
-                "error_type, message) VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, f"decline_aft_cashout(0x{exception_code:02X})",
                  "NoAssetNumber",
                  "no asset number on the open epoch, so a decline would be "
@@ -7495,8 +7694,8 @@ def _decline_aft_cashout(client, conn: sqlite3.Connection, now: str,
         )
     except SASError as e:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, f"decline_aft_cashout(0x{exception_code:02X})",
              type(e).__name__, str(e)))
         _safe_commit(conn, now)
@@ -7505,8 +7704,10 @@ def _decline_aft_cashout(client, conn: sqlite3.Connection, now: str,
               f"carry on, so this is slow rather than broken.")
         return
     conn.execute(
-        "INSERT INTO lab_auto_actions (occurred_at, action, detail, outcome) "
-        "VALUES (?, ?, ?, ?)",
+        "INSERT INTO lab_auto_actions (occurred_at, action, detail, outcome, "
+        "epoch_id) VALUES (?, ?, ?, ?, "
+        "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+        "ORDER BY id DESC LIMIT 1))",
         (now, "decline_aft_cashout",
          f"0x{exception_code:02X}: all-zeros LP 0x72 (§8.7)",
          f"status 0x{int(getattr(result, 'transfer_status', 0) or 0):02X}"))
@@ -8233,8 +8434,10 @@ def _interrogate_games(client, conn, interrogation_id: int, heartbeat) -> int:
             "INSERT INTO interrogation_games (interrogation_id, game_number, "
             "game_id, additional_id, denomination, max_bet, progressive_group, "
             "game_options, paytable_id, base_percentage, game_name, "
-            "paytable_name, progressive_levels, wager_categories) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "paytable_name, progressive_levels, wager_categories, epoch_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, "
+            "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)) "
             "ON CONFLICT (interrogation_id, game_number) DO NOTHING",
             (interrogation_id, number,
              getattr(config, "game_id", None),
@@ -8718,8 +8921,8 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             if conn is not None:
                 try:
                     conn.execute(
-                        "INSERT INTO poll_errors (occurred_at, poll_name, "
-                        "error_type, message) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                         (now, "table_c7", "C7VerdictRevoked", detail))
                     _safe_commit(conn, now)
                 except sqlite3.Error:
@@ -8806,8 +9009,8 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         if conn is not None:
             try:
                 conn.execute(
-                    "INSERT INTO poll_errors (occurred_at, poll_name, "
-                    "error_type, message) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                     (now, "table_c7", "C7SilentOnValidatedMoney", detail))
                 _safe_commit(conn, now)
             except sqlite3.Error:
@@ -8864,8 +9067,8 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
         if conn is not None:
             try:
                 conn.execute(
-                    "INSERT INTO poll_errors (occurred_at, poll_name, "
-                    "error_type, message) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                     (now, "table_c7", "C7Disagrees", detail))
                 _safe_commit(conn, now)
             except sqlite3.Error:
@@ -9156,7 +9359,7 @@ def decide_c7_support(state: "PollState", values: dict, now: str,
         try:
             conn.execute(
                 "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
-                "message) VALUES (?, ?, ?, ?)",
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "table_c7", "C7Unsupported", why))
             _safe_commit(conn, now)
         except sqlite3.Error:
@@ -10033,7 +10236,8 @@ def _general_poll_with_retry(
         except SASError as e:
             last_error = e
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, f"general_poll(attempt {attempt}/{max_attempts})", type(e).__name__, str(e)),
             )
             _safe_commit(conn, now)
@@ -10511,6 +10715,9 @@ def poll_and_log(
 
     c7_said: dict = {}
     c7_from_fallback: set = set()
+    # Filled by the C-7 sweep with what the machine declared each meter's
+    # capacity to be, and stored below against the open epoch.
+    c7_sizes: dict = {}
     # DECIDED ONCE, HERE, because the verdict can flip DURING this cycle.
     # Evaluating the same expression again at the bottom to report the
     # poll count read state.c7_verified AFTER verification had set it, so
@@ -10574,6 +10781,7 @@ def poll_and_log(
             c7_money_fallback=c7_fallback_due,
             c7_said=c7_said,
             c7_from_fallback=c7_from_fallback,
+            c7_sizes=c7_sizes,
             validation_meters_sweep=validation_due and not draining,
             last_accepted_bill_poll=last_accepted_bill_poll and not draining,
         )
@@ -10747,7 +10955,8 @@ def poll_and_log(
                     fast_interval=drain_fast_poll_interval,
                     fallback_interval=drain_fast_poll_fallback)
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, failure.poll_name, type(failure.original).__name__, str(failure.original)),
         )
         _safe_commit(conn, now)
@@ -10815,6 +11024,29 @@ def poll_and_log(
                     ) / _window
         return
 
+    # THE DECLARED CAPACITIES, stored as soon as the sweep returns.
+    #
+    # Here rather than further down because everything below reads the
+    # METERS, and a reader correcting a rollover needs the width to be in
+    # the database no later than the reading it applies to. A failed sweep
+    # returns early above and never reaches this line, which is correct: a
+    # chunk that did not answer declared nothing.
+    #
+    # `state.epoch_id` first and the table as the fallback, the order every
+    # stamp in this module uses. With no epoch at all there is nothing a
+    # width can belong to, and record_meter_capacities drops it rather
+    # than guessing -- the sizes are re-declared on every sweep, so the
+    # cost of dropping one is a cycle.
+    if c7_sizes:
+        gained = record_meter_capacities(
+            conn, now, state.epoch_id if state.epoch_id is not None
+            else current_epoch_id(conn), c7_sizes)
+        if gained:
+            print(f"[{now}] recorded {gained} meter capacit"
+                  f"{'y' if gained == 1 else 'ies'} the machine itself "
+                  "declared (§7.21b size bytes). A rollover modulus is "
+                  "10 ** digits PER METER, never a constant 100,000,000.")
+
     # Only a cycle that actually READ C-7 consumes the cadence. Two ways a
     # due sweep does not happen, and both must leave the cadence alone:
     #
@@ -10877,8 +11109,8 @@ def poll_and_log(
             print(f"[{now}] METER DISAGREEMENT: {message}")
             try:
                 conn.execute(
-                    "INSERT INTO poll_errors (occurred_at, poll_name, "
-                    "error_type, message) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                     (now, single, "MeterDisagreement", message))
                 _safe_commit(conn, now)
             except sqlite3.Error:
@@ -10991,8 +11223,8 @@ def poll_and_log(
                         on_identity_known=_release_on_restore)
         except SASError as e:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "interrogate(comms_restored)", type(e).__name__, str(e)))
             _safe_commit(conn, now)
             print(f"[{now}] interrogation failed: {type(e).__name__}: {e}")
@@ -11036,8 +11268,8 @@ def poll_and_log(
                         monotonic_fn=monotonic_fn)
         except SASError as e:
             conn.execute(
-                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
                 (now, "interrogate(options_changed)", type(e).__name__, str(e)))
             _safe_commit(conn, now)
             print(f"[{now}] configuration re-read failed: {type(e).__name__}: {e}")
@@ -12140,12 +12372,14 @@ def record_sas_link(conn, state: str, now: str, *, attempt=None,
         since = row[1] if row and row[0] == state else now
         conn.execute(
             "INSERT INTO sas_link_status "
-            "(one, state, since, updated_at, attempt, max_attempts, detail) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?) "
+            "(one, state, since, updated_at, attempt, max_attempts, detail, "
+            "epoch_id) VALUES (1, ?, ?, ?, ?, ?, ?, "
+            "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1)) "
             "ON CONFLICT(one) DO UPDATE SET state=excluded.state, "
             "since=excluded.since, updated_at=excluded.updated_at, "
             "attempt=excluded.attempt, max_attempts=excluded.max_attempts, "
-            "detail=excluded.detail",
+            "detail=excluded.detail, epoch_id=excluded.epoch_id",
             (state, since, now, attempt, max_attempts, detail))
         _safe_commit(conn, now)
     except sqlite3.Error:
@@ -12189,8 +12423,8 @@ def reconnect_serial(config_path, args, conn, state, now_fn, attempt: int):
           f"(re-reading {config_path}, so the port is resolved by name).")
     try:
         conn.execute(
-            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, message) "
-            "VALUES (?, ?, ?, ?)",
+            "INSERT INTO poll_errors (occurred_at, poll_name, error_type, "
+            "message) VALUES (?, ?, ?, ?)",
             (now, "serial_port", "PortLost",
              f"reconnect attempt {attempt + 1}/{RECONNECT_MAX_ATTEMPTS} after {delay:.0f}s"))
         _safe_commit(conn, now)
