@@ -3430,8 +3430,19 @@ def record_rte_framing_ok(conn, now: str) -> None:
             "VALUES (1, 0, NULL, NULL, NULL, NULL, "
             "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
             "ORDER BY id DESC LIMIT 1)) "
+            # `last_stuck_at` and `last_code` are KEPT across a reset on
+            # purpose -- the last stuck byte is the diagnostic this table
+            # exists for -- but they are the OLD cabinet's across an epoch
+            # change, so a swap clears them rather than relabelling them.
+            # Same catch as the counting site below.
             "ON CONFLICT (id) DO UPDATE SET consecutive_stuck = 0, "
             "first_stuck_at = NULL, escalated_at = NULL, "
+            "last_stuck_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.last_stuck_at END, "
+            "last_code = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.last_code END, "
             "epoch_id = excluded.epoch_id")
         _safe_commit(conn, now)
     except sqlite3.Error:
@@ -3456,9 +3467,35 @@ def record_rte_framing_stuck(conn, now: str, code: int | None,
             "last_stuck_at, last_code, epoch_id) VALUES (1, 1, ?, ?, ?, "
             "(SELECT id FROM machine_epochs WHERE ended_at IS NULL "
             "ORDER BY id DESC LIMIT 1)) "
+            # A NEW EPOCH STARTS THE COUNT AGAIN, and this was wrong
+            # BEFORE the epoch column existed -- the column only made it
+            # visible. The other agent's catch, 2026-12-04, against
+            # CLAUDE.md rule 5: a single-row state table that refreshes its
+            # epoch on conflict must not leave an untouched value behind,
+            # or that value is relabelled as the new cabinet's.
+            #
+            # "Three consecutive stuck frames" is a statement about ONE
+            # cabinet's link. Accumulating across a swap inflates it and
+            # can escalate on evidence from two machines, and
+            # `first_stuck_at` would point at a stuck frame on the cabinet
+            # that was wheeled out. `escalated_at` likewise: an escalation
+            # raised for the old link must not silence the new one.
+            #
+            # `IS NOT` rather than `!=` because either side may be NULL,
+            # and in SQLite `NULL != 5` is NULL -- which would make the
+            # CASE fall through to the accumulating branch exactly when
+            # the epoch is unknown.
             "ON CONFLICT (id) DO UPDATE SET "
-            "consecutive_stuck = consecutive_stuck + 1, "
-            "first_stuck_at = COALESCE(first_stuck_at, excluded.first_stuck_at), "
+            "consecutive_stuck = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN 1 "
+            "ELSE rte_framing.consecutive_stuck + 1 END, "
+            "first_stuck_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN excluded.first_stuck_at "
+            "ELSE COALESCE(rte_framing.first_stuck_at, "
+            "excluded.first_stuck_at) END, "
+            "escalated_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.escalated_at END, "
             "last_stuck_at = excluded.last_stuck_at, "
             "last_code = excluded.last_code, "
             "epoch_id = excluded.epoch_id",
