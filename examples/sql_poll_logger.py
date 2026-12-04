@@ -642,6 +642,38 @@ C7_VERIFY_MIN_NONZERO = 2
 C7_VERIFY_DISAGREEMENTS_BEFORE_DISTRUST = 3
 
 
+# THE TWO PATHS TO ONE METER DO NOT HAVE TO BE THE SAME WIDTH, and when
+# they are not, comparing them raw condemns a healthy cabinet.
+#
+# A single-meter long poll answers in a FIXED number of BCD bytes (§7.2):
+# four for every cumulative meter this client reads. LP 0x6F declares a
+# size PER METER (§7.21b), so a cabinet may keep the same counter wider
+# and report the whole of it. Once that meter has turned over, the two
+# answers differ by a whole multiple of the narrow meter's range -- from
+# the first sweep, for the rest of the cabinet's life, with nothing wrong
+# anywhere. A floor machine turns a four-byte meter over roughly monthly,
+# so a machine already in service is past its first turn before this
+# gateway is ever connected to it.
+#
+# Operator, 2026-12-04: *"Roll overs will be handled at the server only
+# ... Gateway will be acknowledged that there's a rollover but no
+# calculation will be reflected to the gateway."* That rules both halves
+# of what follows. Reducing two readings to a width the cabinet ITSELF
+# declared is not a calculation about money: nothing is added, no figure
+# is invented, and both sides are cut to the same size before being asked
+# whether they agree. Deciding the width when the cabinet has NOT declared
+# it would be reasoning rather than observing, so that case is held
+# instead -- and said out loud, which is the "acknowledged" half.
+SINGLE_METER_DIGITS: dict[str, int] = {
+    column: 2 * SIMPLE_METER_WIDTH_BCD[poll]
+    for poll, column in SINGLE_METER_COLUMNS.items()
+    if poll in SIMPLE_METER_WIDTH_BCD
+}
+C7_CODE_BY_COLUMN: dict[str, int] = {
+    f"c7_{code.name.lower()}": int(code) for code in TABLE_C7_EXTENDED_CODES
+}
+
+
 # THE VALIDATION METERS ARE THE ONES THAT MUST MATCH.
 #
 # Operator, 2026-11-29: "most important are validation meters.. they all
@@ -8785,7 +8817,73 @@ SINGLE_VS_C7_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
-def crosscheck_single_against_c7(values: dict, previous: dict | None
+def comparable_readings(c7_column: str, sm_column: str, c7_value, sm_value,
+                        sizes: dict | None = None):
+    """The same meter read two ways, cut to a width both answers share.
+
+    Returns `(c7, single)` ready to compare, or **None meaning HOLD THIS
+    PAIR** -- neither agreed nor disagreed, because the cabinet has not
+    said how wide it keeps the meter and the difference is exactly what an
+    undeclared wider meter would produce.
+
+    `sizes` is the declaration from the sweep being judged, `{meter code:
+    BCD bytes}`, straight off LP 0x6F. It is the cabinet's own word, taken
+    on the same sweep as the readings, so there is no window in which a
+    pair is compared before the width that explains it has arrived.
+
+    THREE CASES, AND THE THIRD IS THE ONE THAT WAS MISSING:
+
+    * **The cabinet declared a width.** Both sides are cut to the narrower
+      of the two and compared. A declaration that the C-7 answer itself
+      OVERFLOWS is not used -- a meter reading larger than the width its
+      own cabinet claims for it is a decoding fault, and cutting it down
+      would hide exactly the fault this comparison exists to catch.
+    * **Nothing declared, and the two differ by something other than a
+      whole number of turns.** Compared as they are. A real disagreement
+      is still a real disagreement.
+    * **Nothing declared, and they differ by a whole number of turns of
+      the narrow meter.** HELD. The gateway does not know whether it is
+      looking at a wider meter that has turned over or at a cabinet
+      answering wrongly, and it will not decide by assuming. The caller
+      says so in the log rather than recording either verdict.
+    """
+    if c7_value is None or sm_value is None:
+        return None
+    try:
+        c7 = int(c7_value)
+        single = int(sm_value)
+    except (TypeError, ValueError):
+        return None
+
+    sm_digits = SINGLE_METER_DIGITS.get(sm_column)
+    if sm_digits is None:
+        return c7, single
+
+    declared = None
+    code = C7_CODE_BY_COLUMN.get(c7_column)
+    if sizes and code is not None:
+        try:
+            size = int(sizes.get(code) or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size > 0:
+            declared = 2 * size
+
+    if declared is not None:
+        if c7 >= 10 ** declared:
+            # Wider than the cabinet says it keeps: a fault, not a width.
+            return c7, single
+        span = 10 ** min(declared, sm_digits)
+        return c7 % span, single % span
+
+    span = 10 ** sm_digits
+    if c7 != single and (c7 - single) % span == 0:
+        return None
+    return c7, single
+
+
+def crosscheck_single_against_c7(values: dict, previous: dict | None,
+                                 sizes: dict | None = None
                                  ) -> list[tuple[str, int, int, int]]:
     """Where both paths read the same meter, do they agree?
 
@@ -8852,8 +8950,21 @@ def crosscheck_single_against_c7(values: dict, previous: dict | None
             continue
 
         moved = abs(a - was)
-        if abs(a - b) > moved:
-            found.append((single, a, b, moved))
+
+        # AND ABSTAINING ON THE CYCLE OF THE WRAP WAS ONLY HALF OF IT.
+        # Found 2026-12-04, from a floor rollover frequency the operator
+        # supplied. The check above clears the cycle a meter turns over on;
+        # from the NEXT cycle the fixed-width poll reads the remainder
+        # while a wider C-7 reads the whole figure, `moved` is back to
+        # ordinary size, and this reported a disagreement every cycle for
+        # the rest of the cabinet's life. The comment above named that
+        # mechanism and the fix only covered the transient half of it.
+        pair = comparable_readings(c7, single, b, a, sizes)
+        if pair is None:
+            continue
+        c7_reading, single_reading = pair
+        if abs(single_reading - c7_reading) > moved:
+            found.append((single, single_reading, c7_reading, moved))
     return found
 
 
@@ -8911,6 +9022,7 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
                                   now: str,
                                   conn: sqlite3.Connection | None = None,
                                   *, c7_said: dict | None = None,
+                                  sizes: dict | None = None,
                                   quiet: bool = True) -> None:
     """Does this cabinet's Table C-7 agree with its own single-meter polls?
 
@@ -8979,9 +9091,35 @@ def verify_c7_against_full_meters(state: "PollState", values: dict,
             agree += 1
             nonzero.add(label)
 
+    held = []
     for c7_column, sm_column in C7_VERIFY_PAIRS:
-        compare(f"{c7_column}/{sm_column}",
-                values.get(c7_column), values.get(sm_column))
+        label = f"{c7_column}/{sm_column}"
+        # THE TWO PATHS MAY NOT BE THE SAME WIDTH. Raw equality here
+        # revoked the verdict on a healthy cabinet whose C-7 keeps a meter
+        # wider than the fixed-width poll: three comparable sweeps of a
+        # standing difference and C-7 stopped being the money source, for
+        # good, on a machine that had merely been played for a year.
+        pair = comparable_readings(c7_column, sm_column,
+                                   values.get(c7_column),
+                                   values.get(sm_column), sizes)
+        if pair is None:
+            if values.get(c7_column) is not None \
+                    and values.get(sm_column) is not None:
+                held.append(label)
+            continue
+        compare(label, pair[0], pair[1])
+
+    # ACKNOWLEDGED, NOT ACTED ON. The operator's "Gateway will be
+    # acknowledged that there's a rollover but no calculation will be
+    # reflected to the gateway": a held pair is neither agreed nor
+    # disagreed, and it is not silent either.
+    if held:
+        print(f"[{now}] Table C-7 pair(s) HELD, not judged: "
+              f"{', '.join(held)}. The two answers differ by a whole "
+              "number of turns of the fixed-width poll, which is what a "
+              "wider C-7 meter past its rollover looks like -- and this "
+              "cabinet has not declared a size for it (LP 0x6F, §7.21b). "
+              "A width that was not declared will not be assumed here.")
 
     swept_pairs = sum(
         1 for c7_column, sm_column in C7_VERIFY_PAIRS
@@ -11225,7 +11363,7 @@ def poll_and_log(
     # opinion nobody compares is just more polling.
     if full_due and c7_due and not draining and values is not None:
         for single, a, b, moved in crosscheck_single_against_c7(
-                values, state.last_meters):
+                values, state.last_meters, c7_sizes):
             message = (f"{single}={a} but its Table C-7 twin reads {b}, a "
                        f"difference of {abs(a - b)} while the meter moved "
                        f"{moved} this cycle. Two reads of one meter cannot "
@@ -11265,6 +11403,7 @@ def poll_and_log(
             # can reconstruct an incident from.
             verify_c7_against_full_meters(
                 state, values, utc_now(), conn, c7_said=c7_said,
+                sizes=c7_sizes,
                 quiet=not machine_moved_this_cycle(state, values))
             # GIVE PLAY BACK ON THE CYCLE THAT DECIDED, NOT THE NEXT ONE.
             #
