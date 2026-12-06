@@ -7324,35 +7324,44 @@ def _poll_optional(support: _MeterSupport, name: str, fn, *args):
 
 
 class _MeterSweepAbandoned(Exception):
-    """Internal signal: drain priority wants the wire, so EVERY remaining
-    meter poll is abandoned -- the grouped money meters included.
+    """Internal signal: a sweep is abandoned mid-flight, grouped money
+    meters included, SO THAT THE DRAIN FAST POLL CAN ENGAGE.
 
-    THE OPERATOR'S RULING, 2026-12-05, clarifying the priority ladder:
+    THE OPERATOR'S RULE, 2026-12-05, after correcting a wider reading of
+    it that this side had built:
 
-        "when the drain fast poll is engaged; all types of in flight
-         (mid-sweep) meter polling needs to be abandoned including but
-         not limited with c7 table sweep, 8 grouped meters, any kind of
-         meter polling. The only thing that won't be abandoned or
-         deferred will be the ticket validation pool to ensure that
-         ticket printing isn't affected wether drain priority is on or
-         off."
+        "Abandon mid sweep grouped money meters to let drain-fast-poll
+         engage; after it is engaged, don't defer grouped money meters
+         again"
 
-    WHAT CHANGED, because it is a reversal. Until now the eight grouped
-    polls were exempt, on the argument that coin in, coin out and games
-    played anchor every reconciliation window and are 8 exchanges against
-    the 64 that get deferred -- "a burst must not leave the window with
-    no meter sample at all; it may leave it with a coarser one." He
-    overruled that: during a burst the wire belongs to the event queue
-    and the ticket path, and a window with no sample is acceptable
-    because the meters are CUMULATIVE. The next sample still reconciles
-    the whole interval; what is lost is attribution inside it, not money.
+    SO THE ABANDONMENT IS INSTRUMENTAL AND IT HAPPENS ONCE. The thing it
+    buys is engagement, not quiet. A grouped poll being pre-empted 24
+    times holds the wire for seconds -- a sweep reached 9.6s on
+    2026-11-13 that way, while a cashout went to handpay -- and until
+    that sweep ends the fast poll rate cannot be applied. Dropping out of
+    it mid-group applies the rate NOW. From the next cycle the grouped
+    money meters are read again, every cycle, as they always were.
 
-    AND WHAT DID NOT CHANGE, equally on his word -- "I'm not trying to
-    change current drain priority service, it was successfully accepting
-    Aft in, ticket in and ticket out during our tests." So nothing here
-    touches when drain priority engages, the fast poll rate, the enter and
-    leave fractions, the probe's `min_seconds`, or the AFT and ticket
-    paths. Only the answer to "what gets abandoned" changed.
+    WHAT THIS IS NOT. It is not a statement that meters rank below
+    events: his ladder puts the ticket validation pool first and the C-7
+    table sweep last, and the grouped money meters sit above the optional
+    sweeps, not with them. The first version of this class said otherwise
+    -- that every meter poll stayed abandoned for the whole drain episode
+    -- which came from reading "including but not limited with ... 8
+    grouped meters" without its purpose clause. He corrected it: *"That's
+    my mistake; I should have been clearer."* It was a misreading on this
+    side either way, because the sentence that followed named the purpose.
+
+    SO THE GUARD IS ARMED ONLY WHILE THE FAST POLL IS NOT YET ENGAGED,
+    and only when there is a fast poll to engage at all. With
+    --drain-fast-poll off there is nothing to break out FOR, so the
+    grouped polls are never abandoned.
+
+    AND WHAT DID NOT CHANGE, on his word -- "I'm not trying to change
+    current drain priority service, it was successfully accepting Aft in,
+    ticket in and ticket out during our tests." Nothing here touches when
+    drain priority engages, the fast poll rate, the enter and leave
+    fractions, the probe's `min_seconds`, or the AFT and ticket paths.
 
     Distinct from _MeterPollFailure on purpose: that one means the LINK
     may be dead and starts the comms-gap clock. This one means the link is
@@ -7361,8 +7370,9 @@ class _MeterSweepAbandoned(Exception):
     """
 
     def __init__(self, after: str, exchanges: int):
-        super().__init__(f"meter sweep abandoned to drain events "
-                         f"(after {exchanges} exchange(s), at {after})")
+        super().__init__(f"meter sweep abandoned mid-group so the drain "
+                         f"fast poll can engage now (after {exchanges} "
+                         f"exchange(s), at {after})")
         self.after = after
         self.exchanges = exchanges
 
@@ -7404,11 +7414,13 @@ def _poll_all_meters(
     on_preempted=None,
     burst_preemptions: int = DRAIN_BURST_PREEMPTIONS,
     polls_made: list | None = None,
-    # DRAIN PRIORITY IS ALREADY ON WHEN THIS CYCLE STARTS, so no meter is
-    # polled at all. His ruling, 2026-12-05: during a burst the wire
-    # belongs to the event queue and the ticket path. See
-    # _MeterSweepAbandoned.
-    skip_all_meters: bool = False,
+    # ABANDON THE GROUPED MONEY METERS TOO, but only while the drain fast
+    # poll has not yet engaged -- his rule, 2026-12-05: "Abandon mid sweep
+    # grouped money meters to let drain-fast-poll engage; after it is
+    # engaged, don't defer grouped money meters again". Separate from
+    # give_up_optional because it is armed and disarmed on a different
+    # condition. See _MeterSweepAbandoned.
+    give_up_core=None,
 ) -> dict:
     """Poll every meter this tool knows how to read, in one pass, and
     return {column: value} covering every name in ALL_METER_FIELDS.
@@ -7489,15 +7501,8 @@ def _poll_all_meters(
     if on_preempted is None:
         on_preempted = _count_nothing
 
-    # BEFORE THE FIRST EXCHANGE, not after the grouped polls. The
-    # mid-sweep probe cannot cover this case: it has a 5-second
-    # `min_seconds` floor, deliberately, because a rate measured over
-    # 50 ms is noise -- and the eight grouped polls finish inside a
-    # fraction of a second on a quiet link. So a cycle that STARTS while
-    # draining has to be stopped here, and the probe below catches only
-    # the sweep that is already running when a burst arrives.
-    if skip_all_meters:
-        raise _MeterSweepAbandoned("cycle start, drain priority already on", 0)
+    if give_up_core is None:
+        give_up_core = _never_give_up
 
     def _arm(probe):
         """Hand the transport a give-up hook for ONE long poll.
@@ -7667,31 +7672,31 @@ def _poll_all_meters(
         return result
 
     def poll_core(name, fn, *args):
-        """A GROUPED MONEY METER, and abandoned mid-sweep like every other
-        poll on his ruling of 2026-12-05.
+        """A GROUPED MONEY METER. Abandoned mid-sweep ONLY to let the
+        drain fast poll engage, and never once it has.
 
-        These eight used to be exempt -- "the 8 grouped polls are never
-        deferred" -- because they carry coin in, coin out and games
-        played. He overruled it: "all types of in flight (mid-sweep)
-        meter polling needs to be abandoned including but not limited
-        with c7 table sweep, 8 grouped meters, any kind of meter
-        polling."
+        His rule, 2026-12-05: "Abandon mid sweep grouped money meters to
+        let drain-fast-poll engage; after it is engaged, don't defer
+        grouped money meters again."
 
-        WHERE IT ACTUALLY BITES, and it is not the quiet case. On a quiet
-        link all eight finish in a fraction of a second and the probe's
-        5-second floor never fires. The case that matters is the measured
-        one: a cabinet in continuous play pre-empts each of them up to 24
-        times, which is how a sweep reached 9.6 seconds on 2026-11-13
-        while a cashout went to handpay. There, abandoning after the
-        third grouped poll returns the wire to the event queue seconds
-        sooner than finishing the group would.
+        WHAT THIS IS FOR, and it is narrow. A grouped poll under heavy
+        pre-emption holds the wire for seconds -- 9.6s on 2026-11-13,
+        while a cashout went to handpay -- and the fast poll rate cannot
+        be applied until that sweep ends. Dropping out mid-group applies
+        it now. **One cycle, and then the grouped meters are read every
+        cycle again**, deferred by nothing: they carry coin in, coin out
+        and games played, which every reconciliation window anchors to.
 
-        Checked BETWEEN polls rather than inside one, exactly as
-        poll_optional() does: a long poll already in flight runs to its
-        answer or its timeout, because abandoning a half-read frame is
-        how a misframed link starts.
+        `give_up_core` is therefore NOT `give_up_optional`. It is armed
+        only while the fast poll has not engaged, and only when there is
+        a fast poll to engage at all -- with --drain-fast-poll off there
+        is nothing to break out for.
+
+        Checked BETWEEN polls, exactly as poll_optional() does: a long
+        poll already in flight runs to its answer or its timeout, because
+        abandoning a half-read frame is how a misframed link starts.
         """
-        if give_up_optional():
+        if give_up_core():
             raise _MeterSweepAbandoned(name, exchanges)
         return poll(name, fn, *args)
 
@@ -8997,9 +9002,9 @@ def sweep_remedies(*, drain_priority: bool, was_draining: bool,
     (in_force if drain_priority else left).append(
         "--drain-priority" + (" (engaged this cycle)" if was_draining
                               else " (armed, not engaged this cycle)")
-        if drain_priority else "--drain-priority (abandons EVERY meter "
-        "poll automatically under load; the ticket validation pool is never "
-        "deferred)")
+        if drain_priority else "--drain-priority (defers the optional polls "
+        "automatically under load; the grouped money meters and the ticket "
+        "validation pool are not deferred)")
 
     if not full_meter_sweep:
         in_force.append("--skip-full-meter-sweep")
@@ -11186,38 +11191,34 @@ def poll_and_log(
     # this cycle's is not known until its sweep has run -- and the sweep is
     # the thing being decided about.
     #
-    # EVERY METER POLL IS DEFERRED, THE 8 GROUPED ONES INCLUDED. His
-    # ruling, 2026-12-05: "all types of in flight (mid-sweep) meter
-    # polling needs to be abandoned including but not limited with c7
-    # table sweep, 8 grouped meters, any kind of meter polling. The only
-    # thing that won't be abandoned or deferred will be the ticket
-    # validation pool."
+    # THE 8 GROUPED POLLS ARE NOT DEFERRED. They carry coin in, coin out
+    # and games played, which every reconciliation window anchors to, and
+    # they are 8 exchanges against the 64 that are deferred. A burst must
+    # not leave the window with no meter sample at all; it may leave it
+    # with a coarser one.
     #
-    # This comment used to argue the opposite -- that the grouped polls
-    # carry coin in, coin out and games played, so "a burst must not
-    # leave the window with no meter sample at all; it may leave it with
-    # a coarser one". He overruled it, and the arithmetic is on his side:
-    # the meters are CUMULATIVE, so a window with no sample is still
-    # reconciled by the next one. What a skipped sweep costs is
-    # attribution inside the window, not money -- and what it buys is the
-    # wire, for the event queue and the ticket path.
+    # THE ONE EXCEPTION IS A SINGLE CYCLE, and it is about engagement
+    # rather than priority. His rule, 2026-12-05: "Abandon mid sweep
+    # grouped money meters to let drain-fast-poll engage; after it is
+    # engaged, don't defer grouped money meters again." A grouped poll
+    # under heavy pre-emption holds the wire for seconds, and the fast
+    # poll rate cannot be applied until the sweep ends -- so that one
+    # sweep drops out mid-group, the rate goes on, and from the next
+    # cycle the grouped meters are read as usual. See poll_core().
     draining = drain_priority and _should_drain(state)
     if draining != state.draining:
         print(f"[{now}] drain priority {'ON' if draining else 'OFF'}: "
               f"{state.last_event_rate:.2f} events/s against the "
               f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
               f"BASELINE budget. "
-              # HIS RULING, 2026-12-05: everything meter-shaped goes, the
-              # grouped money meters included. This line used to promise
-              # that "coin in, coin out and games played still read every
-              # cycle", which was true and is now deliberately false.
-              + ("Abandoning ALL meter polling, the eight grouped money "
-                 "meters included. The ticket validation pool and the "
-                 "general poll are untouched, so ticket printing is "
-                 "unaffected."
+              + ("Deferring the optional meter sweeps; coin in, coin out "
+                 "and games played still read every cycle, and the ticket "
+                 "validation pool is never deferred."
                  if draining
-                 else f"Resuming the full sweep after "
-                      f"{state.drain_sweeps_abandoned} abandoned sweep(s)."))
+                 else ("Resuming the full sweep."
+                       + (f" {state.drain_sweeps_abandoned} sweep(s) were "
+                          "abandoned mid-group to engage the fast poll."
+                          if state.drain_sweeps_abandoned else ""))))
     if draining != state.draining and drain_fast_poll:
         _apply_drain_poll_rate(client, state, now, want_fast=draining,
                                fast_interval=drain_fast_poll_interval,
@@ -11261,6 +11262,42 @@ def poll_and_log(
                         or (state.c7_verified is not True and c7_due))
                        and not draining)
     polls_made = [0]
+    # ONE PROBE INSTANCE, SHARED. Two calls to _live_drain_probe() would
+    # each carry their own sweep start time, so the grouped-meter guard
+    # and the optional-sweep guard would be measuring different windows
+    # of the same sweep.
+    _drain_probe = (
+        _live_drain_probe(
+            state, monotonic_fn(), monotonic_fn=monotonic_fn,
+            on_probe_fire=(lambda rate, secs, beat, pre: print(
+                f"[{now}] drain priority ON (mid-sweep probe): "
+                f"{rate:.2f} events/s over the first {secs:.1f}s of "
+                f"this sweep ({beat} via the heartbeat + {pre} "
+                f"pre-empted), against the "
+                f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
+                "BASELINE budget. Abandoning the rest of the optional "
+                "sweep now rather than at the next cycle; coin in, coin "
+                "out and games played still read every cycle.")),
+            on_fire=((lambda: _apply_drain_poll_rate(
+                client, state, now, want_fast=True,
+                fast_interval=drain_fast_poll_interval,
+                fallback_interval=drain_fast_poll_fallback))
+                if drain_fast_poll else None))
+        if drain_priority else None)
+
+    # THE GROUPED-METER GUARD, armed on a narrower condition than the
+    # optional one. His rule, 2026-12-05: "Abandon mid sweep grouped money
+    # meters to let drain-fast-poll engage; after it is engaged, don't
+    # defer grouped money meters again."
+    #
+    # So: only while the fast poll has NOT engaged, and only when there is
+    # a fast poll to engage. `fast_poll_active` is checked FIRST, before
+    # the probe is called, because calling the probe is what engages the
+    # rate -- once it has, this guard disarms itself and the grouped money
+    # meters are read every cycle for the rest of the episode.
+    _core_guard = (
+        (lambda: (not state.fast_poll_active) and bool(_drain_probe()))
+        if (_drain_probe is not None and drain_fast_poll) else None)
     try:
         values = _poll_all_meters(
             client,
@@ -11268,26 +11305,8 @@ def poll_and_log(
             polls_made=polls_made,
             on_preempted=state.count_preempted_event,
             burst_preemptions=burst_preemptions,
-            give_up_optional=(
-                _live_drain_probe(
-                    state, monotonic_fn(), monotonic_fn=monotonic_fn,
-                    on_probe_fire=(lambda rate, secs, beat, pre: print(
-                        f"[{now}] drain priority ON (mid-sweep probe): "
-                        f"{rate:.2f} events/s over the first {secs:.1f}s of "
-                        f"this sweep ({beat} via the heartbeat + {pre} "
-                        f"pre-empted), against the "
-                        f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
-                        "BASELINE budget. Abandoning EVERY remaining meter "
-                        "poll now rather than at the next cycle, the grouped "
-                        "money meters included; the ticket validation pool "
-                        "and the general poll carry on (operator, "
-                        "2026-12-05).")),
-                    on_fire=((lambda: _apply_drain_poll_rate(
-                        client, state, now, want_fast=True,
-                        fast_interval=drain_fast_poll_interval,
-                        fallback_interval=drain_fast_poll_fallback))
-                        if drain_fast_poll else None))
-                if drain_priority else None),
+            give_up_optional=_drain_probe,
+            give_up_core=_core_guard,
             heartbeat=heartbeat,
             heartbeat_every=heartbeat_every,
             full_sweep=full_due and not draining,
@@ -11319,22 +11338,21 @@ def poll_and_log(
             c7_sizes=c7_sizes,
             validation_meters_sweep=validation_due and not draining,
             last_accepted_bill_poll=last_accepted_bill_poll and not draining,
-            skip_all_meters=draining,
         )
     except _MeterSweepAbandoned as abandoned:
-        # NO ROW, AND THAT IS THE POINT. His ruling of 2026-12-05 puts
-        # every meter poll below the event queue and the ticket path while
-        # a burst is running, so there is nothing to write -- and a row
-        # whose money columns were all NULL would be worse than no row:
-        # four separate NULL-handling faults on this project have come
-        # from a value that was absent being read as something other than
-        # absent. A missing row is a cadence gap, which every consumer
-        # already handles, because a gateway restart makes one.
+        # NO ROW FOR THIS ONE CYCLE. The sweep dropped out mid-group so the
+        # fast poll could be applied now rather than seconds from now, so
+        # there is nothing complete to write -- and a row whose money
+        # columns were half-read would be worse than no row: four separate
+        # NULL-handling faults on this project have come from a value that
+        # was absent being read as something other than absent. A missing
+        # row is a cadence gap, which every consumer already handles,
+        # because a gateway restart makes one.
         #
-        # WHAT IS NOT LOST. The meters are CUMULATIVE, so the next sample
-        # reconciles the whole interval including the burst. What a
-        # skipped sweep costs is attribution INSIDE that interval, not
-        # money.
+        # ONE CYCLE, NOT THE EPISODE. From the next cycle the grouped money
+        # meters are read again -- his rule, 2026-12-05 -- so the gap is a
+        # single sample, and the meters are cumulative, so the next one
+        # still reconciles across it.
         #
         # THE RATE STILL HAS TO BE MEASURED HERE, and forgetting it would
         # recreate the 2026-11-13 fault exactly: drain priority read a
@@ -11353,10 +11371,9 @@ def poll_and_log(
         # a burst is tens of cycles a second; the count goes on the drain
         # OFF line instead.
         if state.drain_sweeps_abandoned == 1:
-            print(f"[{now}] {abandoned}. Every meter poll is below the "
-                  "event queue and the ticket path while this lasts "
-                  "(operator, 2026-12-05); no meters_history row for "
-                  "this cycle.")
+            print(f"[{now}] {abandoned}. No meters_history row for this "
+                  "cycle; the grouped money meters are read again from "
+                  "the next one (operator, 2026-12-05).")
         return
     except _MeterPollFailure as failure:
         # Read once; also the window end passed to _event_window() below.
@@ -11507,9 +11524,11 @@ def poll_and_log(
         # give_up_optional() probe, because they were never deferred. So
         # the cycle died 20.4s into that poll's reissues, before any probe
         # point existed, and drain mode waited for the next cycle's
-        # decision. (They carry one now: poll_core(), on his ruling of
-        # 2026-12-05. The branch below is still what catches the FIRST
-        # grouped poll, where the probe's 5-second floor cannot help.)
+        # decision. (They carry one now: poll_core(), on his rule of
+        # 2026-12-05 -- but only until --drain-fast-poll has engaged,
+        # which is the whole purpose of it. This branch is still what
+        # catches a burst that pre-empts the FIRST grouped poll, where
+        # nothing has measured anything yet.)
         #
         # SASPreempted after the full retry budget is not ambiguous: 24
         # real time events arrived in place of one reply. Entering drain
@@ -12478,14 +12497,16 @@ def build_parser() -> argparse.ArgumentParser:
              # broke --help for the WHOLE tool, not just this flag, from
              # 2026-11-09 until it was found on 2026-11-10.
              f"room to collect ({DRAIN_ENTER_FRACTION * 100:.0f}%% of the "
-             f"§2.3.3 budget), abandon EVERY meter poll and spend "
+             f"§2.3.3 budget), defer the optional meter sweeps and spend "
              f"the time on general polls instead; resume below "
-             f"{DRAIN_LEAVE_FRACTION * 100:.0f}%%. The 8 grouped money "
-             "meters go too, on the operator's ruling of 2026-12-05 -- "
-             "every meter here is cumulative, so the next sample "
-             "reconciles the whole burst and only attribution inside it "
-             "is coarser. The ticket validation pool is never deferred, "
-             "so ticket printing is unaffected either way. Measured on "
+             f"{DRAIN_LEAVE_FRACTION * 100:.0f}%%. Coin in, coin out and games "
+             "played are still read every cycle -- only the 39 single "
+             "meters, 13 Table C-7 chunks and 12 validation polls are "
+             "deferred, and those are cumulative so nothing is lost by "
+             "reading them later. The ticket validation pool is never "
+             "deferred either way. One sweep per burst drops out "
+             "mid-group as well, purely so --drain-fast-poll can engage "
+             "without waiting for it (operator, 2026-12-05). Measured on "
              "2026-11-08: a button burst "
              "put 43%% of poll slots into long polls that drain nothing, "
              "collecting 1.6 events/s against a 3.3/s budget while the "
