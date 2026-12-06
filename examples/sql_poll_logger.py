@@ -1325,12 +1325,31 @@ def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     Called once per epoch, and only when the question is actually open:
     a cabinet whose verdict survived the epoch change needs no lockout.
     """
-    if state.attendant_out_of_service:
-        print(f"[{now}] NOT locking this cabinet out for the Table C-7 "
-              "verdict: an attendant has already taken it out of service "
-              "(exception 0x86). Their decision stands and this gateway "
-              "sends nothing.")
-        return
+    # EXCEPTION 0x86 IS NOT CONSULTED HERE, AND THAT IS THE OPERATOR'S
+    # RULING, 2026-12-05: "0x86 shouldn't prevent LP 0x01 being sent.
+    # 0x86 is a totally different and unrelated path."
+    #
+    # It used to be. This function returned without sending anything
+    # while an attendant had the cabinet out of service -- added
+    # 2026-11-29 under the reading that LP 0x02 might clear their
+    # lockout, so the safe move looked like touching nothing. That
+    # reading was measured false (LAB-PENDING 18), and the skip outlived
+    # it by a week.
+    #
+    # WHAT THE SKIP COST, which is why it is gone rather than merely
+    # unnecessary. The gate arms ONCE PER EPOCH and only while the C-7
+    # question is open. A cabinet out of service at that moment got no
+    # lockout and no second chance -- so when the attendant put it back
+    # in service with the question still open, it played with its money
+    # meters unverified for the rest of that epoch. The C-7 gate exists
+    # to prevent exactly that, and the skip was a hole straight through
+    # it. HANDOVER SS24d names the same mechanism as the danger of a
+    # FALSE 0x86 from the address-6 NACK collision.
+    #
+    # "The lockout buys nothing on a quiet cabinet" was the other
+    # argument for it, and it is true and beside the point: the lockout
+    # is not only about quiet, it is the claim that keeps the machine
+    # unplayable until the verdict lands.
     try:
         client.send_shutdown()
     except SASError as exc:
@@ -1393,43 +1412,39 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     timed_out = waited >= timeout_s
 
     # WHOSE DISABLE IS IT, AND CAN OURS BE CLEARED WITHOUT CLEARING
-    # THEIRS? Operator, 2026-11-29: "I guess, out of service by attendant
-    # is different than sas host disabled status. Am I mistaken?"
+    # THEIRS? MEASURED AND SETTLED BY THE OPERATOR, 2026-12-05. He put
+    # the question on 2026-11-29 -- "I guess, out of service by attendant
+    # is different than sas host disabled status. Am I mistaken?" -- and
+    # then answered it from the cabinet: "Yes definitely ... LP 0x02
+    # doesn't clear the attendant's lockout state (reserved). Reserve
+    # also survives a machine reboot."
     #
-    # He is almost certainly right, and the first version of this got the
-    # consequence backwards. LP 0x01/0x02 set and clear the HOST disable;
-    # exception 0x86 is the machine reporting its own ATTENDANT-initiated
-    # state. Two independent conditions, and a cabinet is playable only
-    # if neither holds. send_startup()'s "or any other means" means other
-    # HOST-side means.
+    # TWO INDEPENDENT CONDITIONS, then. LP 0x01/0x02 set and clear the
+    # HOST disable and nothing else; the attendant's out-of-service is
+    # the machine's own state, outlives a power cycle, and our start-up
+    # does not touch it. A cabinet is playable only if neither holds.
+    # send_startup()'s "or any other means" means other HOST-side means.
     #
-    # The first version dropped our claim and sent nothing, reasoning that
-    # a start-up would override the attendant. If the states are
-    # independent that is the WORSE error of the two: our host disable
-    # stays set, the record that would clear it is thrown away, and when
-    # the attendant puts the cabinet back in service it is still
-    # unplayable with nothing left to re-enable it. A dead machine on the
-    # floor is the exact outcome this feature's timeout exists to prevent.
+    # SO THERE IS NOTHING TO HOLD, and the hold this function used to
+    # carry is gone. It existed only against the other reading -- that
+    # LP 0x02 clears whatever is holding the cabinet out, which would
+    # have put a machine somebody deliberately locked out back on the
+    # floor. That reading is now measured wrong. Dropping the hold also
+    # removes the window it created, in which this gateway's own disable
+    # outlived its own verdict by up to the 90s bound for a reason that
+    # does not exist.
     #
-    # THE QUESTION IS NOT SETTLED HERE -- it needs the spec text or the
-    # cabinet, and it is LAB-PENDING 18. So hold, rather than choose:
-    # while 0x86 is latched we do not send LP 0x02, which respects the
-    # attendant for as long as the window lasts; and when the timeout
-    # fires we send it anyway, which guarantees OUR disable is always
-    # cleared inside 90 seconds. That is correct under both readings,
-    # bounded either way, and it reuses the bound this feature already
-    # has rather than inventing a second one.
-    if state.attendant_out_of_service and not timed_out:
-        if not state.attendant_hold_reported:
-            state.attendant_hold_reported = True
-            print(f"[{now}] HOLDING this gateway's play lockout: an "
-                  "attendant has the cabinet out of service (exception "
-                  "0x86). No LP 0x02 while that stands -- but this "
-                  f"gateway's own disable WILL be cleared at the "
-                  f"{timeout_s:.0f}s bound whatever happens, because "
-                  "leaving it set would outlive the attendant's and "
-                  "nothing else would clear it.")
-        return
+    # THE ATTENDANT'S STATE IS STILL REPORTED, ONCE. A human having taken
+    # this cabinet out of service is worth knowing when reading the log,
+    # and it explains a cabinet that stays unplayable after our LP 0x02.
+    # It is no longer a gate.
+    if state.attendant_out_of_service and not state.attendant_state_reported:
+        state.attendant_state_reported = True
+        print(f"[{now}] NOTE: an attendant has this cabinet out of "
+              "service (exception 0x86). That is a SEPARATE condition "
+              "from this gateway's lockout: our LP 0x02 clears OUR "
+              "disable only and leaves theirs standing, and theirs "
+              "survives a reboot. Measured by the operator 2026-12-05.")
 
     if not decided and not timed_out:
         return
@@ -1461,11 +1476,10 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
                   "question still open."
                   + (" THE ATTENDANT STILL HAS THIS CABINET OUT OF SERVICE "
                      "(0x86): this LP 0x02 clears THIS GATEWAY'S disable "
-                     "only, and on the reading that the two are "
-                     "independent conditions the cabinet stays out of "
-                     "service on the attendant's own. See LAB-PENDING 18 "
-                     "-- if that reading is wrong, this start-up released "
-                     "a cabinet somebody had locked out."
+                     "only and the cabinet stays out of service on the "
+                     "attendant's own, which the operator measured on "
+                     "2026-12-05. This start-up released nothing of "
+                     "theirs."
                      if state.attendant_out_of_service else "") + " The cabinet is "
                   "playable and the LP 0x2F fallback is supplying the "
                   "money meters, so no meter is unread -- but this "
@@ -2830,12 +2844,20 @@ class PollState:
     # c7_question_open() and C7_VERDICT_DISABLE_TIMEOUT_S.
     #
     # `gaming_disabled_at` is set ONLY when this gateway itself sent LP
-    # 0x01, and LP 0x02 is sent ONLY when it is set. That is deliberate
-    # and it is a safety property, not bookkeeping: send_startup()
-    # re-enables a machine disabled "by any other means", so a gateway
-    # that enabled on a timer rather than on its own record could clear
-    # an ATTENDANT'S lockout and put a machine someone had taken out of
-    # service back on the floor. We only ever undo our own action.
+    # 0x01, and LP 0x02 is sent ONLY when it is set. Still deliberate and
+    # still a safety property -- but NOT for the reason this comment used
+    # to give. It said a gateway enabling on a timer could clear an
+    # ATTENDANT'S lockout and put a machine someone had taken out of
+    # service back on the floor; the operator measured that on 2026-12-05
+    # and it is false (LAB-PENDING 18). §7.4's "any other means" means
+    # other HOST-side means.
+    #
+    # THE RULE SURVIVES ITS OWN JUSTIFICATION, which is why it is still
+    # here: a gateway that sends LP 0x02 on a timer rather than on its
+    # own record is enabling a machine it has no evidence it disabled --
+    # another host, a technician's tool, a previous run with different
+    # arguments. We only ever undo our own action, because it is the only
+    # action we can know about.
     gaming_disabled_at: float | None = None
     gaming_disabled_epoch: int | None = None
     # A TUPLE, NOT AN INT OR NONE, and the reason is a bug this caught on
@@ -2849,10 +2871,13 @@ class PollState:
     # () is a value no epoch can take, so the first cycle always arms.
     c7_gate_armed_for: tuple = ()
     # Exception 0x86, "gaming machine is out of service (by attendant)".
-    # If that arrives while our lockout is pending, the attendant's
-    # decision outranks ours: we drop our claim and send NOTHING.
+    # A SEPARATE CONDITION from this gateway's lockout, measured by the
+    # operator 2026-12-05: our LP 0x02 does not clear it and it survives
+    # a machine reboot. So it gates nothing in release_c7_play_lockout()
+    # and is reported once; it does stop arm_c7_play_lockout() bothering
+    # to disable a cabinet that is already out of play.
     attendant_out_of_service: bool = False
-    attendant_hold_reported: bool = False
+    attendant_state_reported: bool = False
     # When the 90s started counting: the first cycle that could reach a
     # verdict, NOT when LP 0x01 was sent. See release_c7_play_lockout().
     c7_verdict_clock_from: float | None = None
@@ -3050,6 +3075,11 @@ class PollState:
     # rate", and the answer must not depend on our answer to it.
     baseline_capacity: float = 0.0
     fast_poll_active: bool = False
+    # HOW MANY SWEEPS THIS DRAIN EPISODE COST, reported on the OFF line.
+    # Reset when drain priority turns ON, so the figure belongs to one
+    # burst rather than to the life of the process. See
+    # _MeterSweepAbandoned and his ruling of 2026-12-05.
+    drain_sweeps_abandoned: int = 0
     fast_poll_fallback_announced: bool = False
     pool_stale_since: str | None = None
     pool_low_since: str | None = None
@@ -3619,6 +3649,123 @@ def recover_stuck_rte(client, address: int | None = None) -> tuple[str, int | No
     return (f"real time event mode had been left ON (general poll answered "
             f"0x{int(code):02X}, this machine's own address); disabled it, and "
             f"the next poll answered 0x{int(again):02X}", int(again))
+
+
+RTE_ESCAPE_REASON = "rte framing escape: LP 0x0E 00 pre-empted by the flood"
+
+
+def _retry_rte_escape(client, conn, state, now: str, because: str) -> bool:
+    """One more LP 0x0E 00 with the event flood stopped. True if it cleared.
+
+    Shared by the two ways the flood gets stopped -- the Table C-7 gate's
+    lockout, which is already being held for its own reasons, and the
+    brief lockout below, which exists only for this. The bookkeeping is
+    identical and was worth having in one place: a recovery has to clear
+    the on-disk count, or the next start escalates a cabinet that is fine.
+    """
+    print(f"  Retrying the real time event escape {because}: LP 0x0E 00 "
+          "was being pre-empted by the event flood it was trying to stop "
+          "(SS12.3).")
+    again, again_code = recover_stuck_rte(client)
+    print(f"  framing check, second attempt: {again}")
+    if "STILL on after LP 0x0E" in again or "disabling it FAILED" in again:
+        return False
+    record_rte_framing_ok(conn, utc_now())
+    if again_code is not None and again_code != ExceptionCode.NONE:
+        _dispatch_exception(client, conn, utc_now(), again_code,
+                            source="startup-backlog", state=state)
+        _safe_commit(conn, utc_now())
+    return True
+
+
+def rte_escape_under_brief_lockout(client, conn, state, now: str) -> bool:
+    """Lock play out for ONE long poll so LP 0x0E 00 can land, then give
+    play straight back. True if the framing cleared.
+
+    THE OPERATOR'S DECISION, LAB-PENDING 19, 2026-12-05. Three ways to
+    close that item's gap were put to him and he took the middle one:
+
+        "my decision is send LP 0x01 purely for the escape ... The lockup
+         will be momentarily; so it doesn't hurt anything."
+
+    WHAT THE GAP WAS. SS12.3 lets a queued event pre-empt a long poll, and
+    a cabinet stuck in real time event mode produces events faster than
+    LP 0x0E 00 can get through -- so the one poll that would stop the
+    flood is the poll the flood blocks. Until this existed, the escape was
+    retried only when the C-7 gate happened to be holding a lockout, so a
+    floor gateway without --disable-gaming-until-c7-verdict counted the
+    fault, escalated it, refused to interrogate, and waited for a person
+    to walk over and power-cycle the cabinet.
+
+    WHY THIS IS NOT A GENERAL LICENCE, and nothing here may grow into
+    one. His standing rule is that "remotely disabling a gaming machine is
+    opted into, never inherited", and this is its one bounded exception,
+    bounded four ways:
+
+      * it lasts ONE long poll, and the start-up is in a `finally`, so an
+        exception on the way out still gives play back;
+      * the claim is written to `play_lockout` first, so a process killed
+        inside those few milliseconds is cleaned up by
+        release_orphaned_lockout() on the next start -- the same net the
+        C-7 gate relies on, and the only one that survives a SIGKILL;
+      * it does NOT set state.gaming_disabled_at. That field is the C-7
+        gate's claim and release_c7_play_lockout() keys off it; borrowing
+        it would make a 90-second bound think it owned this lockout;
+      * it happens only on a cabinet whose framing is already stuck,
+        which is a cabinet whose readings this gateway has already
+        decided to disbelieve. It is not a judgement about a machine
+        somebody is playing successfully.
+
+    THE LINK IS ALREADY PROVEN, which is why seed_meter_baseline() is not
+    repeated here. His rule from 2026-11-29 -- "make sure that sas
+    communication is successful" before sending a lockout -- exists so
+    that an LP 0x01 sent into silence is not recorded as a lockout that
+    happened. A stuck verdict is reachable only through a general_poll()
+    that ANSWERED, so there is a reply in hand before this is called. A
+    long poll is a weaker bet: in the "disabling it FAILED" case one has
+    just been pre-empted, so LP 0x01 may be pre-empted too. That is not
+    guessed at -- it is recorded, and nothing is claimed.
+    """
+    try:
+        client.send_shutdown()
+    except SASError as exc:
+        detail = (f"could not lock the cabinet out for the real time event "
+                  f"escape: {type(exc).__name__}: {exc}. That is the same "
+                  "pre-emption that blocked LP 0x0E 00, so it is the fault "
+                  "itself rather than a second one. The framing stays "
+                  "stuck, the escalation stands, and this cabinet needs a "
+                  "power cycle.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "rte_framing", "RteEscapeLockoutFailed",
+                           detail)
+        return False
+
+    _persist_lockout(conn, now, True, RTE_ESCAPE_REASON)
+    print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) for ONE long poll, "
+          "purely to stop the event flood so LP 0x0E 00 can land. This is "
+          "NOT the Table C-7 gate and has no 90s bound: play is given back "
+          "in the same breath. LAB-PENDING 19, the operator's decision.")
+    try:
+        return _retry_rte_escape(client, conn, state, now,
+                                 "now that play is briefly locked out")
+    finally:
+        try:
+            client.send_startup()
+        except SASError as exc:
+            detail = (f"THE CABINET MAY STILL BE LOCKED OUT. Play was "
+                      f"disabled for the real time event escape and the "
+                      f"start-up failed: {type(exc).__name__}: {exc}. The "
+                      "row in play_lockout stands, so the next start of "
+                      "this poller clears it; to clear it now, run "
+                      "'python3 examples/play_lockout.py <gateway.ini> "
+                      "--enable'.")
+            print(f"[{now}] {detail}", file=sys.stderr)
+            _record_poll_error(conn, now, "rte_framing",
+                               "RteEscapeStartupFailed", detail)
+        else:
+            _persist_lockout(conn, now, False)
+            print(f"[{now}] Play GIVEN BACK (LP 0x02) after the real time "
+                  "event escape.")
 
 
 def usable_serial(identity: dict | None) -> str | None:
@@ -7176,6 +7323,50 @@ def _poll_optional(support: _MeterSupport, name: str, fn, *args):
     return result
 
 
+class _MeterSweepAbandoned(Exception):
+    """Internal signal: drain priority wants the wire, so EVERY remaining
+    meter poll is abandoned -- the grouped money meters included.
+
+    THE OPERATOR'S RULING, 2026-12-05, clarifying the priority ladder:
+
+        "when the drain fast poll is engaged; all types of in flight
+         (mid-sweep) meter polling needs to be abandoned including but
+         not limited with c7 table sweep, 8 grouped meters, any kind of
+         meter polling. The only thing that won't be abandoned or
+         deferred will be the ticket validation pool to ensure that
+         ticket printing isn't affected wether drain priority is on or
+         off."
+
+    WHAT CHANGED, because it is a reversal. Until now the eight grouped
+    polls were exempt, on the argument that coin in, coin out and games
+    played anchor every reconciliation window and are 8 exchanges against
+    the 64 that get deferred -- "a burst must not leave the window with
+    no meter sample at all; it may leave it with a coarser one." He
+    overruled that: during a burst the wire belongs to the event queue
+    and the ticket path, and a window with no sample is acceptable
+    because the meters are CUMULATIVE. The next sample still reconciles
+    the whole interval; what is lost is attribution inside it, not money.
+
+    AND WHAT DID NOT CHANGE, equally on his word -- "I'm not trying to
+    change current drain priority service, it was successfully accepting
+    Aft in, ticket in and ticket out during our tests." So nothing here
+    touches when drain priority engages, the fast poll rate, the enter and
+    leave fractions, the probe's `min_seconds`, or the AFT and ticket
+    paths. Only the answer to "what gets abandoned" changed.
+
+    Distinct from _MeterPollFailure on purpose: that one means the LINK
+    may be dead and starts the comms-gap clock. This one means the link is
+    fine and busy, so starting that clock would manufacture an outage out
+    of a working cabinet under load.
+    """
+
+    def __init__(self, after: str, exchanges: int):
+        super().__init__(f"meter sweep abandoned to drain events "
+                         f"(after {exchanges} exchange(s), at {after})")
+        self.after = after
+        self.exchanges = exchanges
+
+
 class _MeterPollFailure(Exception):
     """Internal signal: one meter poll failed. Carries which poll and the
     original SASError so the caller can log a precise poll_errors row.
@@ -7213,6 +7404,11 @@ def _poll_all_meters(
     on_preempted=None,
     burst_preemptions: int = DRAIN_BURST_PREEMPTIONS,
     polls_made: list | None = None,
+    # DRAIN PRIORITY IS ALREADY ON WHEN THIS CYCLE STARTS, so no meter is
+    # polled at all. His ruling, 2026-12-05: during a burst the wire
+    # belongs to the event queue and the ticket path. See
+    # _MeterSweepAbandoned.
+    skip_all_meters: bool = False,
 ) -> dict:
     """Poll every meter this tool knows how to read, in one pass, and
     return {column: value} covering every name in ALL_METER_FIELDS.
@@ -7292,6 +7488,16 @@ def _poll_all_meters(
         give_up_optional = _never_give_up
     if on_preempted is None:
         on_preempted = _count_nothing
+
+    # BEFORE THE FIRST EXCHANGE, not after the grouped polls. The
+    # mid-sweep probe cannot cover this case: it has a 5-second
+    # `min_seconds` floor, deliberately, because a rate measured over
+    # 50 ms is noise -- and the eight grouped polls finish inside a
+    # fraction of a second on a quiet link. So a cycle that STARTS while
+    # draining has to be stopped here, and the probe below catches only
+    # the sweep that is already running when a burst arrives.
+    if skip_all_meters:
+        raise _MeterSweepAbandoned("cycle start, drain priority already on", 0)
 
     def _arm(probe):
         """Hand the transport a give-up hook for ONE long poll.
@@ -7460,16 +7666,45 @@ def _poll_all_meters(
         beat()
         return result
 
-    meters = poll("send_meters_10_through_15", client.send_meters_10_through_15)
+    def poll_core(name, fn, *args):
+        """A GROUPED MONEY METER, and abandoned mid-sweep like every other
+        poll on his ruling of 2026-12-05.
+
+        These eight used to be exempt -- "the 8 grouped polls are never
+        deferred" -- because they carry coin in, coin out and games
+        played. He overruled it: "all types of in flight (mid-sweep)
+        meter polling needs to be abandoned including but not limited
+        with c7 table sweep, 8 grouped meters, any kind of meter
+        polling."
+
+        WHERE IT ACTUALLY BITES, and it is not the quiet case. On a quiet
+        link all eight finish in a fraction of a second and the probe's
+        5-second floor never fires. The case that matters is the measured
+        one: a cabinet in continuous play pre-empts each of them up to 24
+        times, which is how a sweep reached 9.6 seconds on 2026-11-13
+        while a cashout went to handpay. There, abandoning after the
+        third grouped poll returns the wire to the event queue seconds
+        sooner than finishing the group would.
+
+        Checked BETWEEN polls rather than inside one, exactly as
+        poll_optional() does: a long poll already in flight runs to its
+        answer or its timeout, because abandoning a half-read frame is
+        how a misframed link starts.
+        """
+        if give_up_optional():
+            raise _MeterSweepAbandoned(name, exchanges)
+        return poll(name, fn, *args)
+
+    meters = poll_core("send_meters_10_through_15", client.send_meters_10_through_15)
     values.update({f: getattr(meters, f) for f in METER_FIELDS})
 
-    ticket_meters = poll("send_selected_meters(ticket_meters)", client.send_selected_meters, list(TICKET_METER_CODES))
+    ticket_meters = poll_core("send_selected_meters(ticket_meters)", client.send_selected_meters, list(TICKET_METER_CODES))
     values.update((c, ticket_meters.meters[code]) for c, code in zip(TICKET_METER_COLUMNS, TICKET_METER_CODES))
 
-    m19 = poll("send_meters_11_through_15", client.send_meters_11_through_15)
+    m19 = poll_core("send_meters_11_through_15", client.send_meters_11_through_15)
     values.update(zip(LP19_METER_COLUMNS, (m19.total_coin_in, m19.total_coin_out, m19.total_drop, m19.total_jackpot, m19.games_played)))
 
-    m1c = poll("send_extended_meters_group", client.send_extended_meters_group)
+    m1c = poll_core("send_extended_meters_group", client.send_extended_meters_group)
     values.update(
         zip(
             LP1C_METER_COLUMNS,
@@ -7486,17 +7721,17 @@ def _poll_all_meters(
         )
     )
 
-    m18 = poll("send_games_since_power_up_and_door_closure", client.send_games_since_power_up_and_door_closure)
+    m18 = poll_core("send_games_since_power_up_and_door_closure", client.send_games_since_power_up_and_door_closure)
     values.update(zip(LP18_METER_COLUMNS, (m18.games_since_power_up, m18.games_since_door_closure)))
 
-    bills = poll("send_total_bill_meters", client.send_total_bill_meters)
+    bills = poll_core("send_total_bill_meters", client.send_total_bill_meters)
     values.update(zip(LP1E_METER_COLUMNS, (bills.bills_1, bills.bills_5, bills.bills_10, bills.bills_20, bills.bills_50, bills.bills_100)))
 
-    values[LP2D_METER_COLUMNS[0]] = poll(
+    values[LP2D_METER_COLUMNS[0]] = poll_core(
         "send_total_hand_paid_cancelled_credits", client.send_total_hand_paid_cancelled_credits
     )
 
-    hopper = poll("send_current_hopper_status", client.send_current_hopper_status)
+    hopper = poll_core("send_current_hopper_status", client.send_current_hopper_status)
     values.update(zip(LP4F_METER_COLUMNS, (hopper.status, hopper.percent_full, hopper.level)))
 
     if last_accepted_bill_poll:
@@ -8088,17 +8323,32 @@ def _dispatch_exception(
             state.events_this_cycle += 1
             if int(exception_code) == BUFFER_OVERFLOW_EXCEPTION:
                 state.overflows_this_cycle += 1
-            # AN ATTENDANT'S DECISION OUTRANKS THIS GATEWAY'S.
+            # AN ATTENDANT'S DECISION IS A SEPARATE CONDITION FROM
+            # THIS GATEWAY'S, and this comment used to say it OUTRANKED
+            # ours, which was the wrong model.
             #
-            # Recorded here, in the one dispatch every exception passes
-            # through, because the play lockout must never send LP 0x02
-            # to a cabinet somebody has taken out of service --
+            # It said the play lockout must never send LP 0x02 to a
+            # cabinet somebody has taken out of service, because
             # send_startup() re-enables a machine disabled "by any other
-            # means", so a start-up sent on a timer would put it back on
-            # the floor against them. Sticky for the run: an attendant
-            # who locked a cabinet out did not ask this gateway to
-            # un-lock it, and SAS gives us no "back in service" event to
-            # clear it with.
+            # means" and a start-up on a timer would put it back on the
+            # floor against them. **The operator measured it on
+            # 2026-12-05 and it is false:** "LP 0x02 doesn't clear the
+            # attendant's lockout state (reserved). Reserve also survives
+            # a machine reboot." LP 0x01/0x02 are the HOST disable and
+            # nothing else, so our start-up takes nothing from them.
+            # §7.4's "any other means" means other HOST-side means.
+            #
+            # THE FLAG IS STILL NEEDED, for three things that are all
+            # true -- the reserve row below, the NOTE
+            # release_c7_play_lockout() prints once so a cabinet that
+            # stays unplayable after our LP 0x02 is explained, and
+            # arm_c7_play_lockout()'s skip, which is about a cabinet
+            # already being quiet rather than about rank (LAB-PENDING 18).
+            # It is NOT a reason to withhold a start-up, and nothing here
+            # may become one again.
+            #
+            # Sticky for the run, which is unchanged: SAS gives us no
+            # "back in service" event to clear it with.
             if int(exception_code) == ATTENDANT_OUT_OF_SERVICE_EXCEPTION:
                 already = state.attendant_out_of_service
                 state.attendant_out_of_service = True
@@ -8747,8 +8997,9 @@ def sweep_remedies(*, drain_priority: bool, was_draining: bool,
     (in_force if drain_priority else left).append(
         "--drain-priority" + (" (engaged this cycle)" if was_draining
                               else " (armed, not engaged this cycle)")
-        if drain_priority else "--drain-priority (defers the optional polls "
-        "automatically under load)")
+        if drain_priority else "--drain-priority (abandons EVERY meter "
+        "poll automatically under load; the ticket validation pool is never "
+        "deferred)")
 
     if not full_meter_sweep:
         in_force.append("--skip-full-meter-sweep")
@@ -10935,24 +11186,44 @@ def poll_and_log(
     # this cycle's is not known until its sweep has run -- and the sweep is
     # the thing being decided about.
     #
-    # The 8 grouped polls are never deferred. They carry coin in, coin out
-    # and games played, which every reconciliation window anchors to, and
-    # they are 8 exchanges against the 64 that are deferred. A burst must
-    # not leave the window with no meter sample at all; it may leave it
-    # with a coarser one.
+    # EVERY METER POLL IS DEFERRED, THE 8 GROUPED ONES INCLUDED. His
+    # ruling, 2026-12-05: "all types of in flight (mid-sweep) meter
+    # polling needs to be abandoned including but not limited with c7
+    # table sweep, 8 grouped meters, any kind of meter polling. The only
+    # thing that won't be abandoned or deferred will be the ticket
+    # validation pool."
+    #
+    # This comment used to argue the opposite -- that the grouped polls
+    # carry coin in, coin out and games played, so "a burst must not
+    # leave the window with no meter sample at all; it may leave it with
+    # a coarser one". He overruled it, and the arithmetic is on his side:
+    # the meters are CUMULATIVE, so a window with no sample is still
+    # reconciled by the next one. What a skipped sweep costs is
+    # attribution inside the window, not money -- and what it buys is the
+    # wire, for the event queue and the ticket path.
     draining = drain_priority and _should_drain(state)
     if draining != state.draining:
         print(f"[{now}] drain priority {'ON' if draining else 'OFF'}: "
               f"{state.last_event_rate:.2f} events/s against the "
               f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
               f"BASELINE budget. "
-              + ("Deferring the optional meter sweeps; coin in, coin out and "
-                 "games played still read every cycle."
-                 if draining else "Resuming the full sweep."))
+              # HIS RULING, 2026-12-05: everything meter-shaped goes, the
+              # grouped money meters included. This line used to promise
+              # that "coin in, coin out and games played still read every
+              # cycle", which was true and is now deliberately false.
+              + ("Abandoning ALL meter polling, the eight grouped money "
+                 "meters included. The ticket validation pool and the "
+                 "general poll are untouched, so ticket printing is "
+                 "unaffected."
+                 if draining
+                 else f"Resuming the full sweep after "
+                      f"{state.drain_sweeps_abandoned} abandoned sweep(s)."))
     if draining != state.draining and drain_fast_poll:
         _apply_drain_poll_rate(client, state, now, want_fast=draining,
                                fast_interval=drain_fast_poll_interval,
                                fallback_interval=drain_fast_poll_fallback)
+    if draining and not state.draining:
+        state.drain_sweeps_abandoned = 0
     state.draining = draining
     if draining:
         state.drain_cycles += 1
@@ -11006,9 +11277,11 @@ def poll_and_log(
                         f"this sweep ({beat} via the heartbeat + {pre} "
                         f"pre-empted), against the "
                         f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
-                        "BASELINE budget. Abandoning the rest of the optional "
-                        "sweep now rather than at the next cycle; coin in, coin "
-                        "out and games played still read every cycle.")),
+                        "BASELINE budget. Abandoning EVERY remaining meter "
+                        "poll now rather than at the next cycle, the grouped "
+                        "money meters included; the ticket validation pool "
+                        "and the general poll carry on (operator, "
+                        "2026-12-05).")),
                     on_fire=((lambda: _apply_drain_poll_rate(
                         client, state, now, want_fast=True,
                         fast_interval=drain_fast_poll_interval,
@@ -11046,7 +11319,45 @@ def poll_and_log(
             c7_sizes=c7_sizes,
             validation_meters_sweep=validation_due and not draining,
             last_accepted_bill_poll=last_accepted_bill_poll and not draining,
+            skip_all_meters=draining,
         )
+    except _MeterSweepAbandoned as abandoned:
+        # NO ROW, AND THAT IS THE POINT. His ruling of 2026-12-05 puts
+        # every meter poll below the event queue and the ticket path while
+        # a burst is running, so there is nothing to write -- and a row
+        # whose money columns were all NULL would be worse than no row:
+        # four separate NULL-handling faults on this project have come
+        # from a value that was absent being read as something other than
+        # absent. A missing row is a cadence gap, which every consumer
+        # already handles, because a gateway restart makes one.
+        #
+        # WHAT IS NOT LOST. The meters are CUMULATIVE, so the next sample
+        # reconciles the whole interval including the burst. What a
+        # skipped sweep costs is attribution INSIDE that interval, not
+        # money.
+        #
+        # THE RATE STILL HAS TO BE MEASURED HERE, and forgetting it would
+        # recreate the 2026-11-13 fault exactly: drain priority read a
+        # saturated channel as silent, turned OFF, resumed the full sweep,
+        # and flapped ON/OFF four times in ninety seconds while a cashout
+        # went to handpay. A cycle that collects nothing because it polled
+        # nothing must not be read as a quiet cabinet.
+        mono_abandon_end = monotonic_fn()
+        _window = _event_window(state, mono_abandon_end,
+                                mono_abandon_end - mono_now)
+        if _window > 0:
+            state.last_event_rate = max(
+                state.events_seen_live, state.events_this_cycle) / _window
+        state.drain_sweeps_abandoned += 1
+        # ONE LINE PER EPISODE, not per cycle. With the fast poll engaged
+        # a burst is tens of cycles a second; the count goes on the drain
+        # OFF line instead.
+        if state.drain_sweeps_abandoned == 1:
+            print(f"[{now}] {abandoned}. Every meter poll is below the "
+                  "event queue and the ticket path while this lasts "
+                  "(operator, 2026-12-05); no meters_history row for "
+                  "this cycle.")
+        return
     except _MeterPollFailure as failure:
         # Read once; also the window end passed to _event_window() below.
         mono_fail_end = monotonic_fn()
@@ -11192,10 +11503,13 @@ def poll_and_log(
         #
         # Operator, 2026-11-09: "it moved almost 30 seconds after button
         # burst." The burst hit send_meters_10_through_15 -- one of the 8
-        # GROUPED polls, which run first and carry no give_up_optional()
-        # probe because they are never deferred. So the cycle died 20.4s
-        # into that poll's reissues, before any probe point existed, and
-        # drain mode waited for the next cycle's decision.
+        # GROUPED polls, which run first and AT THE TIME carried no
+        # give_up_optional() probe, because they were never deferred. So
+        # the cycle died 20.4s into that poll's reissues, before any probe
+        # point existed, and drain mode waited for the next cycle's
+        # decision. (They carry one now: poll_core(), on his ruling of
+        # 2026-12-05. The branch below is still what catches the FIRST
+        # grouped poll, where the probe's 5-second floor cannot help.)
         #
         # SASPreempted after the full retry budget is not ambiguous: 24
         # real time events arrived in place of one reply. Entering drain
@@ -12164,13 +12478,15 @@ def build_parser() -> argparse.ArgumentParser:
              # broke --help for the WHOLE tool, not just this flag, from
              # 2026-11-09 until it was found on 2026-11-10.
              f"room to collect ({DRAIN_ENTER_FRACTION * 100:.0f}%% of the "
-             f"§2.3.3 budget), defer the optional meter sweeps and spend "
+             f"§2.3.3 budget), abandon EVERY meter poll and spend "
              f"the time on general polls instead; resume below "
-             f"{DRAIN_LEAVE_FRACTION * 100:.0f}%%. Coin in, coin out and games "
-             "played are still read every cycle -- only the 39 single "
-             "meters, 13 Table C-7 chunks and 12 validation polls are "
-             "deferred, and those are cumulative so nothing is lost by "
-             "reading them later. Measured on 2026-11-08: a button burst "
+             f"{DRAIN_LEAVE_FRACTION * 100:.0f}%%. The 8 grouped money "
+             "meters go too, on the operator's ruling of 2026-12-05 -- "
+             "every meter here is cumulative, so the next sample "
+             "reconciles the whole burst and only attribution inside it "
+             "is coarser. The ticket validation pool is never deferred, "
+             "so ticket printing is unaffected either way. Measured on "
+             "2026-11-08: a button burst "
              "put 43%% of poll slots into long polls that drain nothing, "
              "collecting 1.6 events/s against a 3.3/s budget while the "
              "cabinet produced 11.5/s. **ON BY DEFAULT since 2026-11-11**, "
@@ -13026,21 +13342,32 @@ def main() -> int:
     # cause of the livelock is no longer present. This is the step that
     # lets a stuck cabinet recover WITHOUT anybody walking to it.
     if framing_stuck and state.gaming_disabled_at is not None:
-        print("  Retrying the real time event escape now that play is "
-              "locked out: LP 0x0E 00 was being pre-empted by the event "
-              "flood it was trying to stop (SS12.3).")
-        again, again_code = recover_stuck_rte(client)
-        print(f"  framing check, second attempt: {again}")
-        if "STILL on after LP 0x0E" not in again and (
-                "disabling it FAILED" not in again):
+        if _retry_rte_escape(client, conn, state, utc_now(),
+                             "now that play is locked out"):
             framing_stuck = False
-            record_rte_framing_ok(conn, utc_now())
             print("  RECOVERED. The lockout is what cleared it, so no "
                   "power cycle is needed.")
-            if again_code is not None and again_code != ExceptionCode.NONE:
-                _dispatch_exception(client, conn, utc_now(), again_code,
-                                    source="startup-backlog", state=state)
-                _safe_commit(conn, utc_now())
+    elif framing_stuck:
+        # AND IF NOTHING IS HOLDING A LOCKOUT, BORROW ONE FOR A MOMENT.
+        #
+        # THE GAP LAB-PENDING 19 NAMED: the retry above needs a lockout to
+        # already be held, which means --disable-gaming-until-c7-verdict
+        # is set AND the C-7 question is open. On every other gateway a
+        # stuck cabinet counted, escalated, refused to interrogate, and
+        # waited for somebody to walk over.
+        #
+        # HIS DECISION, 2026-12-05, of the three options in that item:
+        # "my decision is send LP 0x01 purely for the escape ... The
+        # lockup will be momentarily; so it doesn't hurt anything."
+        #
+        # NOT behind a flag, deliberately. His rule: "We're getting the
+        # gateway ready for a live floor, We can't use two different
+        # parameters (1 for lab and another 1 for the floor)." The bounds
+        # that make it safe are in the function, not in an argument.
+        if rte_escape_under_brief_lockout(client, conn, state, utc_now()):
+            framing_stuck = False
+            print("  RECOVERED. The brief lockout is what cleared it, so "
+                  "no power cycle is needed and nobody has to walk over.")
 
     if args.interrogate_on_connect and framing_stuck:
         # REFUSING TO INTERROGATE IN FRAMING WE HAVE ALREADY DECIDED TO

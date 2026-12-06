@@ -38,8 +38,9 @@ its name says nothing about recovery. One job each.
 and an active one finishes its current game cycle before disabling. The
 ACK means the command was ACCEPTED, not that the machine has finished
 disabling itself. Exception 0x86 -- out of service by attendant -- is a
-SEPARATE condition from this one; LP 0x02 here clears the host disable,
-and whether it also clears an attendant's lockout is LAB-PENDING 18.
+SEPARATE condition from this one, measured by the operator 2026-12-05:
+LP 0x02 here clears the HOST disable only, it does NOT clear an
+attendant's lockout (reserved), and theirs survives a machine reboot.
 """
 from __future__ import annotations
 
