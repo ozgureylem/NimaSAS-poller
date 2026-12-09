@@ -2190,6 +2190,28 @@ CREATE TABLE IF NOT EXISTS rte_framing (
     --
     -- Cleared by a RECOVERY and by a cabinet swap, and by nothing else.
     self_restart_at TEXT,
+    -- AND THE OTHER OUTCOME, RECORDED RATHER THAN INFERRED FROM A NULL.
+    --
+    -- The other agent's release point, 2026-12-09: a gateway still on the
+    -- older poller never writes `self_restart_at`, so a server reading
+    -- "`exhausted_at` set, `self_restart_at` NULL" as "it could not
+    -- restart itself" power-cycles every un-upgraded gateway on its first
+    -- stuck cabinet. Their answer was to ship server and poller in one
+    -- release, which is right and is also a rule that can be broken once.
+    --
+    -- THE CAUSE IS THIS COLUMN MEANING THREE THINGS AT ONCE: "an old
+    -- poller wrote this row", "nothing has been attempted" and "it tried
+    -- and could not" were one value. Now only the last is recorded here,
+    -- so NULL on both means NO INFORMATION and the server's own restart
+    -- rung -- the behaviour before any of this -- is the safe default.
+    --
+    -- ONLY THE PERMANENT CASE. No root helper on the box is a fact about
+    -- the box and will not change on the next episode. An installer busy
+    -- with a release is NOT recorded, because a release restarts the
+    -- poller itself and a power cycle across an install is the one thing
+    -- least wanted -- the other agent's own objection of 20:17, and it
+    -- was a good one.
+    self_restart_failed_at TEXT,
     -- SO THE ROW REACHES THE SERVER AT ALL. Every write below sets this
     -- back to NULL, because a changed row is a row the server has not
     -- seen: `drain_tables()` takes every table with both `id` and
@@ -3645,6 +3667,7 @@ def migrate_rte_framing_escape_columns(conn: sqlite3.Connection) -> None:
                        ("recovered_by", "TEXT"),
                        ("recoveries", "INTEGER NOT NULL DEFAULT 0"),
                        ("self_restart_at", "TEXT"),
+                       ("self_restart_failed_at", "TEXT"),
                        ("synced_at", "TEXT")):
         if name in columns:
             continue
@@ -3668,7 +3691,8 @@ def read_rte_escape_state(conn) -> dict:
         row = conn.execute(
             "SELECT escape_attempts, exhausted_at, recovered_at, "
             "recovered_by, recoveries, epoch_id, self_restart_at, "
-            "escalated_at FROM rte_framing WHERE id = 1").fetchone()
+            "escalated_at, self_restart_failed_at "
+            "FROM rte_framing WHERE id = 1").fetchone()
     except sqlite3.Error:
         return {}
     if not row:
@@ -3676,7 +3700,8 @@ def read_rte_escape_state(conn) -> dict:
     return {"escape_attempts": row[0] or 0, "exhausted_at": row[1],
             "recovered_at": row[2], "recovered_by": row[3],
             "recoveries": row[4] or 0, "epoch_id": row[5],
-            "self_restart_at": row[6], "escalated_at": row[7]}
+            "self_restart_at": row[6], "escalated_at": row[7],
+            "self_restart_failed_at": row[8]}
 
 
 def _current_epoch(conn) -> int | None:
@@ -3745,6 +3770,9 @@ def record_rte_escape_attempt(conn, now: str, failed: bool) -> int:
         "self_restart_at = CASE WHEN rte_framing.epoch_id "
         "IS NOT excluded.epoch_id THEN NULL "
         "ELSE rte_framing.self_restart_at END, "
+        "self_restart_failed_at = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.self_restart_failed_at END, "
         "last_stuck_at = excluded.last_stuck_at, "
         "epoch_id = excluded.epoch_id, synced_at = NULL",
         (1 if failed else 0, now, epoch, 1 if failed else 0,
@@ -3754,8 +3782,14 @@ def record_rte_escape_attempt(conn, now: str, failed: bool) -> int:
     return int(state.get("escape_attempts") or 0)
 
 
-def record_rte_escape_exhausted(conn, now: str) -> None:
+def record_rte_escape_exhausted(conn, now: str, *,
+                                asking: bool = False) -> None:
     """The gateway has given up. THIS IS THE SERVER'S CUE TO REBOOT IT.
+
+    `asking` records, IN THE SAME COMMIT, that the gateway is about to ask
+    for its own service restart. See the note in the body: split across
+    two commits, the server could read "it could not restart itself" off a
+    gateway that was about to.
 
     His sequence, 2026-12-09: the gateway tries, then the SERVER tries a
     remote reboot, and only if that does not resolve it is a person told.
@@ -3764,9 +3798,26 @@ def record_rte_escape_exhausted(conn, now: str) -> None:
     """
     if conn is None:
         return
+    # BOTH FACTS IN ONE COMMIT WHEN THE GATEWAY IS ABOUT TO ASK, and that
+    # is the other agent's catch of 2026-12-09, not a tidy-up.
+    #
+    # These were two commits with a `_safe_commit` between them, and the
+    # CLIENT drains on its own cadence. Landing in that gap it shipped a
+    # row saying `exhausted_at` set, `self_restart_at` NULL -- which is
+    # exactly the state that MEANS "this gateway could not restart
+    # itself", read by a server about to move to the power cycle. About a
+    # gateway that was a millisecond from asking.
+    #
+    # I had told them to read that pair instead of waiting out a clock.
+    # The advice was right and my own write order made it unsafe, which is
+    # the same race I had warned THEM about on `escalated_at` the hour
+    # before.
     conn.execute(
-        "UPDATE rte_framing SET exhausted_at = COALESCE(exhausted_at, ?), "
-        "synced_at = NULL WHERE id = 1", (now,))
+        "UPDATE rte_framing SET exhausted_at = COALESCE(exhausted_at, ?1), "
+        "self_restart_at = CASE WHEN ?2 = 1 "
+        "THEN COALESCE(self_restart_at, ?1) "
+        "ELSE self_restart_at END, "
+        "synced_at = NULL WHERE id = 1", (now, 1 if asking else 0))
     _safe_commit(conn, now)
 
 
@@ -3777,6 +3828,11 @@ def record_rte_escape_exhausted(conn, now: str) -> None:
 # client asks the same way for a restart the SERVER ordered, and
 # `HOSTNAME_REQUEST` in this file is the same pattern again.
 RESTART_REQUEST = Path("/var/lib/nimasas/poller/updates/request.json")
+
+# Whether the "installer is busy" line has been said this run. The ask is
+# retried every cycle while the rung is unspent, and the line is worth
+# reading once, not forty times.
+_restart_busy_reported = False
 
 
 def ask_own_service_restart(conn, now: str, *, path: Path | None = None
@@ -3825,14 +3881,30 @@ def ask_own_service_restart(conn, now: str, *, path: Path | None = None
         # still here means it has not run yet -- most likely a release the
         # server is installing. Standing on that would be worse than
         # waiting: the next episode asks again.
-        print(f"[{now}] the installer is busy with an earlier request, so "
-              "this gateway is not asking for its own restart now.")
+        #
+        # NOTHING IS RECORDED HERE, and that is the difference between the
+        # two ways of not asking. This one is TRANSIENT, and a release
+        # restarts the poller itself -- so "could not" must not be written,
+        # or the server power-cycles a box in the middle of an install.
+        # The other agent's objection of 20:17, and they were right.
+        # SAID ONCE, not once per cycle. This is retried on every later
+        # cycle while the rung is unspent (see the retry in
+        # _attempt_midrun_rte_escape), so a line here would bury the rest
+        # of the log for as long as a release takes.
+        global _restart_busy_reported
+        if not _restart_busy_reported:
+            _restart_busy_reported = True
+            print(f"[{now}] the installer is busy with an earlier request, "
+                  "so this gateway is not asking for its own restart yet. "
+                  "It will keep trying while the rung is unspent: a "
+                  "release holds that file for seconds and this episode "
+                  "lasts until the cabinet recovers.")
         return False
 
-    if conn is not None:
-        conn.execute("UPDATE rte_framing SET self_restart_at = ?, "
-                     "synced_at = NULL WHERE id = 1", (now,))
-        _safe_commit(conn, now)
+    # ONE COMMIT for "I have given up" and "I am about to ask", because a
+    # drain between them reads as "I could not ask". Both guards above
+    # have passed, so this is the last moment before the request exists.
+    record_rte_escape_exhausted(conn, now, asking=True)
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -3849,8 +3921,16 @@ def ask_own_service_restart(conn, now: str, *, path: Path | None = None
         # spent. A drain that shipped the row in between will see it NULL
         # again on the next pass.
         if conn is not None:
+            # RECORDED, not left as a NULL to be guessed at. There is no
+            # root helper on this box and there will not be one on the
+            # next episode either, so this is a fact about the box and the
+            # server's next rung is the power cycle. A NULL here would be
+            # indistinguishable from an older poller that never had this
+            # column -- which would power-cycle every un-upgraded gateway
+            # on the floor.
             conn.execute("UPDATE rte_framing SET self_restart_at = NULL, "
-                         "synced_at = NULL WHERE id = 1")
+                         "self_restart_failed_at = ?, "
+                         "synced_at = NULL WHERE id = 1", (now,))
             _safe_commit(conn, now)
         print(f"[{now}] cannot ask for a restart of this gateway's poller "
               f"({e}); there is no root helper on this box. The server's "
@@ -3979,7 +4059,7 @@ def record_rte_framing_ok(conn, now: str, recovered_by: str | None = None
             # came back, so the next episode -- whenever it is -- gets the
             # free remedy again before the server spends a rationed one.
             "escape_attempts = 0, exhausted_at = NULL, "
-            "self_restart_at = NULL, "
+            "self_restart_at = NULL, self_restart_failed_at = NULL, "
             # ONLY WHEN SOMETHING WAS WRONG. Called at a start whose framing
             # was ordinary all along, this must not invent a recovery: the
             # server would read a bookkeeping event for a cabinet that never
@@ -4115,6 +4195,9 @@ def record_rte_framing_stuck(conn, now: str, code: int | None,
             "self_restart_at = CASE WHEN rte_framing.epoch_id "
             "IS NOT excluded.epoch_id THEN NULL "
             "ELSE rte_framing.self_restart_at END, "
+            "self_restart_failed_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.self_restart_failed_at END, "
             "epoch_id = excluded.epoch_id",
             (now, now, int(code) if code is not None else None))
         _safe_commit(conn, now)
@@ -4410,6 +4493,24 @@ def _attempt_midrun_rte_escape(client, conn, state, now: str,
     stored = read_rte_escape_state(conn)
     if (stored.get("exhausted_at")
             and stored.get("epoch_id") == _current_epoch(conn)):
+        # THE FREE RUNG IS NOT GIVEN UP BECAUSE OF ONE BUSY INSTANT.
+        #
+        # The exhaustion branch below runs ONCE per episode, so a restart
+        # that could not be asked for at that moment -- the installer was
+        # mid-release, the one transient reason -- was never asked for
+        # again, and the episode went to the server's rationed power cycle
+        # having never spent the remedy that costs nothing. A release
+        # occupies that file for seconds; an episode lasts until the
+        # cabinet recovers.
+        #
+        # So while the rung is UNSPENT (neither asked nor recorded as
+        # impossible) it is retried on later cycles. It can only succeed
+        # once, and the cost of a failure is one `Path.exists()`.
+        if (not stored.get("self_restart_at")
+                and not stored.get("self_restart_failed_at")
+                and not stored.get("escalated_at")):
+            if ask_own_service_restart(conn, now):
+                return False
         if not state.rte_escape_exhausted_reported:
             state.rte_escape_exhausted_reported = True
             print(f"[{now}] real time event mode is still on, and this "
@@ -4423,7 +4524,18 @@ def _attempt_midrun_rte_escape(client, conn, state, now: str,
     if state.rte_escape_failures >= RTE_MIDRUN_ESCAPE_MAX:
         if not state.rte_escape_exhausted_reported:
             state.rte_escape_exhausted_reported = True
-            record_rte_escape_exhausted(conn, now)
+            # THE ASK COMES FIRST, and the order is the point.
+            #
+            # `ask_own_service_restart()` records "given up" AND "about to
+            # ask" in ONE commit, so there is no instant where the drain
+            # can ship `exhausted_at` set with `self_restart_at` NULL --
+            # the pair that means "this gateway could not restart itself".
+            # Recording the giving-up first, as this did until the other
+            # agent caught it, puts that instant back.
+            #
+            # If it declines (already spent, no root helper, or the
+            # installer is busy) the giving-up is recorded on its own,
+            # below -- and then that pair is TRUE.
             # THE NEXT RUNG IS THIS GATEWAY'S OWN, as of his ruling of
             # 2026-12-09, and it is tried before anything is said about
             # the server. The function declines if it has already been
@@ -4437,6 +4549,8 @@ def _attempt_midrun_rte_escape(client, conn, state, now: str,
             # escalate_spent_self_restart() says so and sets the flag the
             # server's ladder reads.
             asked = ask_own_service_restart(conn, now)
+            if not asked:
+                record_rte_escape_exhausted(conn, now)
             next_rung = (
                 "A RESTART OF THIS GATEWAY'S POLLER HAS BEEN ASKED FOR and "
                 "this process is about to be replaced; if the cabinet is "
