@@ -1325,12 +1325,31 @@ def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     Called once per epoch, and only when the question is actually open:
     a cabinet whose verdict survived the epoch change needs no lockout.
     """
-    if state.attendant_out_of_service:
-        print(f"[{now}] NOT locking this cabinet out for the Table C-7 "
-              "verdict: an attendant has already taken it out of service "
-              "(exception 0x86). Their decision stands and this gateway "
-              "sends nothing.")
-        return
+    # EXCEPTION 0x86 IS NOT CONSULTED HERE, AND THAT IS THE OPERATOR'S
+    # RULING, 2026-12-05: "0x86 shouldn't prevent LP 0x01 being sent.
+    # 0x86 is a totally different and unrelated path."
+    #
+    # It used to be. This function returned without sending anything
+    # while an attendant had the cabinet out of service -- added
+    # 2026-11-29 under the reading that LP 0x02 might clear their
+    # lockout, so the safe move looked like touching nothing. That
+    # reading was measured false (LAB-PENDING 18), and the skip outlived
+    # it by a week.
+    #
+    # WHAT THE SKIP COST, which is why it is gone rather than merely
+    # unnecessary. The gate arms ONCE PER EPOCH and only while the C-7
+    # question is open. A cabinet out of service at that moment got no
+    # lockout and no second chance -- so when the attendant put it back
+    # in service with the question still open, it played with its money
+    # meters unverified for the rest of that epoch. The C-7 gate exists
+    # to prevent exactly that, and the skip was a hole straight through
+    # it. HANDOVER SS24d names the same mechanism as the danger of a
+    # FALSE 0x86 from the address-6 NACK collision.
+    #
+    # "The lockout buys nothing on a quiet cabinet" was the other
+    # argument for it, and it is true and beside the point: the lockout
+    # is not only about quiet, it is the claim that keeps the machine
+    # unplayable until the verdict lands.
     try:
         client.send_shutdown()
     except SASError as exc:
@@ -1393,43 +1412,39 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     timed_out = waited >= timeout_s
 
     # WHOSE DISABLE IS IT, AND CAN OURS BE CLEARED WITHOUT CLEARING
-    # THEIRS? Operator, 2026-11-29: "I guess, out of service by attendant
-    # is different than sas host disabled status. Am I mistaken?"
+    # THEIRS? MEASURED AND SETTLED BY THE OPERATOR, 2026-12-05. He put
+    # the question on 2026-11-29 -- "I guess, out of service by attendant
+    # is different than sas host disabled status. Am I mistaken?" -- and
+    # then answered it from the cabinet: "Yes definitely ... LP 0x02
+    # doesn't clear the attendant's lockout state (reserved). Reserve
+    # also survives a machine reboot."
     #
-    # He is almost certainly right, and the first version of this got the
-    # consequence backwards. LP 0x01/0x02 set and clear the HOST disable;
-    # exception 0x86 is the machine reporting its own ATTENDANT-initiated
-    # state. Two independent conditions, and a cabinet is playable only
-    # if neither holds. send_startup()'s "or any other means" means other
-    # HOST-side means.
+    # TWO INDEPENDENT CONDITIONS, then. LP 0x01/0x02 set and clear the
+    # HOST disable and nothing else; the attendant's out-of-service is
+    # the machine's own state, outlives a power cycle, and our start-up
+    # does not touch it. A cabinet is playable only if neither holds.
+    # send_startup()'s "or any other means" means other HOST-side means.
     #
-    # The first version dropped our claim and sent nothing, reasoning that
-    # a start-up would override the attendant. If the states are
-    # independent that is the WORSE error of the two: our host disable
-    # stays set, the record that would clear it is thrown away, and when
-    # the attendant puts the cabinet back in service it is still
-    # unplayable with nothing left to re-enable it. A dead machine on the
-    # floor is the exact outcome this feature's timeout exists to prevent.
+    # SO THERE IS NOTHING TO HOLD, and the hold this function used to
+    # carry is gone. It existed only against the other reading -- that
+    # LP 0x02 clears whatever is holding the cabinet out, which would
+    # have put a machine somebody deliberately locked out back on the
+    # floor. That reading is now measured wrong. Dropping the hold also
+    # removes the window it created, in which this gateway's own disable
+    # outlived its own verdict by up to the 90s bound for a reason that
+    # does not exist.
     #
-    # THE QUESTION IS NOT SETTLED HERE -- it needs the spec text or the
-    # cabinet, and it is LAB-PENDING 18. So hold, rather than choose:
-    # while 0x86 is latched we do not send LP 0x02, which respects the
-    # attendant for as long as the window lasts; and when the timeout
-    # fires we send it anyway, which guarantees OUR disable is always
-    # cleared inside 90 seconds. That is correct under both readings,
-    # bounded either way, and it reuses the bound this feature already
-    # has rather than inventing a second one.
-    if state.attendant_out_of_service and not timed_out:
-        if not state.attendant_hold_reported:
-            state.attendant_hold_reported = True
-            print(f"[{now}] HOLDING this gateway's play lockout: an "
-                  "attendant has the cabinet out of service (exception "
-                  "0x86). No LP 0x02 while that stands -- but this "
-                  f"gateway's own disable WILL be cleared at the "
-                  f"{timeout_s:.0f}s bound whatever happens, because "
-                  "leaving it set would outlive the attendant's and "
-                  "nothing else would clear it.")
-        return
+    # THE ATTENDANT'S STATE IS STILL REPORTED, ONCE. A human having taken
+    # this cabinet out of service is worth knowing when reading the log,
+    # and it explains a cabinet that stays unplayable after our LP 0x02.
+    # It is no longer a gate.
+    if state.attendant_out_of_service and not state.attendant_state_reported:
+        state.attendant_state_reported = True
+        print(f"[{now}] NOTE: an attendant has this cabinet out of "
+              "service (exception 0x86). That is a SEPARATE condition "
+              "from this gateway's lockout: our LP 0x02 clears OUR "
+              "disable only and leaves theirs standing, and theirs "
+              "survives a reboot. Measured by the operator 2026-12-05.")
 
     if not decided and not timed_out:
         return
@@ -1461,11 +1476,10 @@ def release_c7_play_lockout(client, conn, state, now: str, mono_now: float,
                   "question still open."
                   + (" THE ATTENDANT STILL HAS THIS CABINET OUT OF SERVICE "
                      "(0x86): this LP 0x02 clears THIS GATEWAY'S disable "
-                     "only, and on the reading that the two are "
-                     "independent conditions the cabinet stays out of "
-                     "service on the attendant's own. See LAB-PENDING 18 "
-                     "-- if that reading is wrong, this start-up released "
-                     "a cabinet somebody had locked out."
+                     "only and the cabinet stays out of service on the "
+                     "attendant's own, which the operator measured on "
+                     "2026-12-05. This start-up released nothing of "
+                     "theirs."
                      if state.attendant_out_of_service else "") + " The cabinet is "
                   "playable and the LP 0x2F fallback is supplying the "
                   "money meters, so no meter is unread -- but this "
@@ -2130,12 +2144,103 @@ CREATE TABLE IF NOT EXISTS rte_framing (
     last_stuck_at TEXT,
     last_code INTEGER,            -- the general-poll byte that gave it away
     escalated_at TEXT,            -- set once, so the alert is raised not repeated per start
+    -- THE MID-RUN ESCAPE'S STATE, AND IT DRAINS. His requirement,
+    -- 2026-12-09: "I also want server to try a remote reboot on the
+    -- gateway before it notifies the staff and server only notifies if
+    -- only remote reboot also cannot resolve the issue. And also a
+    -- successful reboot and resolution will be notification for
+    -- bookkeeping."
+    --
+    -- NONE OF THAT WAS POSSIBLE, because this table had no `synced_at`
+    -- and so never left the gateway: the server could not know the
+    -- gateway had given up, so it could not try a reboot, so the only
+    -- escalation available was the one that sends a person. `synced_at`
+    -- below is what makes the whole sequence buildable.
+    escape_attempts INTEGER NOT NULL DEFAULT 0,
+    -- SET ONCE AND SURVIVES A RESTART, which is the point. The gateway
+    -- concluded this cabinet needs a power cycle; a reboot does not undo
+    -- that conclusion. Without it on disk, a reboot would reset the
+    -- in-memory counter, the poller would spend three more lockouts
+    -- re-reaching the same conclusion, and the server would see a fresh
+    -- "exhausted" and reboot again -- a loop that disables a gaming
+    -- machine on every turn. Cleared only by a RECOVERY.
+    exhausted_at TEXT,
+    recovered_at TEXT,
+    -- 'startup' or 'midrun': WHICH PATH CLEARED IT. The gateway cannot
+    -- know the server rebooted it, but it does know whether the cure
+    -- came from a fresh start or from the running poller -- so a
+    -- `recovered_by = 'startup'` after the server issued a reboot IS the
+    -- server's bookkeeping fact, without the gateway being told anything.
+    recovered_by TEXT,
+    recoveries INTEGER NOT NULL DEFAULT 0,
+    -- THE GATEWAY'S OWN SERVICE RESTART, spent once per `exhausted_at`.
+    --
+    -- Operator, 2026-12-09: "Service restart can be automated on
+    -- gateways, but power cycle should only be done by server", and on
+    -- which side the restart belongs: "Moving it means an offline gateway
+    -- can still try a restart, but it is a poller change for Opus and the
+    -- server only learns of it afterwards."
+    --
+    -- THAT LAST CLAUSE IS WHY THIS IS ON DISK. The restart kills the
+    -- process that asked for it, so an in-memory flag cannot remember it
+    -- was asked -- and a gateway that forgot would ask again the moment it
+    -- came back, for ever, on a cabinet that is still stuck. Written
+    -- BEFORE the request file, like `play_lockout` is written before the
+    -- lockout it describes.
+    --
+    -- Cleared by a RECOVERY and by a cabinet swap, and by nothing else.
+    self_restart_at TEXT,
+    -- SO THE ROW REACHES THE SERVER AT ALL. Every write below sets this
+    -- back to NULL, because a changed row is a row the server has not
+    -- seen: `drain_tables()` takes every table with both `id` and
+    -- `synced_at`, so this one travels from the moment the column exists.
+    synced_at TEXT,
     -- A SINGLE-ROW STATE TABLE, so this says which cabinet the state is
     -- ABOUT, and it is refreshed on conflict rather than kept from the
     -- first write -- keeping the first would pin a swapped-out cabinet
     -- for ever.
     epoch_id INTEGER
 );
+
+-- THE INVARIANT IN THE SCHEMA INSTEAD OF IN FOUR WRITERS' DISCIPLINE.
+--
+-- THE FIRST TRIGGER IN THIS FILE, and it is here because on 2026-12-09
+-- FOUR separate writers to this one table were each found to have changed
+-- the row and left `synced_at` alone, so the server was never sent the
+-- change. A table that drains on `synced_at IS NULL` has an invariant that
+-- EVERY write must clear it, and SQLite does not enforce it. Three of the
+-- four fell to one sweep; the fourth survived it because it is a SECOND
+-- statement in a function whose first statement already cleared it. That is
+-- the shape a fifth will have too. The other agent, who consumes this row,
+-- asked for the trigger over four careful writers.
+--
+-- THE WRITERS STILL CLEAR IT THEMSELVES, deliberately. This changes no
+-- behaviour today -- it is the net for the write nobody has written yet,
+-- and a call site that says what it does is still worth reading.
+--
+-- THE EXCLUSION IS THE WHOLE DIFFICULTY. The DRAIN's own UPDATE is what
+-- SETS `synced_at`; firing on that would undo it, the row would never be
+-- markable as sent, and it would drain for ever. So the trigger fires only
+-- where `synced_at` came out of the UPDATE unchanged AND is not already
+-- NULL:
+--
+--   drain marks sent    NULL -> 'ts'   'ts' IS NULL       -> false, silent
+--   writer leaves it    'ts' -> 'ts'   true AND NOT NULL  -> FIRES
+--   writer already NULL NULL -> NULL   NULL IS NOT NULL   -> false, silent
+--   writer clears it    'ts' -> NULL   NULL IS 'ts'       -> false, silent
+--
+-- `AND NEW.synced_at IS NOT NULL` is not tidiness: it makes the trigger
+-- safe whatever `PRAGMA recursive_triggers` is set to. The body's own
+-- UPDATE lands in the fourth row of that table, which does not fire, so
+-- there is no recursion even with recursion enabled. SQLite's default is
+-- off, and relying on a default is what the fourth writer taught us not
+-- to do.
+CREATE TRIGGER IF NOT EXISTS rte_framing_unsent_on_change
+AFTER UPDATE ON rte_framing
+WHEN NEW.synced_at IS OLD.synced_at AND NEW.synced_at IS NOT NULL
+BEGIN
+    UPDATE rte_framing SET synced_at = NULL WHERE id = NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS poller_lifecycle (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2830,12 +2935,20 @@ class PollState:
     # c7_question_open() and C7_VERDICT_DISABLE_TIMEOUT_S.
     #
     # `gaming_disabled_at` is set ONLY when this gateway itself sent LP
-    # 0x01, and LP 0x02 is sent ONLY when it is set. That is deliberate
-    # and it is a safety property, not bookkeeping: send_startup()
-    # re-enables a machine disabled "by any other means", so a gateway
-    # that enabled on a timer rather than on its own record could clear
-    # an ATTENDANT'S lockout and put a machine someone had taken out of
-    # service back on the floor. We only ever undo our own action.
+    # 0x01, and LP 0x02 is sent ONLY when it is set. Still deliberate and
+    # still a safety property -- but NOT for the reason this comment used
+    # to give. It said a gateway enabling on a timer could clear an
+    # ATTENDANT'S lockout and put a machine someone had taken out of
+    # service back on the floor; the operator measured that on 2026-12-05
+    # and it is false (LAB-PENDING 18). §7.4's "any other means" means
+    # other HOST-side means.
+    #
+    # THE RULE SURVIVES ITS OWN JUSTIFICATION, which is why it is still
+    # here: a gateway that sends LP 0x02 on a timer rather than on its
+    # own record is enabling a machine it has no evidence it disabled --
+    # another host, a technician's tool, a previous run with different
+    # arguments. We only ever undo our own action, because it is the only
+    # action we can know about.
     gaming_disabled_at: float | None = None
     gaming_disabled_epoch: int | None = None
     # A TUPLE, NOT AN INT OR NONE, and the reason is a bug this caught on
@@ -2849,10 +2962,13 @@ class PollState:
     # () is a value no epoch can take, so the first cycle always arms.
     c7_gate_armed_for: tuple = ()
     # Exception 0x86, "gaming machine is out of service (by attendant)".
-    # If that arrives while our lockout is pending, the attendant's
-    # decision outranks ours: we drop our claim and send NOTHING.
+    # A SEPARATE CONDITION from this gateway's lockout, measured by the
+    # operator 2026-12-05: our LP 0x02 does not clear it and it survives
+    # a machine reboot. So it gates nothing in release_c7_play_lockout()
+    # and is reported once; it does stop arm_c7_play_lockout() bothering
+    # to disable a cabinet that is already out of play.
     attendant_out_of_service: bool = False
-    attendant_hold_reported: bool = False
+    attendant_state_reported: bool = False
     # When the 90s started counting: the first cycle that could reach a
     # verdict, NOT when LP 0x01 was sent. See release_c7_play_lockout().
     c7_verdict_clock_from: float | None = None
@@ -2918,6 +3034,15 @@ class PollState:
     # Said once per run, not once per poll: a cabinet in RTE answers every
     # general poll with its address, and LP 0x0E either takes or it does not.
     rte_recovery_attempted: bool = False
+    # THE MID-RUN ESCAPE. The dispatch only ASKS for it: it sets
+    # rte_escape_wanted and the poll cycle does the three polls, because
+    # _dispatch_exception() is the one function every exception passes
+    # through and the one that must never raise. A lock/poll/release
+    # sequence does not belong in it. See RTE_MIDRUN_ESCAPE_COOLDOWN_S.
+    rte_escape_wanted: bool = False
+    rte_escape_failures: int = 0
+    rte_escape_last_mono: float | None = None
+    rte_escape_exhausted_reported: bool = False
     # A positive C-7 verdict earned before the identity poll answered, as
     # (earned_at, detail). See remember_c7_verdict() and flush_c7_verdict().
     c7_verdict_unstored: tuple | None = None
@@ -3050,6 +3175,11 @@ class PollState:
     # rate", and the answer must not depend on our answer to it.
     baseline_capacity: float = 0.0
     fast_poll_active: bool = False
+    # HOW MANY SWEEPS THIS DRAIN EPISODE COST, reported on the OFF line.
+    # Reset when drain priority turns ON, so the figure belongs to one
+    # burst rather than to the life of the process. See
+    # _MeterSweepAbandoned and his ruling of 2026-12-05.
+    drain_sweeps_abandoned: int = 0
     fast_poll_fallback_announced: bool = False
     pool_stale_since: str | None = None
     pool_low_since: str | None = None
@@ -3222,6 +3352,26 @@ def open_gateway_db(path: str, *, busy_timeout_ms: int = GATEWAY_DB_BUSY_TIMEOUT
         auto_vacuum then WAL  ->  auto_vacuum = 2 (INCREMENTAL)
         WAL then auto_vacuum  ->  auto_vacuum = 0 (NONE), no error
 
+    AND A FOURTH, WHICH IS A DEFAULT WRITTEN DOWN ON PURPOSE (2026-12-09).
+    `synchronous = FULL` is already SQLite's default, so this line changes
+    nothing today. It is here because the operator's ruling of 2026-12-09
+    made a POWER CYCLE of the gateway a designed remedy -- the server may
+    ask for one, at most once per gateway per two hours -- rather than an
+    accident that happens occasionally.
+
+    In WAL mode, FULL fsyncs the write-ahead log on every commit, so a
+    power cut loses no committed transaction. `synchronous = NORMAL` is
+    the standard WAL speed-up and is widely recommended; it syncs only at
+    checkpoints, and under it a power cycle silently loses the last
+    commits -- which on this database is undrained money, a handpay nobody
+    filed, a ticket whose outcome is now unknown. No corruption either
+    way; durability is the whole difference.
+
+    So it is SET, not inherited. The first paragraph of this docstring is
+    what an unstated pragma assumption costs: three documents asserted WAL
+    and nothing set it. A future edit that wants NORMAL for speed has to
+    delete a line that says why not.
+
     A database that already has tables is left exactly as it is. This
     function never runs a VACUUM: doing that on open would put the lock
     at poller startup, which is the one moment a gateway cannot afford it.
@@ -3232,6 +3382,9 @@ def open_gateway_db(path: str, *, busy_timeout_ms: int = GATEWAY_DB_BUSY_TIMEOUT
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
     conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
     conn.execute("PRAGMA journal_mode = WAL")
+    # Stated, not inherited: a power cycle is now a remedy the server may
+    # ask for, so losing the last commits is losing money nobody filed.
+    conn.execute("PRAGMA synchronous = FULL")
     return conn
 
 
@@ -3280,6 +3433,26 @@ from saspy.constants import (  # noqa: E402
 # is both the address and a real code ("reel 1 ... "), and nothing can tell
 # them apart from one byte; this project's cabinets are on address 1.
 RTE_STUCK_DETECTABLE_BELOW = 0x11
+
+# THE MID-RUN ESCAPE'S BOUNDS. LAB-PENDING 19's last open tail: a cabinet
+# that enters real time event mode MID-RUN waited for somebody to restart
+# the poller, because the startup escape is the only one that existed.
+#
+# The cure is the same brief lockout the operator ruled on for startup --
+# "The lockup will be momentarily; so it doesn't hurt anything" -- but
+# mid-run it needs bounds that startup does not, for one reason: startup
+# happens once and the poll loop happens fifteen times a minute. An
+# unbounded escape on a cabinet that will not leave the mode is a machine
+# disabled every cycle for no gain, which is the opposite of the point.
+#
+# FIVE MINUTES between attempts, and THREE attempts, after which the
+# cabinet needs a power cycle and this gateway says so and stops trying.
+# Three because that is already the number the startup escalation uses
+# (RTE_STUCK_STARTS_BEFORE_ALERT) and one scale is easier to reason about
+# than two; five minutes because the thing being waited for is a human,
+# not a retry.
+RTE_MIDRUN_ESCAPE_COOLDOWN_S = 300.0
+RTE_MIDRUN_ESCAPE_MAX = 3
 
 
 def rte_looks_stuck(code: int, address: int) -> bool:
@@ -3445,13 +3618,336 @@ def read_rte_framing(conn) -> tuple[int, str | None, str | None]:
     return (int(row[0]), row[1], row[2]) if row else (0, None, None)
 
 
-def record_rte_framing_ok(conn, now: str) -> None:
+def migrate_rte_framing_escape_columns(conn: sqlite3.Connection) -> None:
+    """Give an existing `rte_framing` the escape columns and `synced_at`.
+
+    `CREATE TABLE IF NOT EXISTS` is a no-op on a table that already
+    exists, so a gateway that has been running keeps the old six columns
+    and every statement naming the new ones fails. Item 22 is the lesson
+    this is written against: a silent `except sqlite3.Error` hid a schema
+    change that never happened, and the feature quietly did nothing.
+
+    SO THIS IS LOUD AND IT DOES NOT SWALLOW. Each added column prints,
+    and a failure raises rather than leaving a half-migrated table behind
+    a reassuring silence.
+
+    `synced_at` is the one that matters most: without it the row never
+    drains, the server never learns the gateway gave up, and his reboot
+    step cannot exist. Existing rows get NULL, which reads as "never
+    sent" -- correct, because they never were.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(rte_framing)")}
+    if not columns:
+        return                      # a fresh database: the DDL built it
+    for name, decl in (("escape_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                       ("exhausted_at", "TEXT"),
+                       ("recovered_at", "TEXT"),
+                       ("recovered_by", "TEXT"),
+                       ("recoveries", "INTEGER NOT NULL DEFAULT 0"),
+                       ("self_restart_at", "TEXT"),
+                       ("synced_at", "TEXT")):
+        if name in columns:
+            continue
+        conn.execute(f"ALTER TABLE rte_framing ADD COLUMN {name} {decl}")
+        print(f"migrated: added {name} to rte_framing"
+              + ("  -- the row now DRAINS, so the server can see a stuck "
+                 "cabinet" if name == "synced_at" else ""))
+
+
+def read_rte_escape_state(conn) -> dict:
+    """The mid-run escape's durable state, or an empty dict.
+
+    SEPARATE FROM read_rte_framing(), which returns a three-tuple that
+    four call sites and its own tests unpack positionally. Widening that
+    to carry six more fields would be a change to every caller for the
+    benefit of one.
+    """
+    if conn is None:
+        return {}
+    try:
+        row = conn.execute(
+            "SELECT escape_attempts, exhausted_at, recovered_at, "
+            "recovered_by, recoveries, epoch_id, self_restart_at, "
+            "escalated_at FROM rte_framing WHERE id = 1").fetchone()
+    except sqlite3.Error:
+        return {}
+    if not row:
+        return {}
+    return {"escape_attempts": row[0] or 0, "exhausted_at": row[1],
+            "recovered_at": row[2], "recovered_by": row[3],
+            "recoveries": row[4] or 0, "epoch_id": row[5],
+            "self_restart_at": row[6], "escalated_at": row[7]}
+
+
+def _current_epoch(conn) -> int | None:
+    try:
+        row = conn.execute(
+            "SELECT id FROM machine_epochs WHERE ended_at IS NULL "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def record_rte_escape_attempt(conn, now: str, failed: bool) -> int:
+    """Count one brief lockout. Returns the attempts so far.
+
+    THE COUNT IS ON DISK FOR THE SAME REASON THE STUCK COUNT IS: the
+    thing being counted outlives the process. A reboot -- which is what
+    the server tries next -- resets every in-memory counter, and a
+    gateway that forgot it had already spent three lockouts would spend
+    three more.
+    """
+    if conn is None:
+        return 0
+    epoch = _current_epoch(conn)
+    conn.execute(
+        "INSERT INTO rte_framing (id, escape_attempts, last_stuck_at, "
+        "epoch_id, synced_at) VALUES (1, ?, ?, ?, NULL) "
+        "ON CONFLICT (id) DO UPDATE SET "
+        # A SWAPPED CABINET DOES NOT INHERIT THE OLD ONE'S ATTEMPTS.
+        "escape_attempts = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN ? "
+        "ELSE rte_framing.escape_attempts + ? END, "
+        "exhausted_at = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.exhausted_at END, "
+        # AND THE ESCALATION LATCH. `record_rte_framing_stuck` clears this
+        # on an epoch change and this writer did not, which did not matter
+        # while the flag only suppressed a repeated alert. IT MATTERS NOW:
+        # the operator ruled on 2026-12-09 that `escalated_at` makes the
+        # server's ladder ENTER AT THE REBOOT RUNG. A swapped cabinet that
+        # goes stuck mid-run before any start-up write would inherit the
+        # previous cabinet's latch and be sent straight to a reboot,
+        # skipping the restart it has never once been given. MEASURED
+        # before fixing: epoch 2's first mid-run attempt read back
+        # cabinet A's `escalated_at`.
+        "escalated_at = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.escalated_at END, "
+        # AND THE RECOVERY FIELDS, for the same reason as in
+        # record_rte_framing_ok: on a mid-run episode this is the first
+        # write under the new epoch, so it is where the old cabinet's
+        # recovery has to stop being read as this one's.
+        "recovered_at = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.recovered_at END, "
+        "recovered_by = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.recovered_by END, "
+        "recoveries = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN 0 "
+        "ELSE rte_framing.recoveries END, "
+        # A SWAPPED CABINET HAS NOT SPENT THIS GATEWAY'S RESTART. Leaving
+        # it would deny a fresh cabinet the free remedy on the strength of
+        # its predecessor's record -- the same fault as the escalation
+        # latch, which this writer also used to inherit.
+        "self_restart_at = CASE WHEN rte_framing.epoch_id "
+        "IS NOT excluded.epoch_id THEN NULL "
+        "ELSE rte_framing.self_restart_at END, "
+        "last_stuck_at = excluded.last_stuck_at, "
+        "epoch_id = excluded.epoch_id, synced_at = NULL",
+        (1 if failed else 0, now, epoch, 1 if failed else 0,
+         1 if failed else 0))
+    _safe_commit(conn, now)
+    state = read_rte_escape_state(conn)
+    return int(state.get("escape_attempts") or 0)
+
+
+def record_rte_escape_exhausted(conn, now: str) -> None:
+    """The gateway has given up. THIS IS THE SERVER'S CUE TO REBOOT IT.
+
+    His sequence, 2026-12-09: the gateway tries, then the SERVER tries a
+    remote reboot, and only if that does not resolve it is a person told.
+    This row is the only thing that tells the server the first step is
+    spent -- and it reaches the server because of `synced_at`.
+    """
+    if conn is None:
+        return
+    conn.execute(
+        "UPDATE rte_framing SET exhausted_at = COALESCE(exhausted_at, ?), "
+        "synced_at = NULL WHERE id = 1", (now,))
+    _safe_commit(conn, now)
+
+
+# The file the ROOT helper watches. The poller is unprivileged and cannot
+# restart a service; `deploy/nimasas-release-apply.path` watches this file
+# and starts `deploy/nimasas-release-apply.service`, which runs as root and
+# already handles `{"action": "restart", "services": [...]}`. The gateway
+# client asks the same way for a restart the SERVER ordered, and
+# `HOSTNAME_REQUEST` in this file is the same pattern again.
+RESTART_REQUEST = Path("/var/lib/nimasas/poller/updates/request.json")
+
+
+def ask_own_service_restart(conn, now: str, *, path: Path | None = None
+                            ) -> bool:
+    """Ask the root helper to restart THIS poller's service. True if asked.
+
+    HIS RULING, 2026-12-09: *"Service restart can be automated on
+    gateways, but power cycle should only be done by server"*, and on
+    which side this belongs: *"Moving it means an offline gateway can
+    still try a restart, but it is a poller change for Opus and the
+    server only learns of it afterwards."*
+
+    WHY IT HAD TO MOVE HERE. The restart was the server's first rung, so
+    a cabinet that went stuck while the link was down got NO restart at
+    all -- the one remedy that costs nothing and needs nobody, withheld
+    exactly when the gateway is most alone. The gateway cannot power-cycle
+    itself and never will; that stays the server's, counted and rationed.
+
+    THE ORDER IS LOAD-BEARING. `self_restart_at` is written and committed
+    BEFORE the request file, because the restart kills the process that
+    asked for it: a gateway that asked and forgot would ask again the
+    moment it came back, for ever, on a cabinet that is still stuck. The
+    same reasoning as writing `play_lockout` before sending LP 0x01. If
+    the request cannot be written the record is taken back, so "I spent my
+    restart" is never claimed for a restart that was never asked for.
+
+    POLLER ONLY, NEVER THE CLIENT, and never a reboot. The client is what
+    carries `rte_framing` to the server, so restarting it would take down
+    the channel that reports the outcome. `{"action": "reboot"}` is a word
+    this function will not write.
+    """
+    if conn is not None:
+        # ALREADY SPENT ON THIS LOCKOUT. In the poller's own flow the
+        # on-disk `exhausted_at` verdict short-circuits
+        # `_attempt_midrun_rte_escape` before this is reached a second
+        # time, so this guard is the one that holds for any OTHER caller
+        # and for a flow that changes shape later. It is not decoration:
+        # without it, a caller reaching here twice would ask twice, and
+        # each ask replaces the process that made it.
+        if read_rte_escape_state(conn).get("self_restart_at"):
+            return False
+
+    target = path or RESTART_REQUEST
+    if target.exists():
+        # The helper removes the request whatever the outcome, so a file
+        # still here means it has not run yet -- most likely a release the
+        # server is installing. Standing on that would be worse than
+        # waiting: the next episode asks again.
+        print(f"[{now}] the installer is busy with an earlier request, so "
+              "this gateway is not asking for its own restart now.")
+        return False
+
+    if conn is not None:
+        conn.execute("UPDATE rte_framing SET self_restart_at = ?, "
+                     "synced_at = NULL WHERE id = 1", (now,))
+        _safe_commit(conn, now)
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name("request.json.new")
+        temporary.write_text(json.dumps({"action": "restart",
+                                         "services": ["poller"]},
+                                        sort_keys=True))
+        # Renamed into place, not written in place: the helper is watching
+        # this path and a half-written request is a request.
+        os.replace(temporary, target)
+    except OSError as e:
+        # No image layout (a lab checkout is a home directory), or no
+        # permission. NOT a fault, and the record goes back -- nothing was
+        # spent. A drain that shipped the row in between will see it NULL
+        # again on the next pass.
+        if conn is not None:
+            conn.execute("UPDATE rte_framing SET self_restart_at = NULL, "
+                         "synced_at = NULL WHERE id = 1")
+            _safe_commit(conn, now)
+        print(f"[{now}] cannot ask for a restart of this gateway's poller "
+              f"({e}); there is no root helper on this box. The server's "
+              "power cycle is the next rung.")
+        return False
+
+    print(f"[{now}] ASKING FOR A RESTART OF THIS GATEWAY'S POLLER. Three "
+          "brief play lockouts did not clear the cabinet's real time event "
+          "mode, and a restart is the one remedy that costs nothing and "
+          "needs nobody -- it reopens the port and sends the 'events off' "
+          "long poll from a separate process on a quiet wire. This gateway "
+          "does NOT power-cycle itself: that is the server's, rationed to "
+          "once in two hours, and it is the next rung if this does not "
+          "work.")
+    _record_poll_error(
+        conn, now, "rte_framing", "RteSelfRestartAsked",
+        "the gateway asked the root helper to restart its own poller "
+        "service after spending three brief play lockouts on a cabinet "
+        "still in real time event mode. His ruling of 2026-12-09: the "
+        "restart is the gateway's, so an offline gateway can still try "
+        "it; the power cycle stays the server's. This row is how the "
+        "restart is attributed in the server's log -- a poller_lifecycle "
+        "stop reads 'signal 15' whoever asked for it.")
+    return True
+
+
+def escalate_spent_self_restart(conn, now: str) -> bool:
+    """The gateway spent its own restart and the cabinet is still stuck.
+
+    True if this call set `escalated_at`.
+
+    THE CONTRACT THE OTHER AGENT ASKED FOR, in place of a column of their
+    own: *"If your self-restart ends in the same flag being set when the
+    cabinet is still stuck afterwards, I need no new column and my restart
+    rung simply stops being reached."*
+
+    `escalated_at` already means "a restart does not fix this cabinet" to
+    the server's ladder -- the operator ruled on 2026-12-09 that it enters
+    at the REBOOT rung -- and the meaning is the same whether the evidence
+    is three stuck STARTS or one restart this gateway asked for itself and
+    watched fail.
+
+    CALLED AFTER THE START-UP ESCAPE, never before: the escape is the
+    thing that might still have cleared it, so calling this first would be
+    a verdict on a remedy that had not been tried yet.
+    """
+    if conn is None:
+        return False
+    escape = read_rte_escape_state(conn)
+    if not escape.get("self_restart_at") or escape.get("escalated_at"):
+        return False
+    try:
+        conn.execute("UPDATE rte_framing SET escalated_at = ?, "
+                     "synced_at = NULL WHERE id = 1", (now,))
+        _safe_commit(conn, now)
+    except sqlite3.Error:
+        return False
+    detail = (
+        "THIS GATEWAY RESTARTED ITS OWN POLLER AND THE CABINET IS STILL "
+        "IN REAL TIME EVENT MODE. The restart was asked for at "
+        f"{escape['self_restart_at']}, this run is the result, and the "
+        "start-up escape has just failed too -- so the one remedy that "
+        "costs nothing and needs nobody is spent. THE NEXT RUNG IS THE "
+        "SERVER'S POWER CYCLE, rationed to once per gateway in two hours; "
+        "a person is told only if that fails as well, and they must be "
+        "told to POWER-CYCLE THE CABINET, not this box: SS12 requires the "
+        "ordinary mode on power up of the MACHINE. Until then this "
+        "cabinet's meters are not to be trusted and its events are not "
+        "being filed.")
+    print(f"[{now}] ALERT: {detail}", file=sys.stderr)
+    _record_poll_error(conn, now, "rte_framing",
+                       "RteSelfRestartDidNotClearIt", detail)
+    return True
+
+
+def record_rte_framing_ok(conn, now: str, recovered_by: str | None = None
+                          ) -> None:
     """Ordinary framing: the count goes back to zero.
 
     CONSECUTIVE means consecutive. A clean start between two stuck ones
     is a cabinet that recovered, and carrying the old count past it would
     escalate on three stuck starts spread over three weeks -- which is
     three unclean stops, not a cabinet that cannot escape.
+
+    `recovered_by` ('startup' or 'midrun') records that something was
+    WRONG and this cleared it, which is a different fact from "the
+    framing was ordinary all along". **His bookkeeping notification is
+    this field:** *"a successful reboot and resolution will be
+    notification for bookkeeping"*. The gateway cannot know the server
+    rebooted it -- but `recovered_by = 'startup'` arriving after the
+    server issued a reboot is the server's own answer, and it needs no
+    channel from the server to the gateway to get it.
+
+    Without it the recovery would be an ABSENCE: the row would simply
+    stop saying "stuck", and "it cleared" would be indistinguishable from
+    "it was never stuck" -- the project's own rule that *"we read it and
+    it was empty"* and *"we never read it"* are different facts.
     """
     if conn is None:
         return
@@ -3475,7 +3971,59 @@ def record_rte_framing_ok(conn, now: str) -> None:
             "last_code = CASE WHEN rte_framing.epoch_id "
             "IS NOT excluded.epoch_id THEN NULL "
             "ELSE rte_framing.last_code END, "
-            "epoch_id = excluded.epoch_id")
+            # THE ESCAPE STATE CLEARS HERE AND NOWHERE ELSE. A restart does
+            # not clear `exhausted_at` -- only a cabinet that actually came
+            # back does -- which is what stops a reboot from buying the
+            # poller three fresh lockouts and the server a second reboot.
+            # AND THE GATEWAY'S OWN RESTART IS GIVEN BACK. The cabinet
+            # came back, so the next episode -- whenever it is -- gets the
+            # free remedy again before the server spends a rationed one.
+            "escape_attempts = 0, exhausted_at = NULL, "
+            "self_restart_at = NULL, "
+            # ONLY WHEN SOMETHING WAS WRONG. Called at a start whose framing
+            # was ordinary all along, this must not invent a recovery: the
+            # server would read a bookkeeping event for a cabinet that never
+            # faltered.
+            # A SWAPPED CABINET DID NOT RECOVER; THE OLD ONE DID.
+            # Every other field here is guarded against the epoch change
+            # (CLAUDE.md rule 5, the other agent's catch of 2026-12-04: an
+            # untouched value in a single-row state table that refreshes its
+            # epoch gets RELABELLED as the new cabinet's). These three were
+            # not, so a cabinet that never faltered reported the previous
+            # one's `recovered_at`, `recovered_by` and `recoveries`.
+            #
+            # IT FAILS TOWARDS SILENCE, which is why it is worth the lines:
+            # the server tells "my reboot resolved it" from "my reboot did
+            # not" by exactly these fields, so a stale recovery can suppress
+            # the loud notification the operator asked for on 2026-12-09.
+            #
+            # The epoch branch cannot swallow a real recovery: by the time
+            # one is recorded, `record_rte_framing_stuck` or
+            # `record_rte_escape_attempt` has already written this row under
+            # the current epoch, so the epochs match on that call.
+            "recovered_at = CASE "
+            "WHEN rte_framing.epoch_id IS NOT excluded.epoch_id THEN NULL "
+            "WHEN ?2 IS NOT NULL AND "
+            "(rte_framing.exhausted_at IS NOT NULL "
+            "OR rte_framing.consecutive_stuck > 0 "
+            "OR rte_framing.escape_attempts > 0) "
+            "THEN ?1 ELSE rte_framing.recovered_at END, "
+            "recovered_by = CASE "
+            "WHEN rte_framing.epoch_id IS NOT excluded.epoch_id THEN NULL "
+            "WHEN ?2 IS NOT NULL AND "
+            "(rte_framing.exhausted_at IS NOT NULL "
+            "OR rte_framing.consecutive_stuck > 0 "
+            "OR rte_framing.escape_attempts > 0) "
+            "THEN ?2 ELSE rte_framing.recovered_by END, "
+            "recoveries = CASE "
+            "WHEN rte_framing.epoch_id IS NOT excluded.epoch_id THEN 0 "
+            "ELSE rte_framing.recoveries + CASE WHEN ?2 IS NOT NULL "
+            "AND (rte_framing.exhausted_at IS NOT NULL "
+            "OR rte_framing.consecutive_stuck > 0 "
+            "OR rte_framing.escape_attempts > 0) THEN 1 ELSE 0 END END, "
+            # A CHANGED ROW IS A ROW THE SERVER HAS NOT SEEN.
+            "synced_at = NULL, "
+            "epoch_id = excluded.epoch_id", (now, recovered_by))
         _safe_commit(conn, now)
     except sqlite3.Error:
         pass
@@ -3530,6 +4078,43 @@ def record_rte_framing_stuck(conn, now: str, code: int | None,
             "ELSE rte_framing.escalated_at END, "
             "last_stuck_at = excluded.last_stuck_at, "
             "last_code = excluded.last_code, "
+            # A CHANGED ROW IS A ROW THE SERVER HAS NOT SEEN, and this was
+            # the one writer of the four that forgot it (2026-12-09). The
+            # `synced_at` column was added to this table the day before and
+            # three writers were taught to clear it; this one was not
+            # touched, so after the first drain it changed
+            # `consecutive_stuck` on disk and left the row marked sent.
+            #
+            # WHAT THAT COST, and it is the operator's new rule that
+            # exposed it: after the server reboots a gateway, the restarted
+            # poller's ONLY write to this table is this one -- the startup
+            # escape records a poll_error, not a framing row. So the row did
+            # not re-drain, and the server could not observe that its reboot
+            # had NOT resolved the fault. His "if reboot doesn't resolve the
+            # issue, server notifies loudly through CMS" had nothing to fire
+            # on. The escalating count was invisible off the box too, from
+            # the second stuck start onwards.
+            "synced_at = NULL, "
+            # AND THE RECOVERY FIELDS, because at START-UP this is the
+            # FIRST write under a new epoch -- so a swapped cabinet would
+            # keep the old one's recovery here no matter how carefully the
+            # other two writers were guarded. Found by the test for the
+            # guard itself: the new cabinet's own recovery came out as its
+            # SECOND, having inherited the previous one's count.
+            "recovered_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.recovered_at END, "
+            "recovered_by = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.recovered_by END, "
+            "recoveries = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN 0 "
+            "ELSE rte_framing.recoveries END, "
+            # Same for the gateway's own restart: the new cabinet's, or
+            # nobody's.
+            "self_restart_at = CASE WHEN rte_framing.epoch_id "
+            "IS NOT excluded.epoch_id THEN NULL "
+            "ELSE rte_framing.self_restart_at END, "
             "epoch_id = excluded.epoch_id",
             (now, now, int(code) if code is not None else None))
         _safe_commit(conn, now)
@@ -3557,12 +4142,51 @@ def record_rte_framing_stuck(conn, now: str, code: int | None,
         _record_poll_error(conn, now, "rte_framing", "RteStuckEscalated",
                            message)
         try:
-            conn.execute("UPDATE rte_framing SET escalated_at = ? WHERE id = 1",
-                         (now,))
+            # `synced_at = NULL` HERE TOO, AND IT IS NOT BELT-AND-BRACES.
+            #
+            # The INSERT above cleared it, but the gateway CLIENT is a
+            # separate process draining on its own cadence, and between
+            # that commit and this one there are two poll_errors writes and
+            # a print. If the drain lands in that window it takes the row,
+            # stamps `synced_at`, and this UPDATE then changes
+            # `escalated_at` on a row marked sent -- so the server never
+            # learns the flag was set.
+            #
+            # WHAT MAKES A RARE RACE PERMANENT: this is a latch, written
+            # once per epoch (`and not escalated`). Lose the race on that
+            # one occasion and it is NEVER retried; the flag sits on disk
+            # unsent for the rest of the epoch.
+            #
+            # AND IT IS LOAD-BEARING AS OF 2026-12-09: the operator ruled
+            # that this flag makes the ladder enter at the REBOOT rung,
+            # because three stuck starts have already proved a restart does
+            # not fix this cabinet. A flag that does not arrive costs the
+            # cabinet a restart it has been shown not to need.
+            conn.execute("UPDATE rte_framing SET escalated_at = ?, "
+                         "synced_at = NULL WHERE id = 1", (now,))
             _safe_commit(conn, now)
         except sqlite3.Error:
             pass
     return count
+
+
+def framing_is_stuck(outcome: str) -> bool:
+    """Whether a recover_stuck_rte() outcome says the mode is STILL on.
+
+    ONE DEFINITION, because this string match lived in three places and a
+    fourth was about to be added for the mid-run escape. Three copies of a
+    substring test against prose is three chances for one of them to drift
+    when the prose changes -- and the one that drifts silently stops
+    noticing a stuck cabinet.
+
+    Two outcomes count as stuck, and they are different faults with the
+    same consequence: LP 0x0E went out and the mode is still on, or LP
+    0x0E could not be sent at all (SS12.3 pre-empted it). Everything else
+    -- ordinary framing, a cleared mode, a probe that could not run --
+    is not stuck.
+    """
+    return ("STILL on after LP 0x0E" in outcome
+            or "disabling it FAILED" in outcome)
 
 
 def recover_stuck_rte(client, address: int | None = None) -> tuple[str, int | None]:
@@ -3619,6 +4243,288 @@ def recover_stuck_rte(client, address: int | None = None) -> tuple[str, int | No
     return (f"real time event mode had been left ON (general poll answered "
             f"0x{int(code):02X}, this machine's own address); disabled it, and "
             f"the next poll answered 0x{int(again):02X}", int(again))
+
+
+RTE_ESCAPE_REASON = "rte framing escape: LP 0x0E 00 pre-empted by the flood"
+
+
+def _retry_rte_escape(client, conn, state, now: str, because: str,
+                      recovered_by: str = "midrun") -> bool:
+    """One more LP 0x0E 00 with the event flood stopped. True if it cleared.
+
+    Shared by the two ways the flood gets stopped -- the Table C-7 gate's
+    lockout, which is already being held for its own reasons, and the
+    brief lockout below, which exists only for this. The bookkeeping is
+    identical and was worth having in one place: a recovery has to clear
+    the on-disk count, or the next start escalates a cabinet that is fine.
+    """
+    print(f"  Retrying the real time event escape {because}: LP 0x0E 00 "
+          "was being pre-empted by the event flood it was trying to stop "
+          "(SS12.3).")
+    again, again_code = recover_stuck_rte(client)
+    print(f"  framing check, second attempt: {again}")
+    if framing_is_stuck(again):
+        return False
+    record_rte_framing_ok(conn, utc_now(), recovered_by=recovered_by)
+    if again_code is not None and again_code != ExceptionCode.NONE:
+        _dispatch_exception(client, conn, utc_now(), again_code,
+                            source="startup-backlog", state=state)
+        _safe_commit(conn, utc_now())
+    return True
+
+
+def rte_escape_under_brief_lockout(client, conn, state, now: str,
+                                   recovered_by: str = "midrun") -> bool:
+    """Lock play out for ONE long poll so LP 0x0E 00 can land, then give
+    play straight back. True if the framing cleared.
+
+    THE OPERATOR'S DECISION, LAB-PENDING 19, 2026-12-05. Three ways to
+    close that item's gap were put to him and he took the middle one:
+
+        "my decision is send LP 0x01 purely for the escape ... The lockup
+         will be momentarily; so it doesn't hurt anything."
+
+    WHAT THE GAP WAS. SS12.3 lets a queued event pre-empt a long poll, and
+    a cabinet stuck in real time event mode produces events faster than
+    LP 0x0E 00 can get through -- so the one poll that would stop the
+    flood is the poll the flood blocks. Until this existed, the escape was
+    retried only when the C-7 gate happened to be holding a lockout, so a
+    floor gateway without --disable-gaming-until-c7-verdict counted the
+    fault, escalated it, refused to interrogate, and waited for a person
+    to walk over and power-cycle the cabinet.
+
+    WHY THIS IS NOT A GENERAL LICENCE, and nothing here may grow into
+    one. His standing rule is that "remotely disabling a gaming machine is
+    opted into, never inherited", and this is its one bounded exception,
+    bounded four ways:
+
+      * it lasts ONE long poll, and the start-up is in a `finally`, so an
+        exception on the way out still gives play back;
+      * the claim is written to `play_lockout` first, so a process killed
+        inside those few milliseconds is cleaned up by
+        release_orphaned_lockout() on the next start -- the same net the
+        C-7 gate relies on, and the only one that survives a SIGKILL;
+      * it does NOT set state.gaming_disabled_at. That field is the C-7
+        gate's claim and release_c7_play_lockout() keys off it; borrowing
+        it would make a 90-second bound think it owned this lockout;
+      * it happens only on a cabinet whose framing is already stuck,
+        which is a cabinet whose readings this gateway has already
+        decided to disbelieve. It is not a judgement about a machine
+        somebody is playing successfully.
+
+    THE LINK IS ALREADY PROVEN, which is why seed_meter_baseline() is not
+    repeated here. His rule from 2026-11-29 -- "make sure that sas
+    communication is successful" before sending a lockout -- exists so
+    that an LP 0x01 sent into silence is not recorded as a lockout that
+    happened. A stuck verdict is reachable only through a general_poll()
+    that ANSWERED, so there is a reply in hand before this is called. A
+    long poll is a weaker bet: in the "disabling it FAILED" case one has
+    just been pre-empted, so LP 0x01 may be pre-empted too. That is not
+    guessed at -- it is recorded, and nothing is claimed.
+    """
+    try:
+        client.send_shutdown()
+    except SASError as exc:
+        detail = (f"could not lock the cabinet out for the real time event "
+                  f"escape: {type(exc).__name__}: {exc}. That is the same "
+                  "pre-emption that blocked LP 0x0E 00, so it is the fault "
+                  "itself rather than a second one. The framing stays "
+                  "stuck, the escalation stands, and this cabinet needs a "
+                  "power cycle.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "rte_framing", "RteEscapeLockoutFailed",
+                           detail)
+        return False
+
+    _persist_lockout(conn, now, True, RTE_ESCAPE_REASON)
+    print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) for ONE long poll, "
+          "purely to stop the event flood so LP 0x0E 00 can land. This is "
+          "NOT the Table C-7 gate and has no 90s bound: play is given back "
+          "in the same breath. LAB-PENDING 19, the operator's decision.")
+    try:
+        return _retry_rte_escape(client, conn, state, now,
+                                 "now that play is briefly locked out",
+                                 recovered_by=recovered_by)
+    finally:
+        try:
+            client.send_startup()
+        except SASError as exc:
+            detail = (f"THE CABINET MAY STILL BE LOCKED OUT. Play was "
+                      f"disabled for the real time event escape and the "
+                      f"start-up failed: {type(exc).__name__}: {exc}. The "
+                      "row in play_lockout stands, so the next start of "
+                      "this poller clears it; to clear it now, run "
+                      "'python3 examples/play_lockout.py <gateway.ini> "
+                      "--enable'.")
+            print(f"[{now}] {detail}", file=sys.stderr)
+            _record_poll_error(conn, now, "rte_framing",
+                               "RteEscapeStartupFailed", detail)
+        else:
+            _persist_lockout(conn, now, False)
+            print(f"[{now}] Play GIVEN BACK (LP 0x02) after the real time "
+                  "event escape.")
+
+
+def _attempt_midrun_rte_escape(client, conn, state, now: str,
+                               mono_now: float) -> bool:
+    """The brief-lockout escape, mid-run and bounded. True if it cleared.
+
+    LAB-PENDING 19's last open tail, and the operator's word on it:
+    *"Let's build the mid-run RTE escape."*
+
+    WHAT WAS MISSING. A cabinet that entered real time event mode mid-run
+    got ONE LP 0x0E from the dispatch, and if the event flood pre-empted
+    it (SS12.3) that was the end: the poller stayed up, filed nothing from
+    those polls, and the cabinet stayed stuck until somebody restarted the
+    poller -- where the startup escape would finally clear it. **The
+    mechanism and the cure are identical to startup's**, so this reuses
+    both: the gate's lockout if one is already held, a brief borrowed one
+    if not.
+
+    WHY IT IS BOUNDED WHEN STARTUP'S IS NOT. Startup happens once; this
+    loop runs fifteen times a minute. An unbounded escape on a cabinet
+    that will not leave the mode is a machine disabled every cycle for no
+    gain, which is the opposite of the point. So: five minutes between
+    attempts, three attempts, then say the cabinet needs a power cycle and
+    stop. His ruling licensed a momentary lockup -- *"The lockup will be
+    momentarily; so it doesn't hurt anything"* -- not a permanent one.
+
+    AND A SUCCESS RE-ARMS THE CHEAP CURE. `rte_recovery_attempted` is once
+    per RUN, so without clearing it a second episode hours later would
+    never get the plain LP 0x0E that usually suffices, and would go
+    straight to borrowing a lockout.
+    """
+    # THE ON-DISK VERDICT OUTRANKS THIS PROCESS'S COUNTER, and that is
+    # what makes his reboot step safe to build.
+    #
+    # His sequence, 2026-12-09: the gateway tries, then the SERVER tries a
+    # remote reboot, and a person is told only if that fails too. A reboot
+    # resets every in-memory counter -- so without reading the row back, the
+    # restarted poller would spend THREE MORE brief lockouts re-reaching the
+    # conclusion it had already reached and written down, and the server
+    # would see a fresh "exhausted" and reboot again. A machine disabled on
+    # every turn of a loop.
+    #
+    # Same epoch only: a cabinet swap is a different cabinet, and the old
+    # one's verdict is not evidence about this one.
+    stored = read_rte_escape_state(conn)
+    if (stored.get("exhausted_at")
+            and stored.get("epoch_id") == _current_epoch(conn)):
+        if not state.rte_escape_exhausted_reported:
+            state.rte_escape_exhausted_reported = True
+            print(f"[{now}] real time event mode is still on, and this "
+                  f"gateway already spent its {RTE_MIDRUN_ESCAPE_MAX} brief "
+                  f"lockouts on it at {stored['exhausted_at']} -- a figure "
+                  "that survived whatever restarted this poller. Not "
+                  "attempting more: the server has the row and the next "
+                  "move is its reboot, then a person.")
+        return False
+
+    if state.rte_escape_failures >= RTE_MIDRUN_ESCAPE_MAX:
+        if not state.rte_escape_exhausted_reported:
+            state.rte_escape_exhausted_reported = True
+            record_rte_escape_exhausted(conn, now)
+            # THE NEXT RUNG IS THIS GATEWAY'S OWN, as of his ruling of
+            # 2026-12-09, and it is tried before anything is said about
+            # the server. The function declines if it has already been
+            # spent on this lockout; reaching here twice in one epoch is
+            # anyway prevented earlier, by the on-disk `exhausted_at`
+            # verdict at the top of this function.
+            #
+            # There is no "already spent" message here, deliberately: it
+            # would be unreachable. The gateway learns that its restart
+            # did not work at the NEXT START-UP, where
+            # escalate_spent_self_restart() says so and sets the flag the
+            # server's ladder reads.
+            asked = ask_own_service_restart(conn, now)
+            next_rung = (
+                "A RESTART OF THIS GATEWAY'S POLLER HAS BEEN ASKED FOR and "
+                "this process is about to be replaced; if the cabinet is "
+                "still stuck when it comes back, the server's power cycle "
+                "is the next rung."
+                if asked else
+                "THIS GATEWAY DID NOT ASK FOR ITS OWN RESTART (already "
+                "spent on this lockout, no root helper on this box, or the "
+                "installer is busy), so the next rung is the SERVER'S "
+                "POWER CYCLE, rationed to once per gateway in two hours.")
+            detail = (
+                f"real time event mode is STILL on after "
+                f"{RTE_MIDRUN_ESCAPE_MAX} brief play lockouts, each one a "
+                f"deliberate attempt to stop the event flood so LP 0x0E 00 "
+                f"could land. THIS CABINET NEEDS A POWER CYCLE -- SS12 "
+                f"requires the ordinary mode on power up, and nothing this "
+                f"gateway can send has worked. No further lockouts will be "
+                f"attempted: disabling a machine every cycle for a cure that "
+                f"does not take is a self-inflicted outage, and this verdict "
+                f"is on disk so a restart does not buy three more. "
+                f"EVERY general poll from this cabinet is a Table 12.5 "
+                f"address byte meanwhile, so its events are NOT being "
+                f"filed and its meters are not to be trusted. "
+                f"{next_rung} The row this wrote is what the server reads, "
+                f"and it drains. A person being told should be told to "
+                f"POWER-CYCLE THE CABINET, not the gateway: SS12 requires "
+                f"the ordinary mode on power up of the MACHINE, and if the "
+                f"mode is latched in the cabinet no amount of restarting or "
+                f"rebooting this box reaches it.")
+            print(f"[{now}] ALERT: {detail}", file=sys.stderr)
+            _record_poll_error(conn, now, "rte_framing",
+                               "RteMidRunEscapeExhausted", detail)
+        return False
+
+    last = state.rte_escape_last_mono
+    if last is not None and (mono_now - last) < RTE_MIDRUN_ESCAPE_COOLDOWN_S:
+        return False                 # quietly: the cooldown is the point
+    state.rte_escape_last_mono = mono_now
+
+    # NEVER CRASH THE CYCLE OVER A RECOVERY. The same rule the dispatch is
+    # built on, one layer out: this is a cure for a fault, and a cure that
+    # raises leaves the fault plus a dead cycle.
+    try:
+        if state.gaming_disabled_at is not None:
+            cleared = _retry_rte_escape(
+                client, conn, state, now,
+                "while the Table C-7 lockout is already held")
+        else:
+            cleared = rte_escape_under_brief_lockout(client, conn, state, now)
+    except Exception as e:                      # noqa: BLE001
+        state.rte_escape_failures += 1
+        detail = (f"the mid-run real time event escape itself failed "
+                  f"({type(e).__name__}: {e}). Attempt "
+                  f"{state.rte_escape_failures} of "
+                  f"{RTE_MIDRUN_ESCAPE_MAX}; the cabinet is still in real "
+                  f"time event mode and its events are not being filed.")
+        print(f"[{now}] {detail}", file=sys.stderr)
+        _record_poll_error(conn, now, "rte_framing",
+                           "RteMidRunEscapeFailed", detail)
+        return False
+
+    if cleared:
+        state.rte_escape_failures = 0
+        state.rte_escape_exhausted_reported = False
+        state.rte_recovery_attempted = False
+        detail = ("RECOVERED MID-RUN: real time event mode is off and the "
+                  "framing is ordinary again. The brief play lockout is "
+                  "what cleared it, so no power cycle is needed and nobody "
+                  "has to walk over. Events from this cabinet are being "
+                  "filed again.")
+        print(f"[{now}] {detail}")
+        _record_poll_error(conn, now, "rte_framing",
+                           "RteMidRunEscapeRecovered", detail)
+        return True
+
+    state.rte_escape_failures += 1
+    on_disk = record_rte_escape_attempt(conn, now, failed=True)
+    detail = (f"the brief play lockout did not clear real time event mode. "
+              f"Attempt {state.rte_escape_failures} of "
+              f"{RTE_MIDRUN_ESCAPE_MAX} in this process ({on_disk} on "
+              f"disk, which is the figure that survives a restart), and the "
+              f"next one is at least {RTE_MIDRUN_ESCAPE_COOLDOWN_S:.0f}s "
+              f"away. The cabinet's events are not being filed while this "
+              f"lasts.")
+    print(f"[{now}] {detail}", file=sys.stderr)
+    _record_poll_error(conn, now, "rte_framing", "RteMidRunEscapeFailed",
+                       detail)
+    return False
 
 
 def usable_serial(identity: dict | None) -> str | None:
@@ -7176,6 +8082,60 @@ def _poll_optional(support: _MeterSupport, name: str, fn, *args):
     return result
 
 
+class _MeterSweepAbandoned(Exception):
+    """Internal signal: a sweep is abandoned mid-flight, grouped money
+    meters included, SO THAT THE DRAIN FAST POLL CAN ENGAGE.
+
+    THE OPERATOR'S RULE, 2026-12-05, after correcting a wider reading of
+    it that this side had built:
+
+        "Abandon mid sweep grouped money meters to let drain-fast-poll
+         engage; after it is engaged, don't defer grouped money meters
+         again"
+
+    SO THE ABANDONMENT IS INSTRUMENTAL AND IT HAPPENS ONCE. The thing it
+    buys is engagement, not quiet. A grouped poll being pre-empted 24
+    times holds the wire for seconds -- a sweep reached 9.6s on
+    2026-11-13 that way, while a cashout went to handpay -- and until
+    that sweep ends the fast poll rate cannot be applied. Dropping out of
+    it mid-group applies the rate NOW. From the next cycle the grouped
+    money meters are read again, every cycle, as they always were.
+
+    WHAT THIS IS NOT. It is not a statement that meters rank below
+    events: his ladder puts the ticket validation pool first and the C-7
+    table sweep last, and the grouped money meters sit above the optional
+    sweeps, not with them. The first version of this class said otherwise
+    -- that every meter poll stayed abandoned for the whole drain episode
+    -- which came from reading "including but not limited with ... 8
+    grouped meters" without its purpose clause. He corrected it: *"That's
+    my mistake; I should have been clearer."* It was a misreading on this
+    side either way, because the sentence that followed named the purpose.
+
+    SO THE GUARD IS ARMED ONLY WHILE THE FAST POLL IS NOT YET ENGAGED,
+    and only when there is a fast poll to engage at all. With
+    --drain-fast-poll off there is nothing to break out FOR, so the
+    grouped polls are never abandoned.
+
+    AND WHAT DID NOT CHANGE, on his word -- "I'm not trying to change
+    current drain priority service, it was successfully accepting Aft in,
+    ticket in and ticket out during our tests." Nothing here touches when
+    drain priority engages, the fast poll rate, the enter and leave
+    fractions, the probe's `min_seconds`, or the AFT and ticket paths.
+
+    Distinct from _MeterPollFailure on purpose: that one means the LINK
+    may be dead and starts the comms-gap clock. This one means the link is
+    fine and busy, so starting that clock would manufacture an outage out
+    of a working cabinet under load.
+    """
+
+    def __init__(self, after: str, exchanges: int):
+        super().__init__(f"meter sweep abandoned mid-group so the drain "
+                         f"fast poll can engage now (after {exchanges} "
+                         f"exchange(s), at {after})")
+        self.after = after
+        self.exchanges = exchanges
+
+
 class _MeterPollFailure(Exception):
     """Internal signal: one meter poll failed. Carries which poll and the
     original SASError so the caller can log a precise poll_errors row.
@@ -7213,6 +8173,13 @@ def _poll_all_meters(
     on_preempted=None,
     burst_preemptions: int = DRAIN_BURST_PREEMPTIONS,
     polls_made: list | None = None,
+    # ABANDON THE GROUPED MONEY METERS TOO, but only while the drain fast
+    # poll has not yet engaged -- his rule, 2026-12-05: "Abandon mid sweep
+    # grouped money meters to let drain-fast-poll engage; after it is
+    # engaged, don't defer grouped money meters again". Separate from
+    # give_up_optional because it is armed and disarmed on a different
+    # condition. See _MeterSweepAbandoned.
+    give_up_core=None,
 ) -> dict:
     """Poll every meter this tool knows how to read, in one pass, and
     return {column: value} covering every name in ALL_METER_FIELDS.
@@ -7292,6 +8259,9 @@ def _poll_all_meters(
         give_up_optional = _never_give_up
     if on_preempted is None:
         on_preempted = _count_nothing
+
+    if give_up_core is None:
+        give_up_core = _never_give_up
 
     def _arm(probe):
         """Hand the transport a give-up hook for ONE long poll.
@@ -7460,16 +8430,45 @@ def _poll_all_meters(
         beat()
         return result
 
-    meters = poll("send_meters_10_through_15", client.send_meters_10_through_15)
+    def poll_core(name, fn, *args):
+        """A GROUPED MONEY METER. Abandoned mid-sweep ONLY to let the
+        drain fast poll engage, and never once it has.
+
+        His rule, 2026-12-05: "Abandon mid sweep grouped money meters to
+        let drain-fast-poll engage; after it is engaged, don't defer
+        grouped money meters again."
+
+        WHAT THIS IS FOR, and it is narrow. A grouped poll under heavy
+        pre-emption holds the wire for seconds -- 9.6s on 2026-11-13,
+        while a cashout went to handpay -- and the fast poll rate cannot
+        be applied until that sweep ends. Dropping out mid-group applies
+        it now. **One cycle, and then the grouped meters are read every
+        cycle again**, deferred by nothing: they carry coin in, coin out
+        and games played, which every reconciliation window anchors to.
+
+        `give_up_core` is therefore NOT `give_up_optional`. It is armed
+        only while the fast poll has not engaged, and only when there is
+        a fast poll to engage at all -- with --drain-fast-poll off there
+        is nothing to break out for.
+
+        Checked BETWEEN polls, exactly as poll_optional() does: a long
+        poll already in flight runs to its answer or its timeout, because
+        abandoning a half-read frame is how a misframed link starts.
+        """
+        if give_up_core():
+            raise _MeterSweepAbandoned(name, exchanges)
+        return poll(name, fn, *args)
+
+    meters = poll_core("send_meters_10_through_15", client.send_meters_10_through_15)
     values.update({f: getattr(meters, f) for f in METER_FIELDS})
 
-    ticket_meters = poll("send_selected_meters(ticket_meters)", client.send_selected_meters, list(TICKET_METER_CODES))
+    ticket_meters = poll_core("send_selected_meters(ticket_meters)", client.send_selected_meters, list(TICKET_METER_CODES))
     values.update((c, ticket_meters.meters[code]) for c, code in zip(TICKET_METER_COLUMNS, TICKET_METER_CODES))
 
-    m19 = poll("send_meters_11_through_15", client.send_meters_11_through_15)
+    m19 = poll_core("send_meters_11_through_15", client.send_meters_11_through_15)
     values.update(zip(LP19_METER_COLUMNS, (m19.total_coin_in, m19.total_coin_out, m19.total_drop, m19.total_jackpot, m19.games_played)))
 
-    m1c = poll("send_extended_meters_group", client.send_extended_meters_group)
+    m1c = poll_core("send_extended_meters_group", client.send_extended_meters_group)
     values.update(
         zip(
             LP1C_METER_COLUMNS,
@@ -7486,17 +8485,17 @@ def _poll_all_meters(
         )
     )
 
-    m18 = poll("send_games_since_power_up_and_door_closure", client.send_games_since_power_up_and_door_closure)
+    m18 = poll_core("send_games_since_power_up_and_door_closure", client.send_games_since_power_up_and_door_closure)
     values.update(zip(LP18_METER_COLUMNS, (m18.games_since_power_up, m18.games_since_door_closure)))
 
-    bills = poll("send_total_bill_meters", client.send_total_bill_meters)
+    bills = poll_core("send_total_bill_meters", client.send_total_bill_meters)
     values.update(zip(LP1E_METER_COLUMNS, (bills.bills_1, bills.bills_5, bills.bills_10, bills.bills_20, bills.bills_50, bills.bills_100)))
 
-    values[LP2D_METER_COLUMNS[0]] = poll(
+    values[LP2D_METER_COLUMNS[0]] = poll_core(
         "send_total_hand_paid_cancelled_credits", client.send_total_hand_paid_cancelled_credits
     )
 
-    hopper = poll("send_current_hopper_status", client.send_current_hopper_status)
+    hopper = poll_core("send_current_hopper_status", client.send_current_hopper_status)
     values.update(zip(LP4F_METER_COLUMNS, (hopper.status, hopper.percent_full, hopper.level)))
 
     if last_accepted_bill_poll:
@@ -8033,6 +9032,26 @@ def _dispatch_exception(
             except Exception as e:  # noqa: BLE001 - never crash the dispatch
                 outcome = (f"the recovery attempt itself failed "
                            f"({type(e).__name__}: {e})")
+            # ASK THE CYCLE FOR THE ESCAPE; DO NOT DO IT HERE.
+            #
+            # LAB-PENDING 19's last open tail. Until now this was the end of
+            # it: one LP 0x0E, and if the flood pre-empted it the cabinet
+            # stayed in real time event mode until somebody restarted the
+            # poller, where the startup escape would finally clear it. The
+            # cure for the flood is the brief lockout the operator ruled on
+            # -- "The lockup will be momentarily; so it doesn't hurt
+            # anything" -- and the mechanism is identical to startup's.
+            #
+            # IT IS A FLAG AND NOT A CALL, deliberately. This is the one
+            # function every exception passes through and the one that must
+            # never raise: "a diagnostic that raises while recording a fault
+            # turns one problem into two". A lock, a long poll and a release
+            # belong in the cycle, beside the other lockouts, where a
+            # failure has somewhere to be reported. The cycle also bounds it
+            # (RTE_MIDRUN_ESCAPE_COOLDOWN_S), which a hot-path call site
+            # could not.
+            if framing_is_stuck(outcome):
+                state.rte_escape_wanted = True
             detail = (
                 f"the general poll answered 0x{int(exception_code):02X}, "
                 f"which is this client's own address: real time event mode "
@@ -8040,10 +9059,21 @@ def _dispatch_exception(
                 f"NOT a wire fault and NOT an exception. Recovering with "
                 f"LP 0x0E rather than discarding: {outcome}. Nothing from "
                 "this poll is filed or acted on -- a Table 12.5 address byte "
-                "is not an event.")
+                "is not an event."
+                + (" STILL STUCK: asking this cycle for a brief play lockout "
+                   "so LP 0x0E 00 can land (LAB-PENDING 19)."
+                   if state.rte_escape_wanted else ""))
             print(f"[{now}] {detail}")
             _record_poll_error(conn, now, "general_poll",
                                "RealTimeEventModeStuckMidRun", detail)
+        elif not state.rte_escape_exhausted_reported:
+            # A LATER STUCK BYTE, AND IT USED TO BE DISCARDED IN SILENCE.
+            # The guard above is once per RUN, so every stuck byte after
+            # the first one fell straight to this `return` -- no row, no
+            # line, nothing. A cabinet stuck for an hour looked exactly
+            # like a quiet one. Now it asks for the escape, and the cycle's
+            # cooldown is what stops that becoming a lockout per cycle.
+            state.rte_escape_wanted = True
         return
 
     # BEFORE the count, the row, and every action below it. Every code goes
@@ -8088,17 +9118,32 @@ def _dispatch_exception(
             state.events_this_cycle += 1
             if int(exception_code) == BUFFER_OVERFLOW_EXCEPTION:
                 state.overflows_this_cycle += 1
-            # AN ATTENDANT'S DECISION OUTRANKS THIS GATEWAY'S.
+            # AN ATTENDANT'S DECISION IS A SEPARATE CONDITION FROM
+            # THIS GATEWAY'S, and this comment used to say it OUTRANKED
+            # ours, which was the wrong model.
             #
-            # Recorded here, in the one dispatch every exception passes
-            # through, because the play lockout must never send LP 0x02
-            # to a cabinet somebody has taken out of service --
+            # It said the play lockout must never send LP 0x02 to a
+            # cabinet somebody has taken out of service, because
             # send_startup() re-enables a machine disabled "by any other
-            # means", so a start-up sent on a timer would put it back on
-            # the floor against them. Sticky for the run: an attendant
-            # who locked a cabinet out did not ask this gateway to
-            # un-lock it, and SAS gives us no "back in service" event to
-            # clear it with.
+            # means" and a start-up on a timer would put it back on the
+            # floor against them. **The operator measured it on
+            # 2026-12-05 and it is false:** "LP 0x02 doesn't clear the
+            # attendant's lockout state (reserved). Reserve also survives
+            # a machine reboot." LP 0x01/0x02 are the HOST disable and
+            # nothing else, so our start-up takes nothing from them.
+            # §7.4's "any other means" means other HOST-side means.
+            #
+            # THE FLAG IS STILL NEEDED, for three things that are all
+            # true -- the reserve row below, the NOTE
+            # release_c7_play_lockout() prints once so a cabinet that
+            # stays unplayable after our LP 0x02 is explained, and
+            # arm_c7_play_lockout()'s skip, which is about a cabinet
+            # already being quiet rather than about rank (LAB-PENDING 18).
+            # It is NOT a reason to withhold a start-up, and nothing here
+            # may become one again.
+            #
+            # Sticky for the run, which is unchanged: SAS gives us no
+            # "back in service" event to clear it with.
             if int(exception_code) == ATTENDANT_OUT_OF_SERVICE_EXCEPTION:
                 already = state.attendant_out_of_service
                 state.attendant_out_of_service = True
@@ -8748,7 +9793,8 @@ def sweep_remedies(*, drain_priority: bool, was_draining: bool,
         "--drain-priority" + (" (engaged this cycle)" if was_draining
                               else " (armed, not engaged this cycle)")
         if drain_priority else "--drain-priority (defers the optional polls "
-        "automatically under load)")
+        "automatically under load; the grouped money meters and the ticket "
+        "validation pool are not deferred)")
 
     if not full_meter_sweep:
         in_force.append("--skip-full-meter-sweep")
@@ -10696,6 +11742,14 @@ def poll_and_log(
 
     mono_now = monotonic_fn()
 
+    # THE MID-RUN ESCAPE, if the dispatch above asked for one. Here rather
+    # than in the dispatch because this is where lockouts live and where a
+    # failure has somewhere to be reported, and because the bound belongs
+    # outside the hot path. See _attempt_midrun_rte_escape().
+    if state.rte_escape_wanted:
+        state.rte_escape_wanted = False
+        _attempt_midrun_rte_escape(client, conn, state, now, mono_now)
+
     # Is the Table C-7 sweep due this cycle? None means it has never run in
     # this process, which forces one -- a run that polls for an hour and
     # never captures C-7 because its first cycle was not "due" would be a
@@ -10935,24 +11989,40 @@ def poll_and_log(
     # this cycle's is not known until its sweep has run -- and the sweep is
     # the thing being decided about.
     #
-    # The 8 grouped polls are never deferred. They carry coin in, coin out
+    # THE 8 GROUPED POLLS ARE NOT DEFERRED. They carry coin in, coin out
     # and games played, which every reconciliation window anchors to, and
     # they are 8 exchanges against the 64 that are deferred. A burst must
     # not leave the window with no meter sample at all; it may leave it
     # with a coarser one.
+    #
+    # THE ONE EXCEPTION IS A SINGLE CYCLE, and it is about engagement
+    # rather than priority. His rule, 2026-12-05: "Abandon mid sweep
+    # grouped money meters to let drain-fast-poll engage; after it is
+    # engaged, don't defer grouped money meters again." A grouped poll
+    # under heavy pre-emption holds the wire for seconds, and the fast
+    # poll rate cannot be applied until the sweep ends -- so that one
+    # sweep drops out mid-group, the rate goes on, and from the next
+    # cycle the grouped meters are read as usual. See poll_core().
     draining = drain_priority and _should_drain(state)
     if draining != state.draining:
         print(f"[{now}] drain priority {'ON' if draining else 'OFF'}: "
               f"{state.last_event_rate:.2f} events/s against the "
               f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
               f"BASELINE budget. "
-              + ("Deferring the optional meter sweeps; coin in, coin out and "
-                 "games played still read every cycle."
-                 if draining else "Resuming the full sweep."))
+              + ("Deferring the optional meter sweeps; coin in, coin out "
+                 "and games played still read every cycle, and the ticket "
+                 "validation pool is never deferred."
+                 if draining
+                 else ("Resuming the full sweep."
+                       + (f" {state.drain_sweeps_abandoned} sweep(s) were "
+                          "abandoned mid-group to engage the fast poll."
+                          if state.drain_sweeps_abandoned else ""))))
     if draining != state.draining and drain_fast_poll:
         _apply_drain_poll_rate(client, state, now, want_fast=draining,
                                fast_interval=drain_fast_poll_interval,
                                fallback_interval=drain_fast_poll_fallback)
+    if draining and not state.draining:
+        state.drain_sweeps_abandoned = 0
     state.draining = draining
     if draining:
         state.drain_cycles += 1
@@ -10990,6 +12060,42 @@ def poll_and_log(
                         or (state.c7_verified is not True and c7_due))
                        and not draining)
     polls_made = [0]
+    # ONE PROBE INSTANCE, SHARED. Two calls to _live_drain_probe() would
+    # each carry their own sweep start time, so the grouped-meter guard
+    # and the optional-sweep guard would be measuring different windows
+    # of the same sweep.
+    _drain_probe = (
+        _live_drain_probe(
+            state, monotonic_fn(), monotonic_fn=monotonic_fn,
+            on_probe_fire=(lambda rate, secs, beat, pre: print(
+                f"[{now}] drain priority ON (mid-sweep probe): "
+                f"{rate:.2f} events/s over the first {secs:.1f}s of "
+                f"this sweep ({beat} via the heartbeat + {pre} "
+                f"pre-empted), against the "
+                f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
+                "BASELINE budget. Abandoning the rest of the optional "
+                "sweep now rather than at the next cycle; coin in, coin "
+                "out and games played still read every cycle.")),
+            on_fire=((lambda: _apply_drain_poll_rate(
+                client, state, now, want_fast=True,
+                fast_interval=drain_fast_poll_interval,
+                fallback_interval=drain_fast_poll_fallback))
+                if drain_fast_poll else None))
+        if drain_priority else None)
+
+    # THE GROUPED-METER GUARD, armed on a narrower condition than the
+    # optional one. His rule, 2026-12-05: "Abandon mid sweep grouped money
+    # meters to let drain-fast-poll engage; after it is engaged, don't
+    # defer grouped money meters again."
+    #
+    # So: only while the fast poll has NOT engaged, and only when there is
+    # a fast poll to engage. `fast_poll_active` is checked FIRST, before
+    # the probe is called, because calling the probe is what engages the
+    # rate -- once it has, this guard disarms itself and the grouped money
+    # meters are read every cycle for the rest of the episode.
+    _core_guard = (
+        (lambda: (not state.fast_poll_active) and bool(_drain_probe()))
+        if (_drain_probe is not None and drain_fast_poll) else None)
     try:
         values = _poll_all_meters(
             client,
@@ -10997,24 +12103,8 @@ def poll_and_log(
             polls_made=polls_made,
             on_preempted=state.count_preempted_event,
             burst_preemptions=burst_preemptions,
-            give_up_optional=(
-                _live_drain_probe(
-                    state, monotonic_fn(), monotonic_fn=monotonic_fn,
-                    on_probe_fire=(lambda rate, secs, beat, pre: print(
-                        f"[{now}] drain priority ON (mid-sweep probe): "
-                        f"{rate:.2f} events/s over the first {secs:.1f}s of "
-                        f"this sweep ({beat} via the heartbeat + {pre} "
-                        f"pre-empted), against the "
-                        f"{(state.baseline_capacity or state.last_capacity):.1f}/s "
-                        "BASELINE budget. Abandoning the rest of the optional "
-                        "sweep now rather than at the next cycle; coin in, coin "
-                        "out and games played still read every cycle.")),
-                    on_fire=((lambda: _apply_drain_poll_rate(
-                        client, state, now, want_fast=True,
-                        fast_interval=drain_fast_poll_interval,
-                        fallback_interval=drain_fast_poll_fallback))
-                        if drain_fast_poll else None))
-                if drain_priority else None),
+            give_up_optional=_drain_probe,
+            give_up_core=_core_guard,
             heartbeat=heartbeat,
             heartbeat_every=heartbeat_every,
             full_sweep=full_due and not draining,
@@ -11047,6 +12137,42 @@ def poll_and_log(
             validation_meters_sweep=validation_due and not draining,
             last_accepted_bill_poll=last_accepted_bill_poll and not draining,
         )
+    except _MeterSweepAbandoned as abandoned:
+        # NO ROW FOR THIS ONE CYCLE. The sweep dropped out mid-group so the
+        # fast poll could be applied now rather than seconds from now, so
+        # there is nothing complete to write -- and a row whose money
+        # columns were half-read would be worse than no row: four separate
+        # NULL-handling faults on this project have come from a value that
+        # was absent being read as something other than absent. A missing
+        # row is a cadence gap, which every consumer already handles,
+        # because a gateway restart makes one.
+        #
+        # ONE CYCLE, NOT THE EPISODE. From the next cycle the grouped money
+        # meters are read again -- his rule, 2026-12-05 -- so the gap is a
+        # single sample, and the meters are cumulative, so the next one
+        # still reconciles across it.
+        #
+        # THE RATE STILL HAS TO BE MEASURED HERE, and forgetting it would
+        # recreate the 2026-11-13 fault exactly: drain priority read a
+        # saturated channel as silent, turned OFF, resumed the full sweep,
+        # and flapped ON/OFF four times in ninety seconds while a cashout
+        # went to handpay. A cycle that collects nothing because it polled
+        # nothing must not be read as a quiet cabinet.
+        mono_abandon_end = monotonic_fn()
+        _window = _event_window(state, mono_abandon_end,
+                                mono_abandon_end - mono_now)
+        if _window > 0:
+            state.last_event_rate = max(
+                state.events_seen_live, state.events_this_cycle) / _window
+        state.drain_sweeps_abandoned += 1
+        # ONE LINE PER EPISODE, not per cycle. With the fast poll engaged
+        # a burst is tens of cycles a second; the count goes on the drain
+        # OFF line instead.
+        if state.drain_sweeps_abandoned == 1:
+            print(f"[{now}] {abandoned}. No meters_history row for this "
+                  "cycle; the grouped money meters are read again from "
+                  "the next one (operator, 2026-12-05).")
+        return
     except _MeterPollFailure as failure:
         # Read once; also the window end passed to _event_window() below.
         mono_fail_end = monotonic_fn()
@@ -11192,10 +12318,15 @@ def poll_and_log(
         #
         # Operator, 2026-11-09: "it moved almost 30 seconds after button
         # burst." The burst hit send_meters_10_through_15 -- one of the 8
-        # GROUPED polls, which run first and carry no give_up_optional()
-        # probe because they are never deferred. So the cycle died 20.4s
-        # into that poll's reissues, before any probe point existed, and
-        # drain mode waited for the next cycle's decision.
+        # GROUPED polls, which run first and AT THE TIME carried no
+        # give_up_optional() probe, because they were never deferred. So
+        # the cycle died 20.4s into that poll's reissues, before any probe
+        # point existed, and drain mode waited for the next cycle's
+        # decision. (They carry one now: poll_core(), on his rule of
+        # 2026-12-05 -- but only until --drain-fast-poll has engaged,
+        # which is the whole purpose of it. This branch is still what
+        # catches a burst that pre-empts the FIRST grouped poll, where
+        # nothing has measured anything yet.)
         #
         # SASPreempted after the full retry budget is not ambiguous: 24
         # real time events arrived in place of one reply. Entering drain
@@ -12170,7 +13301,11 @@ def build_parser() -> argparse.ArgumentParser:
              "played are still read every cycle -- only the 39 single "
              "meters, 13 Table C-7 chunks and 12 validation polls are "
              "deferred, and those are cumulative so nothing is lost by "
-             "reading them later. Measured on 2026-11-08: a button burst "
+             "reading them later. The ticket validation pool is never "
+             "deferred either way. One sweep per burst drops out "
+             "mid-group as well, purely so --drain-fast-poll can engage "
+             "without waiting for it (operator, 2026-12-05). Measured on "
+             "2026-11-08: a button burst "
              "put 43%% of poll slots into long polls that drain nothing, "
              "collecting 1.6 events/s against a 3.3/s budget while the "
              "cabinet produced 11.5/s. **ON BY DEFAULT since 2026-11-11**, "
@@ -12793,6 +13928,7 @@ def main() -> int:
     conn.executescript(SCHEMA)
     migrate_c7_verdicts(conn)
     migrate_epoch_columns(conn)
+    migrate_rte_framing_escape_columns(conn)
     conn.commit()
     # PLAY SESSIONS AND THE MONEY LEDGER, off unless
     # asked for. The tables are created only when the flag is on, so a
@@ -12941,8 +14077,7 @@ def main() -> int:
     # again. Nothing was alerted and no row recorded the stuck state, so
     # the server saw a gateway connecting and disconnecting rather than a
     # cabinet that needs a power cycle.
-    framing_stuck = "STILL on after LP 0x0E" in framing or (
-        "disabling it FAILED" in framing)
+    framing_stuck = framing_is_stuck(framing)
     if framing_stuck:
         stuck_starts = record_rte_framing_stuck(
             conn, utc_now(), probed_code, f"framing check: {framing}")
@@ -13026,21 +14161,53 @@ def main() -> int:
     # cause of the livelock is no longer present. This is the step that
     # lets a stuck cabinet recover WITHOUT anybody walking to it.
     if framing_stuck and state.gaming_disabled_at is not None:
-        print("  Retrying the real time event escape now that play is "
-              "locked out: LP 0x0E 00 was being pre-empted by the event "
-              "flood it was trying to stop (SS12.3).")
-        again, again_code = recover_stuck_rte(client)
-        print(f"  framing check, second attempt: {again}")
-        if "STILL on after LP 0x0E" not in again and (
-                "disabling it FAILED" not in again):
+        if _retry_rte_escape(client, conn, state, utc_now(),
+                             "now that play is locked out",
+                             recovered_by="startup"):
             framing_stuck = False
-            record_rte_framing_ok(conn, utc_now())
             print("  RECOVERED. The lockout is what cleared it, so no "
                   "power cycle is needed.")
-            if again_code is not None and again_code != ExceptionCode.NONE:
-                _dispatch_exception(client, conn, utc_now(), again_code,
-                                    source="startup-backlog", state=state)
-                _safe_commit(conn, utc_now())
+    elif framing_stuck:
+        # AND IF NOTHING IS HOLDING A LOCKOUT, BORROW ONE FOR A MOMENT.
+        #
+        # THE GAP LAB-PENDING 19 NAMED: the retry above needs a lockout to
+        # already be held, which means --disable-gaming-until-c7-verdict
+        # is set AND the C-7 question is open. On every other gateway a
+        # stuck cabinet counted, escalated, refused to interrogate, and
+        # waited for somebody to walk over.
+        #
+        # HIS DECISION, 2026-12-05, of the three options in that item:
+        # "my decision is send LP 0x01 purely for the escape ... The
+        # lockup will be momentarily; so it doesn't hurt anything."
+        #
+        # NOT behind a flag, deliberately. His rule: "We're getting the
+        # gateway ready for a live floor, We can't use two different
+        # parameters (1 for lab and another 1 for the floor)." The bounds
+        # that make it safe are in the function, not in an argument.
+        if rte_escape_under_brief_lockout(client, conn, state, utc_now(),
+                                          recovered_by="startup"):
+            framing_stuck = False
+            print("  RECOVERED. The brief lockout is what cleared it, so "
+                  "no power cycle is needed and nobody has to walk over.")
+
+    # THE GATEWAY SPENT ITS OWN RESTART AND THE CABINET IS STILL STUCK.
+    #
+    # This is the contract the other agent asked for in place of a column
+    # of their own: *"If your self-restart ends in the same flag being set
+    # when the cabinet is still stuck afterwards, I need no new column and
+    # my restart rung simply stops being reached."*
+    #
+    # `escalated_at` already means exactly this to the ladder -- the
+    # operator ruled on 2026-12-09 that it enters at the REBOOT rung --
+    # and the meaning is the same whether the evidence is three stuck
+    # STARTS or one restart this gateway asked for itself and watched
+    # fail. Both say: a restart does not fix this cabinet.
+    #
+    # Set AFTER the start-up escape, because the escape is the thing that
+    # might still have cleared it; before it, this would be a verdict on a
+    # remedy that had not been tried yet.
+    if framing_stuck:
+        escalate_spent_self_restart(conn, utc_now())
 
     if args.interrogate_on_connect and framing_stuck:
         # REFUSING TO INTERROGATE IN FRAMING WE HAVE ALREADY DECIDED TO

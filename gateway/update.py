@@ -174,6 +174,26 @@ def apply(root: str | os.PathLike = "/", *, systemctl=_systemctl,
     except (OSError, ValueError) as e:
         return finish("refused", f"unreadable request: {e}")
 
+    if request.get("action") == "reboot":
+        # THE WHOLE BOX, and only when the server asks. Operator,
+        # 2026-12-09: "Power cycle is a reboot. Service restart will
+        # already be exhausted when server asks for a reboot". It is the
+        # rung above a service restart: the kernel's serial driver, the
+        # USB adapter and everything else start again from nothing.
+        #
+        # THE REQUEST IS REMOVED BEFORE THE REBOOT, by `finish`. Left in
+        # place it would be found again at the next start and this box
+        # would reboot for ever.
+        #
+        # Takes nothing from the request: there is no name, path or
+        # argument in it for a client to choose.
+        what = "reboot"
+        code = finish("done", "rebooting now, at the server's request")
+        failed, said = systemctl("reboot")
+        if failed:
+            return finish("failed", f"systemd would not reboot: {said}")
+        return code
+
     if request.get("action") == "restart":
         # NO NEW CODE, NO FILES, NO SIGNATURE: this restarts services that
         # are already installed and already enabled, and does nothing

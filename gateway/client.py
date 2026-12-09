@@ -813,6 +813,39 @@ def maintenance_timer_state(unit: str = DEFAULT_MAINTENANCE_TIMER, *,
     return state
 
 
+# OTHER TIMERS THIS GATEWAY IS ASKED TO VOUCH FOR. The maintenance timer
+# above is reported because a job that is not installed says nothing, and
+# silence looks like health. The same is true of any other periodic check
+# a deployment adds, so the heartbeat can carry the state of more units:
+# the ones named, comma-separated, in the environment variable below.
+#
+# NOTHING IS NAMED BY DEFAULT, and then nothing is asked of systemd and
+# the heartbeat carries an empty object. A gateway that is not told about
+# an extra timer behaves exactly as it did before this existed.
+#
+# Each unit has its OWN cache. Sharing one would make the units evict
+# each other and fork systemctl on every heartbeat.
+WATCH_TIMERS_ENV = "NIMASAS_WATCH_TIMERS"
+_WATCHED_CACHES: dict = {}
+
+
+def watched_timers(environ=None, **kw) -> dict:
+    """{unit: 'active' | 'inactive' | 'absent' | None} for every unit named
+    in WATCH_TIMERS_ENV. Report only: nothing here acts on the answer."""
+    named = (os.environ if environ is None else environ).get(
+        WATCH_TIMERS_ENV, "")
+    out = {}
+    for unit in (u.strip() for u in named.split(",")):
+        if not unit or len(out) >= 8:
+            continue
+        cache = kw.get("caches", _WATCHED_CACHES).setdefault(
+            unit, {"unit": None, "at": None, "state": None})
+        out[unit] = maintenance_timer_state(
+            unit, cache=cache,
+            **{k: v for k, v in kw.items() if k in ("clock", "run")})
+    return out
+
+
 def maintenance_status(conn: sqlite3.Connection, unit: str = DEFAULT_MAINTENANCE_TIMER,
                        **kw) -> dict:
     """What the server needs to answer "is this gateway being maintained?"
@@ -919,6 +952,7 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
         # At ~1,000 units "did somebody enable the timer on that one" is not
         # answerable by looking at the fleet unless the fleet reports it.
         "maintenance": maintenance_status(conn, maintenance_timer),
+        "timers": watched_timers(),
         "credit_meter": credits,
         # The cabinet this gateway is on NOW: the open machine epoch, with
         # the serial and asset number the poller read off the wire. null
@@ -1244,10 +1278,13 @@ class Link:
         starts in its place.
         """
         names = payload.get("services") if isinstance(payload, dict) else None
-        if (not isinstance(names, list) or not names
-                or any(n not in ("poller", "client") for n in names)):
+        # ["box"], alone, is the rung above: reboot this gateway. It is
+        # asked for only after a restart of the poller has not helped.
+        box = names == ["box"]
+        if not box and (not isinstance(names, list) or not names
+                        or any(n not in ("poller", "client") for n in names)):
             self.alert("restart_refused", "a restart names 'poller' and/or "
-                       f"'client', not {names!r}")
+                       f"'client', or 'box' alone, not {names!r}")
             return
         request = self.updates_dir / "request.json"
         if request.exists():
@@ -1257,8 +1294,9 @@ class Link:
         try:
             self.updates_dir.mkdir(parents=True, exist_ok=True)
             temporary = request.with_name("request.json.new")
-            temporary.write_text(json.dumps({"action": "restart",
-                                             "services": names}))
+            temporary.write_text(json.dumps(
+                {"action": "reboot"} if box else
+                {"action": "restart", "services": names}))
             os.replace(temporary, request)
         except OSError as e:
             self.alert("restart_failed", f"cannot write the request: {e}")
@@ -1458,10 +1496,11 @@ class Link:
         outcome = str(data.get("outcome"))
         if outcome not in ("done", "failed", "refused"):
             outcome = "failed"
-        if data.get("what") == "restart":
+        if data.get("what") in ("restart", "reboot"):
+            what = str(data.get("what"))
             self.restart_asked_at = None
-            self.update_report = (f"restart_{outcome}", str(data.get("detail")))
-            log(f"restart {outcome}: {data.get('detail')}")
+            self.update_report = (f"{what}_{outcome}", str(data.get("detail")))
+            log(f"{what} {outcome}: {data.get('detail')}")
             return
         self.update = None
         self.update_report = (

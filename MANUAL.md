@@ -188,6 +188,82 @@ scans addresses 1–32 on each, and — if it finds exactly one live
 address — asks you to confirm before writing `gateway.ini` in the
 current directory.
 
+### 3.2a Which port it chooses, when more than one answers
+
+**Auto-discovery is every port the box has**, serial and USB:
+`pyserial`'s own list, unioned with the `/dev/ttyS*`, `/dev/ttyUSB*`,
+`/dev/ttyACM*` and `/dev/serial/by-id/*` nodes that actually exist.
+Nothing is invented — a path is only tried if the node is there. The
+union matters because on Linux `pyserial` keeps the `/sys/class/tty`
+entries that name a driver, so an onboard UART can be missing from its
+list on exactly the board whose UART is the one in use.
+
+**Table C-7 decides between candidates.** Every address that answers a
+general poll is then asked for one extended meter (LP `0x6F`), in the
+same open session, and:
+
+| what the scan found | what it does |
+|---|---|
+| exactly one port answers C-7 | **chooses it**, and says why |
+| no port answers C-7, one answered the poll | **falls back to that one**, and says the cabinet is worth checking — a cabinet with no C-7 does not exist on these floors |
+| **two or more answer C-7** | **stops outright, prompt or no prompt**, with exit code **2** and the candidate list. Operator, 2026-12-09: *"If two ports both answer c7, stop for a person."* Two cabinets, or one cabinet wired twice |
+| two or more answer, none with C-7 | **stops**, for the same reason: there is no single port to fall back to |
+
+A reply of size `0` for the probe meter still counts as C-7 present —
+§7.21b lets a machine answer `0` for a meter it does not keep, and the
+question here is only whether `0x6F` replies at all.
+
+**The port chosen is the port written.** Never a default, and never the
+first one scanned.
+
+### 3.2b When the scan is ambiguous: what a person is actually asked
+
+Operator, 2026-12-09: *"I would like it to be reflected to the server so
+one of the candidate ports will be selected from the server."*
+
+**Exit codes, because "a person must choose" and "nobody can choose" are
+different outcomes:**
+
+| code | meaning |
+|---|---|
+| `0` | a port was chosen and written |
+| `1` | **nothing to choose from** — no serial ports, nothing answered, or a bad interactive choice. Somebody has to go to the cabinet |
+| `2` | **candidates to choose from.** The list is printed and the `NIMASAS-CANDIDATES` line carries it |
+
+Both are non-zero, so a caller that treats any non-zero as "stop" is
+unaffected.
+
+**One machine-readable line**, on stdout, which is the channel that
+already crosses an SSH boundary — so a server running this remotely needs
+no file transfer and no second command:
+
+```
+NIMASAS-CANDIDATES {"reason": "multiple_c7", "candidates": [{"port": "/dev/ttyS0", "address": 1, "c7": true, "serial_number": "000106719", "game_id": "...", "sas_version": "6.02"}, ...]}
+```
+
+`reason` is `multiple_c7` or `multiple_without_c7`. `--candidates-json
+PATH` writes the same object to a file as well; a failure to write it is
+reported and does **not** change the exit code, because the line above
+already carried the data.
+
+**Each candidate is named by its CABINET, not by its device node.** The
+serial, game ID and SAS version are read for every candidate when the
+scan is ambiguous — two extra long polls each, and only then. A person
+asked to choose between `/dev/ttyS0` and `/dev/ttyS1` is being asked
+which device node they prefer, which nobody on a floor can answer. Asked
+to choose between serial `000106719` and serial `695276266`, they are
+being asked **which cabinet this gateway is for**, and they can check it
+against the label on the machine.
+
+**To act on a choice**, re-run with `--ports` and a single
+`--address-range`. The scan runs again and re-confirms C-7 on that port
+rather than trusting the earlier list.
+
+**And the caution the output carries:** two cabinets answering one
+gateway may be a wiring mistake, and choosing one would commit it rather
+than fix it. The list is there so a person can tell which case they are
+in.
+
 ```
 python3 examples/commission_gateway.py --output /etc/nimasas/gateway.ini --address-range 1-8 --yes
 ```
@@ -200,7 +276,7 @@ straight to a specific path without asking for confirmation.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--output` | `gateway.ini` | Path to write the resulting config file to. |
-| `--ports` | (auto-discover) | One or more specific ports to scan, e.g. `--ports /dev/ttyUSB0 /dev/ttyS0`. Skips auto-discovery when given. |
+| `--ports` | (auto-discover) | One or more specific ports to scan, e.g. `--ports /dev/ttyUSB0 /dev/ttyS0`. Skips auto-discovery when given — and narrowing to one port is how you resolve the two refusals in §3.2a without a prompt. |
 | `--baud` | `19200` | See §2.3 — you should not normally need this. |
 | `--address-range` | `1-32` | Range of SAS addresses to try per port. Accepts `N-M` or a single `N`. |
 | `--poll-timeout` | `0.3` | Seconds to wait per address during the scan. Lower = faster scan, higher = more tolerant of a slow/busy line. |
