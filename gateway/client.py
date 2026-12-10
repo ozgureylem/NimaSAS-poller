@@ -846,6 +846,43 @@ def watched_timers(environ=None, **kw) -> dict:
     return out
 
 
+# HOW THIS BOX CAN BE ENTERED, for the server to see. A gateway that was
+# installed from the server has remote login switched off and its
+# logins locked at the end of the installation, and after that the
+# server has no way to look: this says it over the link. `remote_login`
+# is asked of systemd now; `logins` is what the installer wrote down at
+# the moment it locked them (login name -> L locked, P usable, NP none),
+# so it is a record of that moment and `locked_at` says when. Report
+# only: nothing here acts on the answer.
+ACCESS_UNITS = ("ssh.service", "sshd.service", "ssh.socket")
+ACCESS_REPORT = "access-report"
+_ACCESS_CACHES: dict = {}
+
+
+def access_status(db_path: str, **kw) -> dict:
+    logins, locked_at = {}, None
+    try:
+        report = os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                              ACCESS_REPORT)
+        with open(report, encoding="utf-8") as handle:
+            for line in handle.read(4096).splitlines()[:16]:
+                key, _, value = line.partition("=")
+                if key == "at":
+                    locked_at = value.strip() or None
+                elif key.startswith("login.") and len(key) > 6:
+                    logins[key[6:]] = value.strip() or None
+    except OSError:
+        logins = None                  # never written: not a box set up that way
+    remote = {}
+    for unit in ACCESS_UNITS:
+        cache = kw.get("caches", _ACCESS_CACHES).setdefault(
+            unit, {"unit": None, "at": None, "state": None})
+        remote[unit] = maintenance_timer_state(
+            unit, cache=cache,
+            **{k: v for k, v in kw.items() if k in ("clock", "run")})
+    return {"remote_login": remote, "logins": logins, "locked_at": locked_at}
+
+
 def maintenance_status(conn: sqlite3.Connection, unit: str = DEFAULT_MAINTENANCE_TIMER,
                        **kw) -> dict:
     """What the server needs to answer "is this gateway being maintained?"
@@ -953,6 +990,7 @@ def build_heartbeat(conn: sqlite3.Connection, tables: list[str], db_path: str,
         # answerable by looking at the fleet unless the fleet reports it.
         "maintenance": maintenance_status(conn, maintenance_timer),
         "timers": watched_timers(),
+        "access": access_status(db_path),
         "credit_meter": credits,
         # The cabinet this gateway is on NOW: the open machine epoch, with
         # the serial and asset number the poller read off the wire. null

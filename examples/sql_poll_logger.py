@@ -1271,16 +1271,75 @@ def release_orphaned_lockout(client, conn, now: str) -> bool:
     disabled by a killed predecessor is playable again within one startup
     rather than until somebody notices.
     """
-    if conn is None:
+    # THE POLL IS SENT WHETHER OR NOT A ROW SAYS TO (2026-12-10).
+    #
+    # OPERATOR: *"sending an unlock poll, doesn't hurt even if the machine
+    # wasn't locked"*. That is his, from the floor, and it is what turns
+    # this from a conditional repair into an unconditional precaution --
+    # the premise the asterisked order of §49 rests on, confirmed rather
+    # than derived.
+    #
+    # WHAT IT COVERS THAT THE ROW CANNOT. Writing the claim before LP 0x01
+    # closed the signal window, but three ways to end up disabled with no
+    # row survived it, and all three ended here at a `return False` with
+    # the poll unsent:
+    #
+    #   * `_persist_lockout()` swallows `sqlite3.Error`, so a full disk or
+    #     a lock held past the timeout means the claim was never written;
+    #   * the row cannot be READ (same causes, the other direction), and
+    #     "I cannot tell" was being treated as "nothing is held";
+    #   * no database at all on this call.
+    #
+    # A cabinet disabled by any of those was unplayable until a person
+    # noticed. One long poll at start-up is the whole price of ruling it
+    # out, and §7.4's LP 0x02 on a machine that is already enabled is a
+    # no-op.
+    #
+    # AND IT CANNOT UNDO A DECISION THAT IS NOT OURS. His ruling of
+    # 2026-12-09, measured: LP 0x02 does NOT clear an attendant's
+    # out-of-service (reserved) state, and that survives a power cycle. So
+    # a precautionary unlock cannot put a machine somebody deliberately
+    # reserved back on the floor. The C-7 gate's own arming happens AFTER
+    # this call, so it cannot undo that either.
+    locked_at, pid, readable = None, None, False
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT locked_at, pid FROM play_lockout "
+                               "WHERE id = 1").fetchone()
+            readable = True
+        except sqlite3.Error:
+            row = None
+        if row and row[0]:
+            locked_at, pid = row[0], row[1]
+
+    if not locked_at:
+        # NOTHING RECORDED, so this is a precaution and not an event: it
+        # is sent, and it is not announced. A line here would print on
+        # every ordinary start of every gateway and teach a reader to skip
+        # the ones that matter.
+        try:
+            client.send_startup()
+        except SASError as exc:
+            # Only worth a word where the row could not be READ, because
+            # then this was the one chance to rule out a disabled cabinet
+            # and it has been missed. A readable-and-empty row means
+            # nothing was held, and a bad link reports itself everywhere
+            # else within the second.
+            if conn is not None and not readable:
+                detail = (
+                    f"could not read play_lockout AND could not send the "
+                    f"precautionary LP 0x02: {type(exc).__name__}: {exc}. "
+                    "If a previous run died holding a lockout, this "
+                    "cabinet is still unplayable and nothing else will "
+                    "clear it. Check with 'python3 examples/play_lockout.py "
+                    "<gateway.ini> --enable'.")
+                print(f"[{now}] {detail}", file=sys.stderr)
+                try:
+                    _record_poll_error(conn, now, "c7_play_lockout",
+                                       "OrphanedLockout", detail)
+                except sqlite3.Error:
+                    pass
         return False
-    try:
-        row = conn.execute(
-            "SELECT locked_at, pid FROM play_lockout WHERE id = 1").fetchone()
-    except sqlite3.Error:
-        return False
-    if not row or not row[0]:
-        return False
-    locked_at, pid = row[0], row[1]
     try:
         client.send_startup()
     except SASError as exc:
@@ -1305,13 +1364,29 @@ def release_orphaned_lockout(client, conn, now: str) -> bool:
     # Seventh of the timestamp family, and the only one that stated a
     # fact it did not have rather than one it measured at the wrong
     # moment. Say what the row knows.
-    detail = (f"A previous run (pid {pid}) locked this cabinet out at "
+    # AND "locked this cabinet out" IS NOW A CLAIM, NOT A FACT -- so it is
+    # no longer stated as one. Since 2026-12-10 the row is written BEFORE
+    # LP 0x01 goes out, to close a window where a signal between the two
+    # left a disabled cabinet with nothing to release it. The price is
+    # that a row can now exist for a lockout that was never sent, if the
+    # process died inside that same instant.
+    #
+    # THE EIGHTH OF THE TIMESTAMP FAMILY WOULD HAVE BEEN THIS LINE. The
+    # note above records that "died at {locked_at}" was a lie that cost
+    # him time in a live incident, and the rule drawn from it was "say
+    # what the row knows". The row knows a lockout was INTENDED; whether
+    # the cabinet heard it is exactly what is not recorded.
+    detail = (f"A previous run (pid {pid}) recorded a play lockout at "
               f"{locked_at} and did not live to release it (when it died "
               "is not recorded; `systemctl status` and the journal have "
               "it). PLAY GIVEN BACK (LP 0x02) before doing anything "
-              "else. The in-process bound cannot survive a SIGKILL or a "
-              "watchdog abort; this row can, which is what makes it safe "
-              "to lock the cabinet out before the interrogation.")
+              "else. The row is written before LP 0x01 is sent, so on "
+              "rare occasions the cabinet may never have been disabled "
+              "at all -- the LP 0x02 is a precaution either way and an "
+              "enabled machine ignores it. The in-process bound cannot "
+              "survive a SIGKILL or a watchdog abort; this row can, "
+              "which is what makes it safe to lock the cabinet out "
+              "before the interrogation.")
     print(f"[{now}] {detail}")
     _record_poll_error(conn, now, "c7_play_lockout", "OrphanedLockoutCleared",
                        detail)
@@ -1350,12 +1425,35 @@ def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
     # argument for it, and it is true and beside the point: the lockout
     # is not only about quiet, it is the claim that keeps the machine
     # unplayable until the verdict lands.
+    # THE CLAIM IS WRITTEN BEFORE THE LOCKOUT IS SENT (2026-12-10).
+    #
+    # It used to be written after, and between the two was a window: a
+    # SIGTERM there -- `_stop` raises KeyboardInterrupt, so it can land
+    # between any two statements -- left the cabinet DISABLED with no row,
+    # and `release_orphaned_lockout()` keys off that row. Nothing would
+    # have released it on the next start, or the one after.
+    #
+    # Operator, 2026-12-09: "It is unlikely to have an orphaned lockout,
+    # but it is good to be prepared for every possible scenario."
+    #
+    # THE TWO FAILURES ARE NOT THE SAME SIZE, which is the whole argument
+    # for this order. A row with no lockout costs one LP 0x02 on the next
+    # start, which a cabinet that is already enabled ignores. A lockout
+    # with no row costs a gaming machine nobody can play and nobody is
+    # looking for. So the row goes first and is TAKEN BACK if the send
+    # fails.
+    _persist_lockout(conn, now, True, "table c-7 verdict pending")
     try:
         client.send_shutdown()
     except SASError as exc:
         # A LOCKOUT THAT FAILED IS NOT A REASON TO STOP POLLING. The
         # meters are still read, the verdict is still reached, and the
         # fallback still covers the money. Record it and carry on.
+        #
+        # And the claim comes back: the machine was never disabled, so a
+        # row saying it was would send the next start chasing a lockout
+        # that never existed.
+        _persist_lockout(conn, now, False)
         detail = (f"could not lock the cabinet out of play for the Table "
                   f"C-7 verdict: {type(exc).__name__}: {exc}. Polling "
                   "continues and the verdict will still be reached; the "
@@ -1366,7 +1464,6 @@ def arm_c7_play_lockout(client, conn, state, now: str, mono_now: float,
         return
     state.gaming_disabled_at = mono_now
     state.gaming_disabled_epoch = state.epoch_id
-    _persist_lockout(conn, now, True, "table c-7 verdict pending")
     print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) until the Table "
           f"C-7 question is answered, at most {timeout_s:.0f}s. §7.4.1: "
           "cash-out and change/attendant still work, and an active "
@@ -4405,9 +4502,15 @@ def rte_escape_under_brief_lockout(client, conn, state, now: str,
     just been pre-empted, so LP 0x01 may be pre-empted too. That is not
     guessed at -- it is recorded, and nothing is claimed.
     """
+    # THE CLAIM BEFORE THE LOCKOUT, for the reason given at the C-7 gate:
+    # a signal between the send and the row left a cabinet disabled with
+    # nothing to release it. A row with no lockout costs one ignored
+    # LP 0x02; a lockout with no row costs an unplayable machine.
+    _persist_lockout(conn, now, True, RTE_ESCAPE_REASON)
     try:
         client.send_shutdown()
     except SASError as exc:
+        _persist_lockout(conn, now, False)      # never disabled; no claim
         detail = (f"could not lock the cabinet out for the real time event "
                   f"escape: {type(exc).__name__}: {exc}. That is the same "
                   "pre-emption that blocked LP 0x0E 00, so it is the fault "
@@ -4419,7 +4522,6 @@ def rte_escape_under_brief_lockout(client, conn, state, now: str,
                            detail)
         return False
 
-    _persist_lockout(conn, now, True, RTE_ESCAPE_REASON)
     print(f"[{now}] Cabinet LOCKED OUT OF PLAY (LP 0x01) for ONE long poll, "
           "purely to stop the event flood so LP 0x0E 00 can land. This is "
           "NOT the Table C-7 gate and has no 90s bound: play is given back "
